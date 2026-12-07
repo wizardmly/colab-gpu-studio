@@ -1292,3 +1292,75 @@ def test_allocate_skips_expired_idle_and_deleted_stable_id_and_retry_clears_hard
     assert retried.get("hard_deadline_at") is None
     assert retried.get("idle_deadline_at") is None
     assert retried.get("retained_until") is None
+
+
+def test_claim_next_job_handles_mixed_timestamps_cooling_cleanup_and_clears_claim_on_requeue():
+    import uuid
+
+    acct_id = str(uuid.uuid4())
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    now = [20000.0]
+    a100_key = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+    provider = MultiSpecProvider(specs=[{"key": a100_key, "eligible": True}])
+    scheduler = _make_scheduler(repo, provider, MockGPUExecutor(polls_before_complete=1), clock_box=now)
+
+    # Job 1: cooling down in cleanup_pending (bucket=0) with numeric created_epoch.
+    j_clean = repo.create(
+        "jobs",
+        OWNER["id"],
+        {
+            "state": "cleanup_pending",
+            "provider": "colab",
+            "created_epoch": 19000.0,
+            "cleanup_next_epoch": 20300.0,
+        },
+    )
+    # Job 2: retried job with ISO string created_at (no created_epoch) and stale claim_token before requeue.
+    j_retry = repo.create_job(
+        OWNER["id"],
+        {
+            "project_id": "project-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.0.0",
+            "provider": "colab",
+            "requested_account_id": acct_id,
+            "max_runtime_minutes": 30,
+            "budget_units": 3.0,
+            "estimated_units": 1.0,
+            "execution_policy": {"provider": "colab", "account_id": acct_id, "gpu_selection": "specific", "requested_spec": a100_key},
+        },
+        "requeue-wakeup-test",
+        admitted={"snapshot": {"manifest": {"compute_spec": a100_key}}},
+    )[0]
+    repo.update(
+        "jobs",
+        j_retry["id"],
+        {"state": "cleaning_up", "claim_token": "stale-tok", "claim_until": 20120.0},
+        OWNER["id"],
+    )
+    requeued = repo.requeue_allocation_retry(
+        j_retry["id"],
+        OWNER["id"],
+        retry_count=1,
+        retry_at=20015.0,
+        queue_gpu="A100",
+        message="A100 暂时无空闲算力，15 秒后自动第 1/5 次重试",
+    )
+    assert requeued is not None
+    assert requeued.get("claim_token") is None
+    assert requeued.get("claim_until") is None
+
+    # Before cooldown expires: neither the cooling cleanup_pending nor the cooling retry job is claimed.
+    claimed_early, _ = scheduler._claim_next_job()
+    assert claimed_early is None
+
+    # Right after 15s cooldown: mixed timestamps sort cleanly without TypeError, and cooling cleanup_pending
+    # does NOT starve j_retry from advancing to validating!
+    now[0] = 20015.0
+    tick = scheduler.tick()
+    assert tick["advanced"] is True
+    assert tick["job_id"] == j_retry["id"]
+    assert tick["state"] == "validating"
+    assert repo.get("jobs", j_clean["id"], OWNER["id"])["state"] == "cleanup_pending"

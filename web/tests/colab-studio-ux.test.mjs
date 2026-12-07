@@ -786,6 +786,7 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(appSource, /lifecycle:\s*'smart',\s*retainIdleMinutes:\s*15/);
   assert.match(appSource, /useState<'save'\|'smart'\|'batch'\|'retain'>\('smart'\)/);
   assert.match(appSource, /if \(job\?\.state === 'completed'\)[\s\S]*retryGpuJob\(id, key\)[\s\S]*else[\s\S]*retryGpuAttempt\(id, key\)/);
+  assert.match(appSource, /\[detail\?\.id,\s*detailActive,\s*loggedIn\]/);
 
   const { jobStateLabel, TasksPanel } = await loadSsrExports(
     `export { jobStateLabel } from './src/lib/job-stage-rows.ts';

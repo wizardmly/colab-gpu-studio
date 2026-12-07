@@ -138,6 +138,23 @@ class Scheduler:
         return value if isinstance(value, str) and value else None
 
     @staticmethod
+    def _job_sort_stamp(job: dict) -> float:
+        """Return a comparable numeric timestamp so mixed created_epoch/created_at never TypeError."""
+        epoch = job.get("created_epoch")
+        if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
+            return float(epoch)
+        raw = job.get("created_at")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return 0.0
+        return 0.0
+
+    @staticmethod
     def _instance_epoch(value: Any) -> float | None:
         return None if value is None else float(value)
 
@@ -2017,8 +2034,8 @@ class Scheduler:
                 validate_patch["alloc_retry_at"] = None
             rank = (
                 0 if (cand_req_inst and cand_req_inst == job_instance_id) else 1,
-                cand.get("created_epoch", cand.get("created_at", "")),
-                cand.get("queue_order", 0),
+                self._job_sort_stamp(cand),
+                int(cand.get("queue_order") or 0),
             )
             eligible.append((rank, cand, validate_patch))
 
@@ -2333,7 +2350,7 @@ class Scheduler:
                     bucket = 2 if blocked else 1
             else:
                 bucket = 1
-            return (bucket, x.get("created_epoch", x.get("created_at", "")), x.get("queue_order", 0))
+            return (bucket, self._job_sort_stamp(x), int(x.get("queue_order") or 0))
 
         jobs.sort(key=_priority)
         for job in jobs:
@@ -2341,6 +2358,11 @@ class Scheduler:
                 continue
             until = float(job.get("claim_until") or 0)
             if job.get("claim_token") and until > now:
+                continue
+            if (
+                job.get("state") == "cleanup_pending"
+                and float(job.get("cleanup_next_epoch") or 0) > now
+            ):
                 continue
             if (
                 job.get("state") == "waiting_for_capacity"
@@ -2704,12 +2726,14 @@ class Scheduler:
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
                 return {"acquired": False, "recovered": 0, "reason": "busy"}
+            now = self.clock()
             all_jobs = self._list("jobs")
             jobs = [
                 x
                 for x in all_jobs
                 if x.get("state") in ACTIVE_STATES
                 and (x.get("state") in {"cleanup_pending", "cleaning_up"} or self._expired(x))
+                and not (x.get("claim_token") and float(x.get("claim_until") or 0) > now)
             ]
             job_by_id = {x["id"]: x for x in all_jobs}
             all_leases = self._leases_for()

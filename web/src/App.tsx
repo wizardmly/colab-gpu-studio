@@ -524,9 +524,11 @@ export default function App() {
     };
   }, [projectId, loggedIn]);
 
+  const detailActive = Boolean(detail && !terminalStates.has(String(detail.state || '').toLowerCase()));
+
   useEffect(() => {
     setDetailError('');
-    if (!detail || !loggedIn || terminalStates.has(String(detail.state || '').toLowerCase())) return;
+    if (!detail || !loggedIn || !detailActive) return;
     const jobId = detail.id;
     let alive = true;
     let timer: number;
@@ -546,7 +548,7 @@ export default function App() {
     };
     timer = window.setTimeout(() => void refreshDetail(), 4000);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [detail?.id, loggedIn]);
+  }, [detail?.id, detailActive, loggedIn]);
 
   useEffect(() => {
     setReferenceImages([]);
@@ -1009,6 +1011,11 @@ export default function App() {
         if (retried?.id) {
           setJobs((current) => current.map((item) => (item.id === retried.id ? { ...item, ...retried } : item)));
           setDetail((current) => (current?.id === retried.id ? { ...current, ...retried } : current));
+          if (detail?.id === retried.id) {
+            void getGpuJob(retried.id).then((fresh) => {
+              setDetail((current) => (current?.id === fresh.id ? fresh : current));
+            }).catch(() => undefined);
+          }
         }
       }
       delete retryKeys.current[id];

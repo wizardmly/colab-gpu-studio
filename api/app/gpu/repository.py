@@ -1311,6 +1311,7 @@ class Repository:
         "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
         "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",
         "queue_state", "queue_gpu", "queue_message",
+        "claim_token", "claim_until",
         "ccu_after", "ccu_attribution", "ccu_source",
     }
 
@@ -1523,6 +1524,7 @@ class Repository:
                 "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
                 "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",
                 "queue_state", "queue_gpu", "queue_message",
+                "claim_token", "claim_until",
             }
             for k in transient:
                 data.pop(k, None)

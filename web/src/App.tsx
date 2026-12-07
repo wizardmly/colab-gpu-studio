@@ -694,12 +694,21 @@ export default function App() {
           gpu_selection: effectiveGpuSelection,
           ...(effectiveRequestedSpec ? { requested_spec: effectiveRequestedSpec } : {}),
           queue_mode: decision.queueMode,
-          ...(runtime === 'colab' ? {
-            failure_retry: runtimeChoice.failureRetry || 'alloc',
-            failure_retry_max: (runtimeChoice.failureRetry || 'alloc') === 'none'
+          ...(runtime === 'colab' ? (() => {
+            const mode = runtimeChoice.failureRetry || 'alloc';
+            const rawMax = runtimeChoice.failureRetryMax === undefined ? 5 : Number(runtimeChoice.failureRetryMax);
+            const normalizedMax = mode === 'none'
               ? 0
-              : Math.max(1, Math.min(20, Number(runtimeChoice.failureRetryMax ?? 5) || 5)),
-          } : {}),
+              : rawMax < 0
+                ? -1
+                : Number.isFinite(rawMax)
+                  ? Math.max(0, Math.min(1000, Math.floor(rawMax)))
+                  : 5;
+            return {
+              failure_retry: normalizedMax === 0 ? 'none' : mode,
+              failure_retry_max: normalizedMax,
+            };
+          })() : {}),
           account_id: decision.accountId,
           instance_id: decision.instanceId,
           lifecycle: runtimeChoice.lifecycle,

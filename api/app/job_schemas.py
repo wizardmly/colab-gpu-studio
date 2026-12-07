@@ -60,7 +60,7 @@ class Policy(BaseModel):
     requested_spec: dict | None = None
     queue_mode: Literal["queue", "new_instance"] = "queue"
     failure_retry: Literal["none", "alloc", "all"] = "alloc"
-    failure_retry_max: int = Field(default=5, ge=0, le=20)
+    failure_retry_max: int = Field(default=5, ge=-1, le=1000)
 
     @field_validator("requested_spec")
     @classmethod
@@ -116,12 +116,10 @@ class Policy(BaseModel):
         if self.gpu_selection != "specific":
             self.requested_spec = None
 
-        if "failure_retry_max" in self.model_fields_set and self.failure_retry_max == 0 and "failure_retry" not in self.model_fields_set:
+        if "failure_retry_max" in self.model_fields_set and self.failure_retry_max == 0:
             self.failure_retry = "none"
         if self.failure_retry == "none":
             self.failure_retry_max = 0
-        elif "failure_retry" in self.model_fields_set and self.failure_retry_max == 0:
-            raise ValueError("开启自动重试时，最大重试次数至少为 1")
 
         if "lifecycle" in self.model_fields_set and self.lifecycle is not None:
             legacy_fields = self.model_fields_set & {"shutdown_after_job", "idle_grace_minutes"}

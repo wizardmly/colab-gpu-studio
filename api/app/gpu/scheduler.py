@@ -1760,23 +1760,26 @@ class Scheduler:
     })
 
     def _job_retry_policy(self, job: dict) -> tuple[str, int]:
+        """Return (mode, max_retries); max_retries == -1 means unlimited, 0 means disabled."""
         policy = job.get("execution_policy") or {}
         mode = policy.get("failure_retry")
         raw_max = policy.get("failure_retry_max")
         if mode is None and raw_max is None:
             return "alloc", max(0, int(getattr(self.config, "capacity_retries", 0) or 0))
-        if mode == "none" or (raw_max is not None and int(raw_max) <= 0):
+        if mode == "none" or (raw_max is not None and int(raw_max) == 0):
             return "none", 0
         resolved_mode = mode if mode in {"alloc", "all"} else "alloc"
+        if raw_max is not None and int(raw_max) < 0:
+            return resolved_mode, -1
         default_max = max(1, int(getattr(self.config, "capacity_retries", 0) or 5))
-        resolved_max = default_max if raw_max is None else max(1, min(20, int(raw_max)))
+        resolved_max = default_max if raw_max is None else max(1, min(1000, int(raw_max)))
         return resolved_mode, resolved_max
 
     def _try_allocation_retry(self, job: dict, state: str) -> dict | None:
         if state != "failed" or self._provider_name(job) != "colab" or job.get("cancel_requested"):
             return None
         retry_mode, max_retries = self._job_retry_policy(job)
-        if retry_mode == "none" or max_retries <= 0:
+        if retry_mode == "none" or max_retries == 0:
             return None
         snapshot = job.get("snapshot") or {}
         if snapshot.get("system_smoke") is True or snapshot.get("workflow_smoke") is True:
@@ -1790,7 +1793,8 @@ class Scheduler:
         if error_code not in allowed_errors:
             return None
         current_retries = int(job.get("alloc_retry_count") or 0)
-        if current_retries >= max_retries:
+        unlimited = max_retries < 0
+        if not unlimited and current_retries >= max_retries:
             return None
         requeue = getattr(self.store, "requeue_allocation_retry", None)
         if not callable(requeue):
@@ -1798,7 +1802,8 @@ class Scheduler:
         next_retry = current_retries + 1
         base = max(0.0, float(getattr(self.config, "capacity_retry_base_seconds", 15.0)))
         cap = max(base, float(getattr(self.config, "capacity_retry_max_seconds", 60.0)))
-        delay = min(cap, base * (2 ** max(0, next_retry - 1)))
+        # Clamp exponent so unlimited retries (e.g. attempt #500) never overflow float(2 ** n).
+        delay = min(cap, base * (2 ** min(10, max(0, next_retry - 1))))
         retry_at = self.clock() + delay
         gpu_label = "CPU" if (job.get("prep") or snapshot.get("prep")) else self._job_gpu_label(job)
         delay_text = f"{int(round(delay))} 秒" if delay >= 1 else "稍候"
@@ -1809,7 +1814,10 @@ class Scheduler:
             reason = "运行异常"
         else:
             reason = "申请过程异常"
-        note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry}/{max_retries} 次重试"
+        if unlimited:
+            note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry} 次重试（无限重试，可随时取消）"
+        else:
+            note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry}/{max_retries} 次重试"
         return requeue(
             job["id"],
             job["owner_id"],

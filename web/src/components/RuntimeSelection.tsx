@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { ComputeSpec, Provider } from '../lib/gpu-api';
 import { buildGpuSpecOptions, gpuSpecKeyId } from '../lib/colab-check';
 import { instanceIdentity, instanceMachineLabel, instanceQueueable, instanceReusable } from '../lib/instance-submission';
@@ -57,6 +58,8 @@ function instanceLabel(instance: GpuInstance): string {
   return `${instance.instance_label || instance.label || instanceId(instance)} · ${gpuLabel(instance)} · ${instance.state || '状态未知'}${cutoff ? ` · 截止 ${formatInstanceTime(cutoff)}` : ''}`;
 }
 
+const RETRY_LIMIT_PRESETS = [0, 5, 10, 20, 50] as const;
+
 export function RuntimeSelection({
   value,
   accounts,
@@ -67,10 +70,18 @@ export function RuntimeSelection({
   onCheckGpu,
   onChange,
 }: RuntimeSelectionProps) {
+  const [customRetryLimit, setCustomRetryLimit] = useState(false);
   const queueMode = value.queueMode === 'new_instance' ? 'new_instance' : 'queue';
   const gpuSelection: GpuSelectionMode = value.gpuSelection || 'workflow';
   const failureRetry: FailureRetryMode = value.failureRetry || 'alloc';
-  const failureRetryMax = Math.max(1, Math.min(20, Number(value.failureRetryMax ?? 5) || 5));
+  const rawRetryMax = value.failureRetryMax === undefined ? 5 : Number(value.failureRetryMax);
+  const failureRetryMax = Number.isFinite(rawRetryMax)
+    ? (rawRetryMax < 0 ? -1 : Math.max(0, Math.min(1000, Math.floor(rawRetryMax))))
+    : 5;
+  const isPresetLimit = failureRetryMax === -1
+    || (RETRY_LIMIT_PRESETS as readonly number[]).includes(failureRetryMax);
+  const showCustomRetryInput = customRetryLimit || !isPresetLimit;
+  const retryLimitSelectValue = showCustomRetryInput ? 'custom' : String(failureRetryMax);
   const gpuSpecOptions = buildGpuSpecOptions(specs, value.requestedSpec);
   const selectedGpuSpec = value.requestedSpec || gpuSpecOptions[0]?.key || null;
   const hasLiveGpuSpecs = gpuSpecOptions.some((opt) => opt.source === 'live');
@@ -244,10 +255,15 @@ export function RuntimeSelection({
                   value={failureRetry}
                   onChange={(event) => {
                     const next = event.target.value as FailureRetryMode;
-                    update({
-                      failureRetry: next,
-                      failureRetryMax: next === 'none' ? 0 : Math.max(1, Math.min(20, Number(value.failureRetryMax ?? 5) || 5)),
-                    });
+                    if (next === 'none') {
+                      setCustomRetryLimit(false);
+                      update({ failureRetry: 'none', failureRetryMax: 0 });
+                    } else {
+                      update({
+                        failureRetry: next,
+                        failureRetryMax: failureRetryMax === 0 ? 5 : failureRetryMax,
+                      });
+                    }
                   }}
                 >
                   <option value="alloc">仅申请失败自动重试（默认，如无空闲算力）</option>
@@ -256,30 +272,68 @@ export function RuntimeSelection({
                 </select>
               </label>
               <p className={styles.selectionHint}>
-                {failureRetry === 'none'
-                  ? '申请或执行失败时立即停在失败状态，需手动点击重试。'
-                  : failureRetry === 'all'
-                    ? '除了申请无空闲算力，运行中断或执行异常也会在释放旧机后自动原地退避重试（不重试参数、预算或超时错误）。'
-                    : '遇到 Colab 无空闲 GPU（NO_RUNTIMES）或创建异常时，按 15s → 30s → 60s 退避原地重试，不新建重复任务。'}
+                {failureRetry === 'none' || failureRetryMax === 0
+                  ? '当前不会自动重试；遇到申请或执行失败时立即停在失败状态，需手动点击重试。'
+                  : failureRetryMax < 0
+                    ? (failureRetry === 'all'
+                      ? '将按 15s → 30s → 60s 持续原地无限重试（含申请与运行异常，不含参数/预算/超时错误），直到成功或手动取消。'
+                      : '遇到 Colab 无空闲 GPU（NO_RUNTIMES）或创建异常时，将按 15s → 30s → 60s 持续原地无限重试，直到成功或手动取消。')
+                    : failureRetry === 'all'
+                      ? '除了申请无空闲算力，运行中断或执行异常也会在释放旧机后自动原地退避重试（不重试参数、预算或超时错误）。'
+                      : '遇到 Colab 无空闲 GPU（NO_RUNTIMES）或创建异常时，按 15s → 30s → 60s 退避原地重试，不新建重复任务。'}
               </p>
             </div>
             {failureRetry !== 'none' && (
-              <div className={styles.selectionRow}>
-                <label htmlFor="runtime-failure-retry-max">最多自动重试次数
-                  <input
-                    id="runtime-failure-retry-max"
-                    type="number"
-                    min={1}
-                    max={20}
-                    step={1}
-                    value={failureRetryMax}
-                    onChange={(event) => update({
-                      failureRetry,
-                      failureRetryMax: Math.max(1, Math.min(20, Number(event.target.value) || 1)),
-                    })}
-                  />
-                </label>
-              </div>
+              <>
+                <div className={styles.selectionRow}>
+                  <label htmlFor="runtime-failure-retry-limit">自动重试上限
+                    <select
+                      id="runtime-failure-retry-limit"
+                      value={retryLimitSelectValue}
+                      onChange={(event) => {
+                        const raw = event.target.value;
+                        if (raw === 'custom') {
+                          setCustomRetryLimit(true);
+                          if (failureRetryMax < 0) update({ failureRetry, failureRetryMax: 10 });
+                          return;
+                        }
+                        setCustomRetryLimit(false);
+                        update({ failureRetry, failureRetryMax: Number(raw) });
+                      }}
+                    >
+                      <option value="0">0（不自动重试）</option>
+                      <option value="5">5 次（默认）</option>
+                      <option value="10">10 次</option>
+                      <option value="20">20 次</option>
+                      <option value="50">50 次</option>
+                      <option value="custom">自定义次数（0–1000）</option>
+                      <option value="-1">无限重试（直到成功或手动取消）</option>
+                    </select>
+                  </label>
+                </div>
+                {showCustomRetryInput && (
+                  <div className={styles.selectionRow}>
+                    <label htmlFor="runtime-failure-retry-max">自定义重试上限（0 为不自动重试，支持 1–1000）
+                      <input
+                        id="runtime-failure-retry-max"
+                        type="number"
+                        min={0}
+                        max={1000}
+                        step={1}
+                        value={failureRetryMax >= 0 ? failureRetryMax : 10}
+                        onChange={(event) => {
+                          const parsed = event.target.value === ''
+                            ? 0
+                            : Math.max(0, Math.min(1000, Math.floor(Number(event.target.value))));
+                          if (Number.isFinite(parsed)) {
+                            update({ failureRetry, failureRetryMax: parsed });
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
+              </>
             )}
           </>
         )}

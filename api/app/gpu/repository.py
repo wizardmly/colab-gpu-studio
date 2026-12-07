@@ -1423,6 +1423,12 @@ class Repository:
             history.append(
                 {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
             )
+            # Keep bounded audit tails so unlimited retries (-1) never bloat the SQLite JSON payload.
+            if len(history) > 30:
+                history = history[-30:]
+            next_keys = [*keys, retry_key]
+            if len(next_keys) > 50:
+                next_keys = next_keys[-50:]
             for k in self._RETRY_TRANSIENT_FIELDS:
                 data.pop(k, None)
             if reset_exhausted:
@@ -1446,7 +1452,7 @@ class Repository:
                 queue_gpu=queue_gpu,
                 queue_message=message,
                 attempt_history=history,
-                attempt_retry_keys=[*keys, retry_key],
+                attempt_retry_keys=next_keys,
                 attempt_id=retry_key,
             )
             job.data = data

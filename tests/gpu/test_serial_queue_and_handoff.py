@@ -876,14 +876,23 @@ def test_policy_failure_retry_controls_none_alloc_and_all_runtime_retries():
     assert "failure_retry" not in Policy().model_dump()
     assert "failure_retry_max" not in normalize_policy(Policy())
 
-    # Validation bounds & normalization.
+    # Validation bounds & normalization: 0 disables auto-retry, -1 means unlimited, >1000 / <-1 rejected.
     p_none = normalize_policy(Policy(provider="colab", failure_retry="none"))
     assert p_none["failure_retry"] == "none"
     assert p_none["failure_retry_max"] == 0
+    p_zero = normalize_policy(Policy(provider="colab", failure_retry="alloc", failure_retry_max=0))
+    assert p_zero["failure_retry"] == "none"
+    assert p_zero["failure_retry_max"] == 0
+    p_high = normalize_policy(Policy(provider="colab", failure_retry="alloc", failure_retry_max=100))
+    assert p_high["failure_retry"] == "alloc"
+    assert p_high["failure_retry_max"] == 100
+    p_unlim = normalize_policy(Policy(provider="colab", failure_retry="alloc", failure_retry_max=-1))
+    assert p_unlim["failure_retry"] == "alloc"
+    assert p_unlim["failure_retry_max"] == -1
     with pytest.raises(ValidationError):
-        Policy(provider="colab", failure_retry="alloc", failure_retry_max=0)
+        Policy(provider="colab", failure_retry="alloc", failure_retry_max=-2)
     with pytest.raises(ValidationError):
-        Policy(provider="colab", failure_retry="all", failure_retry_max=21)
+        Policy(provider="colab", failure_retry="all", failure_retry_max=1001)
 
     acct_id = str(uuid.uuid4())
     h100_spec = {"key": {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}, "eligible": True}
@@ -1014,3 +1023,42 @@ def test_policy_failure_retry_controls_none_alloc_and_all_runtime_retries():
     assert saw_runtime_retry is True
     assert repo2.get("jobs", job_all["id"], OWNER["id"])["state"] == "completed"
     assert exec_all.attempts == 2
+
+    # 3. failure_retry_max=-1 (unlimited) retries indefinitely past default caps until it succeeds.
+    class FailSevenTimesProvider(MultiSpecProvider):
+        def __init__(self):
+            super().__init__(specs=[h100_spec])
+            self.attempts = 0
+
+        def create(self, spec, request_id, job_id, runtime_id):
+            self.attempts += 1
+            if self.attempts <= 7:
+                raise ColabAllocationError(9, "NO_RUNTIMES")
+            return super().create(spec, request_id, job_id, runtime_id)
+
+        def inspect(self, handle):
+            if not handle or handle.get("runtime_name", "").startswith("runtimes/"):
+                return {"deleted": True, "allocation_failed": True}
+            return super().inspect(handle)
+
+    repo3 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo3, acct_id, provider="colab")
+    now3 = [9000.0]
+    prov3 = FailSevenTimesProvider()
+    sched4 = Scheduler(
+        repo3, config=cfg, provider_factory=lambda j: prov3,
+        executor_factory=lambda j: MockGPUExecutor(polls_before_complete=1), clock=lambda: now3[0],
+    )
+    job_unlim = _make_job(repo3, "retry-unlimited", "alloc", -1)
+    saw_unlimited_msg = False
+    for _ in range(120):
+        now3[0] += 20.0
+        sched4.tick()
+        cur = repo3.get("jobs", job_unlim["id"], OWNER["id"])
+        if "无限重试" in (cur.get("queue_message") or ""):
+            saw_unlimited_msg = True
+        if cur["state"] == "completed":
+            break
+    assert saw_unlimited_msg is True
+    assert repo3.get("jobs", job_unlim["id"], OWNER["id"])["state"] == "completed"
+    assert prov3.attempts == 8

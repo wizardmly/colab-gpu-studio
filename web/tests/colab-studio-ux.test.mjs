@@ -742,6 +742,8 @@ test('specific GPU selection builds options from live or preset specs and render
       gpuSelection: 'specific',
       requestedSpec: { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' },
       queueMode: 'queue',
+      failureRetry: 'alloc',
+      failureRetryMax: 15,
     },
     accounts: [usableAccount],
     instances: [],
@@ -758,7 +760,10 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(html, /value="specific"[^>]*>指定 GPU<\/option>/);
   assert.match(html, /id="runtime-gpu-spec"/);
   assert.match(html, /id="runtime-failure-retry"/);
+  assert.match(html, /id="runtime-failure-retry-limit"/);
   assert.match(html, /id="runtime-failure-retry-max"/);
+  assert.match(html, /0（不自动重试）/);
+  assert.match(html, /无限重试（直到成功或手动取消）/);
   assert.match(html, /仅申请失败自动重试（默认，如无空闲算力）/);
   assert.match(html, /申请或运行异常都自动重试/);
   assert.match(html, /不自动重试（失败后手动处理）/);
@@ -771,7 +776,9 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(barSource, /value="specific">指定 GPU<\/option>/);
   assert.match(barSource, /智能：短暂空闲保留（默认）/);
   assert.match(barSource, /id="topbar-runtime-failure-retry"/);
+  assert.match(barSource, /id="topbar-runtime-failure-retry-limit"/);
   assert.match(barSource, /id="topbar-runtime-failure-retry-max"/);
+  assert.match(barSource, /无限重试（直到成功或手动取消）/);
   const appSource = readFileSync('src/App.tsx', 'utf8');
   assert.match(appSource, /requested_spec:\s*effectiveRequestedSpec/);
   assert.match(appSource, /failure_retry:/);

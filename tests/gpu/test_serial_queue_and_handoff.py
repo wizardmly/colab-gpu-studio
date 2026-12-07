@@ -1062,3 +1062,165 @@ def test_policy_failure_retry_controls_none_alloc_and_all_runtime_retries():
     assert saw_unlimited_msg is True
     assert repo3.get("jobs", job_unlim["id"], OWNER["id"])["state"] == "completed"
     assert prov3.attempts == 8
+
+
+def test_instance_conflict_exposes_chinese_reason_and_auto_unbinds_and_retries():
+    import uuid
+
+    from app.gpu.instances import InstanceConflict
+
+    acct_id = str(uuid.uuid4())
+    a100_spec = {"key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}, "eligible": True}
+
+    def _create_a100(repo: Repository, key: str, failure_retry: str, failure_retry_max: int) -> dict:
+        policy = normalize_policy(
+            Policy(
+                provider="colab",
+                lifecycle="save",
+                account_id=acct_id,
+                gpu_selection="specific",
+                requested_spec={"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"},
+                failure_retry=failure_retry,
+                failure_retry_max=failure_retry_max,
+            )
+        )
+        snapshot = {"manifest": {"compute_spec": L4_SPEC["key"]}}
+        return repo.create_job(
+            OWNER["id"],
+            {
+                "project_id": "project-1",
+                "model_id": "minimax-h3-ref2v",
+                "workflow_key": "minimax-h3-ref2v",
+                "workflow_version": "1.0.0",
+                "provider": "colab",
+                "requested_account_id": acct_id,
+                "max_runtime_minutes": 30,
+                "budget_units": 3.0,
+                "estimated_units": 1.0,
+                "snapshot": snapshot,
+                "execution_policy": policy,
+            },
+            key,
+            admitted={"snapshot": snapshot},
+        )[0]
+
+    # 1. With failure_retry="none", InstanceConflict surfaces readable Chinese reason instead of raw class name.
+    repo1 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo1, acct_id, provider="colab")
+    now1 = [10000.0]
+    prov1 = MultiSpecProvider(specs=[a100_spec])
+    cfg = GpuConfig(
+        enabled=True,
+        real_enabled=True,
+        unit_rate=0.1,
+        daily_units=100.0,
+        monthly_units=500.0,
+        max_job_units=50.0,
+        max_runtime_minutes=60,
+        capacity_retries=5,
+        capacity_retry_base_seconds=15.0,
+        capacity_retry_max_seconds=60.0,
+    )
+    sched1 = Scheduler(
+        repo1, config=cfg, provider_factory=lambda j: prov1,
+        executor_factory=lambda j: MockGPUExecutor(polls_before_complete=1), clock=lambda: now1[0],
+    )
+    sched1.instances.bind_lease = lambda *_a, **_kw: (_ for _ in ()).throw(
+        InstanceConflict("实例正在清理，不能接管租约")
+    )
+    job_fail = _create_a100(repo1, "conflict-msg", "none", 0)
+    for _ in range(15):
+        now1[0] += 1.0
+        sched1.tick()
+        if repo1.get("jobs", job_fail["id"], OWNER["id"])["state"] == "failed":
+            break
+    failed = repo1.get("jobs", job_fail["id"], OWNER["id"])
+    assert failed["state"] == "failed"
+    assert failed["error_code"] == "gpu_instance_conflict"
+    assert "实例正在清理，不能接管租约" in (failed.get("error_message") or "")
+    assert "GPU operation failed" not in (failed.get("error_message") or "")
+
+    # 2A. Exact reproduction of pre-startup conflict when the instance enters releasing/cleanup
+    #     before bind_lease: auto-unbinds old instance, allocates a fresh one, and completes.
+    repo2 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo2, acct_id, provider="colab")
+    now2 = [11000.0]
+    prov2 = MultiSpecProvider(specs=[a100_spec])
+    sched2 = Scheduler(
+        repo2, config=cfg, provider_factory=lambda j: prov2,
+        executor_factory=lambda j: MockGPUExecutor(polls_before_complete=1), clock=lambda: now2[0],
+    )
+    real_bind2 = sched2.instances.bind_lease
+    stale_id = [None]
+
+    def _mark_releasing_once(job_arg, lease_arg):
+        if stale_id[0] is None:
+            stale_id[0] = job_arg["instance_id"]
+            repo2.update("instances", stale_id[0], {"state": "releasing"}, OWNER["id"])
+        return real_bind2(job_arg, lease_arg)
+
+    sched2.instances.bind_lease = _mark_releasing_once
+    job_ok = _create_a100(repo2, "conflict-recover-releasing", "alloc", 3)
+
+    saw_retry_msg = ""
+    for _ in range(40):
+        now2[0] += 2.0
+        sched2.tick()
+        cur = repo2.get("jobs", job_ok["id"], OWNER["id"])
+        if cur.get("queue_state") == "allocation_retry" and not saw_retry_msg:
+            saw_retry_msg = cur.get("queue_message") or ""
+        if cur["state"] == "completed":
+            break
+
+    done = repo2.get("jobs", job_ok["id"], OWNER["id"])
+    assert done["state"] == "completed"
+    assert "实例正在清理，不能接管租约" in saw_retry_msg
+    assert "自动解绑旧实例" in saw_retry_msg
+    assert done["instance_id"] != stale_id[0]
+    assert repo2.get("instances", stale_id[0], OWNER["id"])["state"] == "deleted"
+
+    # 2B. If another job owns the instance, auto-unbind leaves the other job's busy instance
+    #     untouched, shows the localized Chinese reason, waits for capacity, then completes once free.
+    repo3 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo3, acct_id, provider="colab")
+    now3 = [12000.0]
+    prov3 = MultiSpecProvider(specs=[a100_spec])
+    sched3 = Scheduler(
+        repo3, config=cfg, provider_factory=lambda j: prov3,
+        executor_factory=lambda j: MockGPUExecutor(polls_before_complete=1), clock=lambda: now3[0],
+    )
+    real_bind3 = sched3.instances.bind_lease
+    hijacked_id = [None]
+
+    def _hijack_once(job_arg, lease_arg):
+        if hijacked_id[0] is None:
+            hijacked_id[0] = job_arg["instance_id"]
+            repo3.update("instances", hijacked_id[0], {"current_job_id": "other-job-999", "state": "busy"}, OWNER["id"])
+        return real_bind3(job_arg, lease_arg)
+
+    sched3.instances.bind_lease = _hijack_once
+    job_busy = _create_a100(repo3, "conflict-recover-busy", "alloc", 3)
+    saw_busy_msg = ""
+    for _ in range(15):
+        now3[0] += 1.0
+        sched3.tick()
+        cur = repo3.get("jobs", job_busy["id"], OWNER["id"])
+        if cur.get("queue_state") == "allocation_retry" and not saw_busy_msg:
+            saw_busy_msg = cur.get("queue_message") or ""
+            break
+    assert "该实例已被其他任务占用" in saw_busy_msg
+    assert "自动解绑旧实例" in saw_busy_msg
+    other_inst = repo3.get("instances", hijacked_id[0], OWNER["id"])
+    assert other_inst["state"] == "busy"
+    assert other_inst["current_job_id"] == "other-job-999"
+
+    # Once the other job releases its instance, our retried job immediately allocates a fresh one and finishes.
+    repo3.update("instances", hijacked_id[0], {"current_job_id": None, "state": "deleted", "runtime_deleted": True}, OWNER["id"])
+    for _ in range(30):
+        now3[0] += 2.0
+        sched3.tick()
+        if repo3.get("jobs", job_busy["id"], OWNER["id"])["state"] == "completed":
+            break
+    done_busy = repo3.get("jobs", job_busy["id"], OWNER["id"])
+    assert done_busy["state"] == "completed"
+    assert done_busy["instance_id"] != hijacked_id[0]

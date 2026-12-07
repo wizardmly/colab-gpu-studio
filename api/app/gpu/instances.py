@@ -613,6 +613,8 @@ class InstanceService:
             instance = self._instance_for_job(session, job)
             if instance is None:
                 raise AllocationError("job has no instance")
+            if instance.state == "deleted":
+                return self._dict(instance)
             data = self._data(instance)
             if data.get("current_job_id") not in {None, job.get("id")}:
                 raise InstanceConflict("instance is owned by another job")

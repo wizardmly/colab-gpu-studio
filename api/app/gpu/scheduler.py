@@ -25,6 +25,7 @@ from .compute import (
     default_provider_factory,
 )
 from .google import GoogleError
+from .instances import InstanceServiceError
 from .mcp import MCPError, MCPGPUExecutor, MCPRateLimited, MCPTransient
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
@@ -523,7 +524,7 @@ class Scheduler:
         try:
             instance = self._instance_call("bind_lease", self._instance_job(job), lease)
         except Exception as exc:
-            raise SchedulerError(f"instance lease binding failed: {self._safe_error(exc)}") from exc
+            raise SchedulerError(f"实例租约绑定冲突：{self._safe_error(exc)}") from exc
         patch = {"instance_id": job["instance_id"], "instance_bound": True}
         if job.get("account_id"):
             patch["account_id"] = job["account_id"]
@@ -636,7 +637,12 @@ class Scheduler:
         if lease.get("handle") or int(lease.get("create_attempts") or 0):
             return job
         instance = self._service_instance_for_job(job)
-        if not instance or instance.get("state") != "releasing" or instance.get("lease_id") not in (None, lease["id"]):
+        if (
+            not instance
+            or instance.get("state") != "releasing"
+            or instance.get("lease_id") not in (None, lease["id"])
+            or instance.get("current_job_id") not in (None, job["id"])
+        ):
             return job
         instance = self._instance_call("mark_deleted", job.get("owner_id"), job["instance_id"], confirmed=True)
         return self._merge_instance(job, instance)
@@ -910,13 +916,26 @@ class Scheduler:
                 payload[key] = job[key]
         return self._create("leases", job["owner_id"], payload)
 
+    _INSTANCE_ERROR_ZH = {
+        "instance is owned by another job": "该实例已被其他任务占用",
+        "unknown instance cannot be advanced": "实例处于未知状态，无法继续推进",
+        "job already belongs to another instance": "当前任务已绑定到其他实例",
+        "job has no instance": "当前任务未关联到有效实例",
+        "instance version conflict": "实例状态发生并发更新冲突",
+        "instance can no longer be retained": "当前实例已不可继续保留",
+        "idempotency key was used with a different body": "相同幂等键被用于不同请求参数",
+    }
+
     @staticmethod
     def _safe_error(exc: Exception) -> str:
-        """Expose only messages from deliberately safe adapter exception classes."""
-        if not isinstance(exc, (ComputeError, GoogleError, MCPError)):
+        """Expose only messages from deliberately safe adapter/domain exception classes."""
+        if not isinstance(exc, (ComputeError, GoogleError, MCPError, InstanceServiceError)):
             logging.getLogger(__name__).warning("unexpected GPU error: %s: %s", type(exc).__name__, str(exc)[:300])
             return f"GPU operation failed ({type(exc).__name__})"
-        message = str(exc).replace("token", "[redacted]").replace("secret", "[redacted]")
+        raw = str(exc).strip()
+        if isinstance(exc, InstanceServiceError):
+            raw = Scheduler._INSTANCE_ERROR_ZH.get(raw, raw)
+        message = raw.replace("token", "[redacted]").replace("secret", "[redacted]")
         return message[:1400] or "GPU operation failed"
 
     @staticmethod
@@ -1750,6 +1769,7 @@ class Scheduler:
         "gpu_create_failed",
         "gpu_runtime_inspect_failed",
         "gpu_runtime_missing",
+        "gpu_instance_conflict",
     })
     _RETRYABLE_RUNTIME_ERRORS = frozenset({
         "gpu_start_failed",
@@ -1804,20 +1824,26 @@ class Scheduler:
         cap = max(base, float(getattr(self.config, "capacity_retry_max_seconds", 60.0)))
         # Clamp exponent so unlimited retries (e.g. attempt #500) never overflow float(2 ** n).
         delay = min(cap, base * (2 ** min(10, max(0, next_retry - 1))))
+        if error_code == "gpu_instance_conflict":
+            delay = min(delay, 5.0)
         retry_at = self.clock() + delay
         gpu_label = "CPU" if (job.get("prep") or snapshot.get("prep")) else self._job_gpu_label(job)
         delay_text = f"{int(round(delay))} 秒" if delay >= 1 else "稍候"
         is_runtime_err = error_code in self._RETRYABLE_RUNTIME_ERRORS
         if error_code == "gpu_capacity_unavailable":
             reason = "暂时无空闲算力"
+        elif error_code == "gpu_instance_conflict":
+            detail = str(job.get("error_message") or "").removeprefix("实例租约绑定冲突：").strip()
+            reason = f"实例绑定冲突（{detail}）" if detail else "实例绑定冲突"
         elif is_runtime_err:
             reason = "运行异常"
         else:
             reason = "申请过程异常"
+        action_prefix = "自动解绑旧实例并" if error_code == "gpu_instance_conflict" else "自动"
         if unlimited:
-            note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry} 次重试（无限重试，可随时取消）"
+            note = f"{gpu_label} {reason}，{delay_text}后{action_prefix}第 {next_retry} 次重试（无限重试，可随时取消）"
         else:
-            note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry}/{max_retries} 次重试"
+            note = f"{gpu_label} {reason}，{delay_text}后{action_prefix}第 {next_retry}/{max_retries} 次重试"
         return requeue(
             job["id"],
             job["owner_id"],
@@ -2019,7 +2045,22 @@ class Scheduler:
         if handed_off is not None:
             return handed_off
         final_state = job.get("cleanup_final_state") or job.get("requested_outcome") or "failed"
-        if self._is_v020_job(job) and job.get("instance_id"):
+        skip_instance_complete = False
+        if (
+            self._is_v020_job(job)
+            and job.get("instance_id")
+            and job.get("error_code") == "gpu_instance_conflict"
+            and (not lease or (not lease.get("handle") and not int(lease.get("create_attempts") or 0)))
+        ):
+            existing_inst = self._service_instance_for_job(job)
+            if (
+                existing_inst is None
+                or existing_inst.get("state") in {"deleted", "unknown", "cleanup_pending", "quarantined"}
+                or existing_inst.get("current_job_id") not in {None, job["id"]}
+            ):
+                # Never touch another job's live instance or resurrect a deleted/fenced instance.
+                skip_instance_complete = True
+        if self._is_v020_job(job) and job.get("instance_id") and not skip_instance_complete:
             try:
                 job, instance = self._complete_instance(job, final_state == "completed")
             except SchedulerError as exc:

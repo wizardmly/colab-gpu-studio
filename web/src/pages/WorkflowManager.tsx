@@ -1,7 +1,8 @@
-import { Fragment, useCallback, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, HardDrive, Search } from 'lucide-react';
 import type { GpuWorkflow } from '../lib/gpu-api';
 import type { GpuAccount } from '../components/AccountDirectory';
+import { ComfyImportWizard } from '../components/ComfyImportWizard';
 import { Pager } from '../components/ui';
 import { WorkflowActivationPanel } from '../components/WorkflowActivation';
 import { WorkflowCachePanel } from '../components/WorkflowCachePanel';
@@ -45,6 +46,7 @@ export function WorkflowsPanel({
   onOpenJob?: (jobId: string, projectId?: string) => void;
   onUseProject?: (projectId: string) => void;
 }) {
+  const [importMode, setImportMode] = useState<'comfy' | 'bundle'>('comfy');
   const [text, setText] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
@@ -53,6 +55,7 @@ export function WorkflowsPanel({
   const [previewing, setPreviewing] = useState<GpuWorkflow | null>(null);
   const [openKeys, setOpenKeys] = useState<Set<string>>(new Set());
   const [showAll, setShowAll] = useState<Set<string>>(new Set());
+  const [focusKey, setFocusKey] = useState<string | null>(null);
   const [watch, setWatch] = useState<Record<string, ActivationWatch>>(() => readActivationWatch());
   const fileRef = useRef<HTMLInputElement>(null);
   const rememberWatch = useCallback((workflowId: string, next: ActivationWatch | null) => {
@@ -78,11 +81,20 @@ export function WorkflowsPanel({
     return list.sort((a, b) => a.key.localeCompare(b.key));
   }, [workflows]);
 
-    const q = query.trim().toLowerCase();
+  const q = query.trim().toLowerCase();
   const visible = groups.filter((g) => !q || g.items.some((item) => workflowSearchText(item).toLowerCase().includes(q)) || `${g.key} ${g.modelId}`.toLowerCase().includes(q));
   const pages = Math.max(1, Math.ceil(visible.length / GROUPS_PER_PAGE));
   const safePage = Math.min(page, pages - 1);
   const slice = visible.slice(safePage * GROUPS_PER_PAGE, (safePage + 1) * GROUPS_PER_PAGE);
+
+  useEffect(() => {
+    if (!focusKey) return;
+    const idx = groups.findIndex((g) => g.key === focusKey);
+    if (idx >= 0) {
+      setPage(Math.floor(idx / GROUPS_PER_PAGE));
+      setFocusKey(null);
+    }
+  }, [focusKey, groups]);
 
   const toggle = (set: Set<string>, setter: (s: Set<string>) => void, key: string) => {
     const next = new Set(set);
@@ -93,19 +105,54 @@ export function WorkflowsPanel({
   return (
     <div className={styles.stack}>
       <details className="foldable">
-        <summary>导入新工作流（高级）</summary>
+        <summary>导入新工作流（ComfyUI 一键导入 / 高级 JSON）</summary>
         <div className="foldContent">
-          <p className="muted small">粘贴或选择工作流 JSON（含 manifest、api_graph、object_info）。导入后只是草稿，需要校验、发布后才能使用。</p>
-          <textarea className={styles.code} placeholder="在这里粘贴工作流 JSON" value={text} onChange={(e) => setText(e.target.value)} />
-          <div className="actions">
-            <button className="button secondary small" type="button" onClick={() => fileRef.current?.click()}>选择 JSON 文件</button>
-            <input ref={fileRef} hidden type="file" accept="application/json,.json" onChange={async (e) => {
-              const file = e.target.files?.[0];
-              if (file) setText(await file.text());
-              e.target.value = '';
-            }} />
-            <button className="button small" type="button" disabled={!text.trim()} onClick={() => onImport(text)}>导入为草稿</button>
+          <div className={styles.importModeTabs} role="tablist" aria-label="导入方式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={importMode === 'comfy'}
+              className={`button small ${importMode === 'comfy' ? '' : 'secondary'}`}
+              onClick={() => setImportMode('comfy')}
+            >
+              ComfyUI API JSON 一键导入（推荐）
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={importMode === 'bundle'}
+              className={`button small ${importMode === 'bundle' ? '' : 'secondary'}`}
+              onClick={() => setImportMode('bundle')}
+            >
+              高级 Studio Bundle JSON
+            </button>
           </div>
+
+          {importMode === 'comfy' ? (
+            <ComfyImportWizard
+              onImported={(wf) => {
+                setQuery('');
+                setFocusKey(wf.workflow_key);
+                setOpenKeys((curr) => new Set(curr).add(wf.workflow_key));
+                setActivating(wf.id);
+                onActivated();
+              }}
+            />
+          ) : (
+            <div className={styles.stack}>
+              <p className="muted small">粘贴或选择完整 Studio Bundle JSON（含 manifest、api_graph、object_info）。导入后只是草稿，需要校验、发布后才能使用。</p>
+              <textarea className={styles.code} placeholder="在这里粘贴工作流 JSON" value={text} onChange={(e) => setText(e.target.value)} />
+              <div className="actions">
+                <button className="button secondary small" type="button" onClick={() => fileRef.current?.click()}>选择 JSON 文件</button>
+                <input ref={fileRef} hidden type="file" accept="application/json,.json" onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (file) setText(await file.text());
+                  e.target.value = '';
+                }} />
+                <button className="button small" type="button" disabled={!text.trim()} onClick={() => onImport(text)}>导入为草稿</button>
+              </div>
+            </div>
+          )}
         </div>
       </details>
 

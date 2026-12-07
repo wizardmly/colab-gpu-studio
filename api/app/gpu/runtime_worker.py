@@ -67,6 +67,8 @@ REVIEWED_CUSTOM_NODES = {
         "comfyui-krea2-conditioning",
 }
 REPO_ID = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GITHUB_REPO_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+CUSTOM_NODE_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 
 # Retained Comfy services deliberately have no payload-controlled filesystem or
 # network address.  The root is fixed in the worker image; tests may replace the
@@ -478,13 +480,29 @@ def _snapshot(payload: dict) -> tuple[dict, dict, dict]:
 
 
 def _reviewed_custom_nodes(items: Any) -> list[dict]:
-    """Each entry must be exactly a pinned (repo, commit) from REVIEWED_CUSTOM_NODES."""
+    """Allow curated pins or admin-reviewed GitHub repositories pinned to an exact 40-char commit."""
     items = items or []
     if not isinstance(items, list):
         raise WorkerError("custom_nodes must be a list")
     for item in items:
-        if not isinstance(item, dict) or REVIEWED_CUSTOM_NODES.get((item.get("repo"), item.get("commit"))) != item.get("dir"):
+        if not isinstance(item, dict):
             raise WorkerError("custom node is not a reviewed, pinned repository")
+        repo = item.get("repo")
+        commit = item.get("commit")
+        directory = item.get("dir")
+        if REVIEWED_CUSTOM_NODES.get((repo, commit)) == directory:
+            continue
+        if (
+            item.get("reviewed") is True
+            and isinstance(repo, str)
+            and GITHUB_REPO_URL.fullmatch(repo)
+            and isinstance(commit, str)
+            and COMMIT.fullmatch(commit)
+            and isinstance(directory, str)
+            and CUSTOM_NODE_DIR.fullmatch(directory)
+        ):
+            continue
+        raise WorkerError("custom node is not a reviewed, pinned repository")
     return items
 
 
@@ -497,6 +515,20 @@ def _install_custom_nodes(comfy: Path, items: list[dict], timeout: float) -> Non
         _run(["git", "init", "-q"], cwd=folder, timeout=30)
         _run(["git", "fetch", "-q", "--depth", "1", item["repo"], item["commit"]], cwd=folder, timeout=timeout)
         _run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=folder, timeout=timeout)
+        req_file = folder / "requirements.txt"
+        if item.get("install_requirements") is True and req_file.is_file():
+            safe_lines = [
+                line.strip()
+                for line in req_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if line.strip()
+                and not line.strip().startswith("#")
+                and not line.strip().startswith("-")
+                and not _is_system_gpu_entry(re.split(r"[<>=!~;\s\[]", line.strip(), maxsplit=1)[0])
+            ]
+            if safe_lines:
+                _log(f"安装自定义节点依赖 {item['dir']}（{len(safe_lines)} 项）")
+                base = [sys.executable, "-u", "-m", "pip", "install", "--disable-pip-version-check"]
+                _run([*base, *safe_lines], cwd=folder, timeout=timeout, capture=False)
     _verify_custom_nodes(comfy, items)
 
 

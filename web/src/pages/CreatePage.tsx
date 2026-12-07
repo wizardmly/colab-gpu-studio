@@ -34,6 +34,12 @@ type Category = 'image' | 'video';
 export type RuntimeChoice = RuntimeSelectionValue;
 
 const isVideoKey = (key: string) => /i2v|video|ref2v|t2v/i.test(key);
+const workflowCategory = (wf: GpuWorkflow): Category => {
+  const mod = String((wf.manifest as { modality?: unknown } | undefined)?.modality || '').toLowerCase();
+  if (mod === 'video') return 'video';
+  if (mod === 'image') return 'image';
+  return isVideoKey(wf.workflow_key) ? 'video' : 'image';
+};
 
 const LIFECYCLE_SHORT: Record<RuntimeLifecycle, string> = {
   save: '跑完释放',
@@ -154,7 +160,7 @@ export function CreatePanel({
   const families = useMemo(() => {
     const map = new Map<string, { key: string; modelId: string; items: GpuWorkflow[]; category: Category }>();
     workflows.forEach((wf) => {
-      const fam = map.get(wf.workflow_key) || { key: wf.workflow_key, modelId: wf.model_id, items: [], category: isVideoKey(wf.workflow_key) ? 'video' as Category : 'image' as Category };
+      const fam = map.get(wf.workflow_key) || { key: wf.workflow_key, modelId: wf.model_id, items: [], category: workflowCategory(wf) };
       fam.items.push(wf);
       map.set(wf.workflow_key, fam);
     });

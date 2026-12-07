@@ -20,6 +20,13 @@ from fastapi import APIRouter, Depends, Request
 from .common import APIError, admin, current_user, get_store, ok, own
 from .compute_routes import _require_account
 from .gpu.colab import GoogleColabProvider
+from .gpu.comfy_importer import (
+    ComfyImportError,
+    analyze_comfy_api_graph,
+    build_comfy_bundle,
+    resolve_hf_weight,
+    validate_custom_node_entries,
+)
 from .gpu.compute import GpuConfig
 from .gpu.google import GoogleService
 from .gpu.inputs import resolve_input_images
@@ -27,8 +34,9 @@ from .gpu.manifest import bind_parameters, digest, resolve_parameters, validate_
 from .gpu.prep import create_prep_job, prep_idempotency_key, prep_jobs_for
 from .gpu.rates import estimate as estimate_units
 from .gpu.rates import mode_param
+from .gpu.registry import Registry
 from .gpu.repository import Repository
-from .gpu.runtime_worker import REVIEWED_CUSTOM_NODES, _reviewed_custom_nodes, _validate_weights
+from .gpu.runtime_worker import REVIEWED_CUSTOM_NODES, _validate_weights
 from .gpu.scheduler import Scheduler
 from .storage import read_asset
 
@@ -148,9 +156,9 @@ def _review_manifest(row: dict) -> tuple[dict, list[str], str, list[dict]]:
         raise APIError("REVIEW_INVALID", "manifest.dependencies缺失")
     commit = _fixed_commit(dependencies.get("comfyui_commit"), "dependencies.comfyui_commit")
     try:
-        custom_nodes = _reviewed_custom_nodes(dependencies.get("custom_nodes"))
+        custom_nodes = validate_custom_node_entries(dependencies.get("custom_nodes"))
     except Exception as exc:
-        raise APIError("REVIEW_INVALID", "custom_nodes 只允许已审核并锁定提交的仓库") from exc
+        raise APIError("REVIEW_INVALID", f"custom_nodes 只允许锁定 40 位提交的 GitHub 仓库：{exc}") from exc
     weights = dependencies.get("weight_files")
     try:
         checked = _validate_weights({"weight_files": weights})
@@ -183,6 +191,10 @@ def _review_manifest(row: dict) -> tuple[dict, list[str], str, list[dict]]:
 def _reviewed_snapshot(row: dict) -> dict:
     manifest, allowlist, commit, weights = _review_manifest(row)
     snapshot_manifest = copy.deepcopy(manifest)
+    reviewed_nodes = [
+        {**node, "reviewed": True}
+        for node in validate_custom_node_entries(manifest["dependencies"].get("custom_nodes"))
+    ]
     # These top-level fields are the adapter contract.  Keep both commit names
     # during the transition so runtime_worker and older Comfy adapters agree.
     snapshot_manifest.update(
@@ -192,7 +204,7 @@ def _reviewed_snapshot(row: dict) -> dict:
             "node_allowlist": allowlist,
             "comfyui_commit": commit,
             "comfy_commit": commit,
-            "custom_nodes": list(manifest["dependencies"].get("custom_nodes") or []),
+            "custom_nodes": reviewed_nodes,
             "weight_files": weights,
         }
     )
@@ -573,13 +585,17 @@ def review_workflow(
     model = _model(repo, user["id"], row.get("model_id"))
     _reviewed_model(model)
     manifest, allowlist, commit, weights = _review_manifest(row)
+    reviewed_nodes = [
+        {**node, "reviewed": True}
+        for node in validate_custom_node_entries(manifest["dependencies"].get("custom_nodes"))
+    ]
     reviewed_manifest = copy.deepcopy(manifest)
     reviewed_manifest.update(
         {
             "node_allowlist": allowlist,
             "comfyui_commit": commit,
             "comfy_commit": commit,
-            "custom_nodes": list(manifest["dependencies"].get("custom_nodes") or []),
+            "custom_nodes": reviewed_nodes,
             "weight_files": weights,
         }
     )
@@ -826,6 +842,83 @@ def _prepare_account_ids(repo, owner_id, requested_account_id):
     if not GoogleService(repo, owner_id, account_id=drive_account_id).status().get("drive", {}).get("connected"):
         raise APIError("DRIVE_NOT_CONNECTED", "所选存储账号尚未完成Drive OAuth授权")
     return account_id, drive_account_id
+
+
+@router.post("/workflows/analyze-comfy")
+def analyze_comfy_workflow(body: dict, request: Request, user=Depends(current_user)):  # noqa: B008
+    """Parse a standard ComfyUI API JSON into suggested weights, parameters, and metadata."""
+    _admin(user)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体必须是对象")
+    raw = body.get("raw_json", body.get("api_graph", body))
+    try:
+        result = analyze_comfy_api_graph(raw)
+    except ComfyImportError as exc:
+        raise APIError("COMFY_JSON_INVALID", str(exc), 422) from exc
+    return ok(result, request)
+
+
+@router.post("/workflows/resolve-hf-weight")
+def resolve_huggingface_weight(body: dict, request: Request, user=Depends(current_user)):  # noqa: B008
+    """Resolve exact 40-char commit, 64-char sha256, size, and license from a Hugging Face file URL."""
+    import os
+
+    _admin(user)
+    if os.getenv("STUDIO_OFFLINE_TEST") == "1":
+        raise APIError("OFFLINE_MODE", "离线测试模式不允许联网解析 Hugging Face 元数据", 409)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体必须是对象")
+    try:
+        resolved = resolve_hf_weight(
+            str(body.get("url") or body.get("repo_id") or ""),
+            filename=body.get("filename"),
+            revision=body.get("revision"),
+        )
+    except ComfyImportError as exc:
+        raise APIError("HF_RESOLVE_FAILED", str(exc), 422) from exc
+    return ok(resolved, request)
+
+
+@router.post("/workflows/import-comfy", status_code=201)
+def import_comfy_workflow(
+    body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)
+):  # noqa: B008
+    """One-click import of a standard ComfyUI API workflow: auto-register model, build bundle, validate."""
+    _admin(user)
+    try:
+        model_spec, bundle = build_comfy_bundle(body)
+    except ComfyImportError as exc:
+        raise APIError("WORKFLOW_IMPORT_INVALID", str(exc), 422) from exc
+
+    repo = Repository(st)
+    registry = Registry(repo)
+    registry.bootstrap(user["id"])
+
+    existing_model = next(
+        (m for m in registry.models(user["id"]) if m.get("model_id") == model_spec["model_id"]),
+        None,
+    )
+    if existing_model is None:
+        model_row = repo.create(
+            "models",
+            user["id"],
+            {
+                **model_spec,
+                "enabled": False,
+                "is_mock": False,
+                "disabled_reason": "用户导入的新模型，请在工作流列表点「一键启用」完成许可确认与真机冒烟。",
+            },
+        )
+    else:
+        model_row = existing_model
+
+    try:
+        imported = registry.import_workflow(user["id"], bundle)
+        validated = registry.validate(user["id"], imported["id"])
+    except ValueError as exc:
+        raise APIError("WORKFLOW_IMPORT_CONFLICT", str(exc), 409) from exc
+
+    return ok({"workflow": validated, "model": model_row}, request, 201)
 
 
 @router.get("/workflows/{workflow_id}/cache-status")

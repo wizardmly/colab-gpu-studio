@@ -8,7 +8,7 @@ import re
 import time
 from pathlib import Path
 
-from .manifest import digest, validate_manifest
+from .manifest import _DANGEROUS, digest, validate_manifest
 from .repository import Repository
 
 _TEMPLATE_DIR = Path(__file__).with_name("templates") / "demo-mock"
@@ -295,8 +295,15 @@ class Registry:
             classes = {
                 node.get("class_type") for node in row.get("api_graph", {}).values() if isinstance(node, dict)
             }
-            if not classes.issubset(_PUBLISH_NODE_ALLOWLIST):
-                raise ValueError("真实workflow包含未通过固定allowlist审查的节点")
+            if any(
+                not isinstance(ct, str) or not ct or any(tok in ct.lower().replace("_", "") for tok in _DANGEROUS)
+                for ct in classes
+            ):
+                raise ValueError("真实workflow包含危险节点类型，禁止发布")
+            reviewed_allowlist = set((row.get("manifest") or {}).get("node_allowlist") or ())
+            effective_allowlist = _PUBLISH_NODE_ALLOWLIST | reviewed_allowlist
+            if not classes.issubset(effective_allowlist):
+                raise ValueError("真实workflow包含未通过审查allowlist的节点")
         for sibling in self.workflows(owner_id):
             if sibling.get("workflow_key") == row.get("workflow_key") and sibling.get("active"):
                 self.repo.update("workflows", sibling["id"], {"active": False}, owner_id)

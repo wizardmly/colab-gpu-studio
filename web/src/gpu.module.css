@@ -681,3 +681,33 @@
 .cacheOk { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: 0.76rem; font-weight: 600; color: var(--good); }
 .cacheMiss { flex: none; font-size: 0.76rem; color: var(--warn); font-weight: 600; }
 .cacheActions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+
+/* ComfyUI 引导式导入向导 */
+.importModeTabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.importWizard { display: grid; gap: 12px; }
+.wizardSummary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--bg); }
+.wizardSummary > span { display: grid; gap: 2px; min-width: 0; }
+.wizardSection { display: grid; gap: 8px; padding: 12px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--card); }
+.wizardSectionHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.wizardTitle { margin: 0; font-size: 0.86rem; font-weight: 600; }
+.wizardGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.wizardField { display: grid; gap: 4px; font-size: 0.78rem; color: var(--text-2); }
+.wizardField input, .wizardField select { min-width: 0; width: 100%; }
+.wizardList { display: grid; gap: 8px; }
+.weightCard { display: grid; gap: 8px; padding: 10px; border-radius: var(--r-sm); border: 1px solid var(--line); background: var(--bg); }
+.weightCard[data-ready="true"] { border-color: var(--good-line); }
+.weightCardHead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.weightTargetInput { flex: 1 1 220px; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; }
+.weightBody { display: grid; gap: 6px; }
+.hfResolveRow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.hfResolveRow input { flex: 1 1 240px; min-width: 0; }
+.weightReadyNote { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 0; font-size: 0.76rem; color: var(--good); overflow-wrap: anywhere; }
+.inlineFold { border: 1px dashed var(--line); border-radius: var(--r-sm); padding: 8px 10px; background: var(--card); }
+.inlineFold summary { cursor: pointer; font-weight: 500; }
+.paramCheckList { display: grid; gap: 6px; }
+.paramCheckRow { display: grid; grid-template-columns: minmax(120px, 0.9fr) minmax(130px, 1fr) minmax(140px, 1.2fr); gap: 8px; align-items: center; padding: 6px 8px; border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--line); }
+.paramCheckRow input[type="text"], .paramCheckRow input:not([type]) { min-width: 0; width: 100%; }
+.wizardFooter { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-top: 4px; }
+@media (max-width: 680px) {
+  .paramCheckRow { grid-template-columns: 1fr; }
+}

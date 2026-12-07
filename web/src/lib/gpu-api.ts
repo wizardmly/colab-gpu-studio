@@ -305,6 +305,106 @@ export const prepareWorkflowCache = (
   `/api/gpu/workflows/${encodeURIComponent(id)}/prepare`,
   { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) },
 );
+
+export interface ComfyAnalyzedWeight {
+  target: string;
+  filename: string;
+  folder: string;
+  node_id?: string;
+  class_type?: string;
+  input_name?: string;
+  source: 'huggingface' | 'drive';
+  repo_id: string;
+  revision: string;
+  sha256: string;
+  size: number | null;
+  drive_file_id?: string;
+  url?: string;
+  license?: string;
+  source_url?: string;
+}
+
+export interface ComfyAnalyzedParameter {
+  key: string;
+  label: string;
+  type: string;
+  default: unknown;
+  binding: { node: string; input: string };
+  selected: boolean;
+  required?: boolean;
+  node_class?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  description?: string;
+}
+
+export interface ComfyCustomNodeEntry {
+  repo: string;
+  commit: string;
+  dir: string;
+  install_requirements?: boolean;
+}
+
+export interface ComfyAnalysisResult {
+  api_graph: Record<string, unknown>;
+  node_count: number;
+  node_types: string[];
+  modality: 'image' | 'video';
+  suggested_key: string;
+  suggested_title: string;
+  default_gpu: { variant: string; accelerator: string; shape: string };
+  comfyui_commit: string;
+  weights: ComfyAnalyzedWeight[];
+  parameters: ComfyAnalyzedParameter[];
+}
+
+export interface ResolvedHfWeight {
+  source: 'huggingface';
+  repo_id: string;
+  filename: string;
+  revision: string;
+  sha256: string;
+  size: number;
+  license: string;
+  source_url: string;
+}
+
+export interface ComfyImportPayload {
+  api_graph: Record<string, unknown>;
+  workflow_key: string;
+  model_id?: string;
+  title: string;
+  description?: string;
+  version?: string;
+  modality: 'image' | 'video';
+  comfyui_commit: string;
+  compute_spec: { variant: string; accelerator: string; shape: string };
+  max_runtime_minutes?: number;
+  license?: string;
+  source_url?: string;
+  weights: Array<{
+    source: 'huggingface' | 'drive';
+    target: string;
+    sha256: string;
+    size?: number | null;
+    repo_id?: string;
+    filename?: string;
+    revision?: string;
+    drive_file_id?: string;
+  }>;
+  custom_nodes?: ComfyCustomNodeEntry[];
+  parameters: ComfyAnalyzedParameter[];
+}
+
+export const analyzeComfyWorkflow = (rawJson: string | Record<string, unknown>) =>
+  apiFetch<ComfyAnalysisResult>('/api/gpu/workflows/analyze-comfy', post({ raw_json: rawJson }));
+
+export const resolveHfWeight = (body: { url?: string; repo_id?: string; filename?: string; revision?: string }) =>
+  apiFetch<ResolvedHfWeight>('/api/gpu/workflows/resolve-hf-weight', post(body));
+
+export const importComfyWorkflow = (payload: ComfyImportPayload) =>
+  apiFetch<{ workflow: GpuWorkflow; model: GpuModel }>('/api/gpu/workflows/import-comfy', post(payload));
 export const getGpuPresets = () => apiFetch<GpuPreset[]>('/api/gpu/presets');
 export const saveGpuPreset = (body: { name: string; workflow_version_id: string; overrides: Record<string, unknown> }) => apiFetch<GpuPreset>('/api/gpu/presets', post(body));
 

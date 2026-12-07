@@ -821,3 +821,105 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(retryingHtml, /重试申请 H100/);
   assert.match(retryingHtml, /H100 暂时无空闲算力，15 秒后自动第 1\/5 次重试/);
 });
+
+test('WorkflowsPanel renders guided ComfyUI importer wizard and CreatePanel honors manifest.modality', async () => {
+  const apiSource = readFileSync('src/lib/gpu-api.ts', 'utf8');
+  assert.match(apiSource, /export const analyzeComfyWorkflow\b/);
+  assert.match(apiSource, /export const resolveHfWeight\b/);
+  assert.match(apiSource, /export const importComfyWorkflow\b/);
+
+  const React = requireFromWeb('react');
+  const { renderToStaticMarkup } = requireFromWeb('react-dom/server');
+  const { WorkflowsPanel, CreatePanel } = await loadSsrExports(
+    `export { WorkflowsPanel } from './src/pages/WorkflowManager.tsx';
+     export { CreatePanel } from './src/pages/CreatePage.tsx';`,
+    'comfy-importer-ssr-entry.ts',
+  );
+
+  const noop = () => {};
+  const wfHtml = renderToStaticMarkup(React.createElement(WorkflowsPanel, {
+    workflows: [],
+    onImport: noop,
+    onValidate: noop,
+    onPublish: noop,
+    onRollback: noop,
+    onActivated: noop,
+  }));
+  assert.match(wfHtml, /导入新工作流（ComfyUI 一键导入 \/ 高级 JSON）/);
+  assert.match(wfHtml, /ComfyUI API JSON 一键导入（推荐）/);
+  assert.match(wfHtml, /高级 Studio Bundle JSON/);
+  assert.match(wfHtml, /解析 ComfyUI 工作流/);
+
+  // A custom video workflow whose workflow_key does NOT match /i2v|video|ref2v|t2v/ must still categorize under 视频生成 via manifest.modality.
+  const customVideoManifest = {
+    model_id: 'wan21-custom',
+    title: 'Wan 2.1 自定义工作流',
+    modality: 'video',
+    compute_spec: { variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD' },
+    parameters: [{ key: 'prompt', label: '提示词', type: 'string', default: '' }],
+  };
+  const customVideoWf = {
+    id: 'wf-custom-vid',
+    workflow_key: 'wan21-my-clips',
+    workflow_version: '1.0.0',
+    model_id: 'wan21-custom',
+    state: 'published',
+    active: true,
+    manifest: customVideoManifest,
+  };
+  const createHtml = renderToStaticMarkup(React.createElement(CreatePanel, {
+    projectId: 'proj-1',
+    models: [{ model_id: 'wan21-custom', display_name: 'Wan 2.1 自定义工作流', enabled: true }],
+    workflows: [customVideoWf],
+    presets: [],
+    settings: realSettings,
+    manifest: customVideoManifest,
+    params: { prompt: 'ocean waves' },
+    setParams: noop,
+    gallery: [],
+    outputs: [],
+    jobs: [],
+    selectedAssets: [],
+    setSelectedAssets: noop,
+    uploadProgress: {},
+    onUpload: async () => null,
+    modelId: 'wan21-custom',
+    setModelId: noop,
+    workflowId: 'wf-custom-vid',
+    setWorkflowId: noop,
+    runtime: 'colab',
+    setRuntime: noop,
+    maxRuntime: 60,
+    setMaxRuntime: noop,
+    runtimeCap: 60,
+    runtimeError: '',
+    timeoutRisk: '',
+    batchCount: 1,
+    setBatchCount: noop,
+    batchMode: 'smart',
+    setBatchMode: noop,
+    runtimeChoice: {
+      accountId: null,
+      instanceId: null,
+      lifecycle: 'smart',
+      retainIdleMinutes: 15,
+      gpuSelection: 'workflow',
+      requestedSpec: null,
+      queueMode: 'queue',
+      failureRetry: 'alloc',
+      failureRetryMax: 15,
+    },
+    accounts: [usableAccount],
+    instances: [],
+    specs: [],
+    onCheckGpu: noop,
+    onRuntimeChoiceChange: noop,
+    loading: '',
+    error: '',
+    onSubmit: noop,
+    onApplyPreset: noop,
+    onSavePreset: noop,
+  }));
+  assert.match(createHtml, /Wan 2\.1 自定义工作流/);
+  assert.match(createHtml, /aria-current="page"[^>]*>[\s\S]*视频生成[\s\S]*1 个可用模型/);
+});

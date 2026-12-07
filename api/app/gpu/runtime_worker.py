@@ -47,7 +47,9 @@ DRIVE_CHUNK_THRESHOLD = 64 * 1024 * 1024
 DRIVE_RANGE_CHUNK_SIZE = 64 * 1024 * 1024
 DRIVE_RANGE_WORKERS = 6
 DRIVE_FETCH_RETRIES = 4
+DRIVE_UPLOAD_RETRIES = 5
 DRIVE_RETRYABLE_CODES = frozenset({429, 500, 502, 503, 504})
+_RANGE_END_RE = re.compile(r"bytes\s*=\s*\d+-(\d+)", re.IGNORECASE)
 _SYSTEM_GPU_PREFIXES = (
     "torch", "torchvision", "torchaudio", "triton", "nvidia",
     "cuda", "cudnn", "cublas", "cufft", "curand", "cusolver", "cusparse",
@@ -1289,6 +1291,25 @@ class DriveCache:
             f"耗时 {elapsed:.1f}s（{speed_mbs:.0f} MB/s）"
         )
 
+    def _query_upload_offset(self, location: str, size: int) -> tuple[int, dict | None]:
+        """Ask Google Drive how many bytes of a resumable upload session have already committed."""
+        try:
+            with self._open(
+                "PUT",
+                location,
+                body=b"",
+                headers={"Content-Range": f"bytes */{size}", "Content-Length": "0"},
+                timeout=60,
+            ) as response:
+                raw = response.read(1024 * 1024)
+            return size, json.loads(raw.decode("utf-8")) if raw else {}
+        except HTTPError as exc:
+            if exc.code == 308:
+                header = (exc.headers or {}).get("Range", "") if exc.headers else ""
+                match = _RANGE_END_RE.search(header)
+                return (int(match.group(1)) + 1 if match else 0), None
+            raise
+
     def store(self, target: str, source: Path, sha256: str, md5: str, size: int) -> None:
         _log(f"上传 Drive 缓存 {target}，共 {size} 字节")
         parent, name = self._parent(target, create=True)
@@ -1298,7 +1319,7 @@ class DriveCache:
             "parents": [parent],
             "appProperties": {"sha256": sha256, "size": str(size)},
         }
-        init = self._open(
+        init = self._open_with_retry(
             "POST",
             f"{DRIVE_UPLOAD}/files?uploadType=resumable&fields=id,size,md5Checksum",
             body=json.dumps(metadata).encode(),
@@ -1308,6 +1329,7 @@ class DriveCache:
                 "X-Upload-Content-Type": "application/octet-stream",
             },
             timeout=60,
+            retries=DRIVE_FETCH_RETRIES,
         )
         with init:
             location = init.headers.get("Location", "")
@@ -1318,13 +1340,17 @@ class DriveCache:
         with source.open("rb") as stream:
             offset = 0
             while offset < size:
+                stream.seek(offset)
                 chunk = stream.read(min(UPLOAD_CHUNK, size - offset))
+                if not chunk:
+                    raise WorkerError("unexpected EOF reading weight file for Drive upload")
                 end = offset + len(chunk) - 1
                 headers = {
                     "Content-Range": f"bytes {offset}-{end}/{size}",
                     "Content-Type": "application/octet-stream",
                 }
-                for attempt in range(3):
+                advanced = False
+                for attempt in range(DRIVE_UPLOAD_RETRIES):
                     try:
                         with self._open(
                             "PUT", location, body=chunk, headers=headers, timeout=300
@@ -1332,17 +1358,37 @@ class DriveCache:
                             raw = response.read(1024 * 1024)
                         if raw:
                             result = json.loads(raw.decode("utf-8"))
+                        offset = end + 1
+                        advanced = True
                         break
                     except HTTPError as exc:
                         if exc.code == 308:  # chunk accepted, more expected
+                            rng = (exc.headers or {}).get("Range", "") if exc.headers else ""
+                            match = _RANGE_END_RE.search(rng)
+                            offset = int(match.group(1)) + 1 if match else end + 1
+                            advanced = True
                             break
-                        if exc.code < 500 or attempt == 2:
+                        if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_UPLOAD_RETRIES:
                             raise
                     except (URLError, OSError, TimeoutError):
-                        if attempt == 2:
+                        if attempt + 1 >= DRIVE_UPLOAD_RETRIES:
                             raise
-                    time.sleep(2**attempt)
-                offset = end + 1
+                    time.sleep(min(16, 2 ** (attempt + 1)))
+                    try:
+                        committed, final_payload = self._query_upload_offset(location, size)
+                        if final_payload is not None:
+                            result = final_payload
+                            offset = size
+                            advanced = True
+                            break
+                        if committed > offset:
+                            offset = committed
+                            advanced = True
+                            break
+                    except (HTTPError, URLError, OSError, TimeoutError):
+                        pass
+                if not advanced:
+                    raise WorkerError(f"drive upload stalled at offset {offset}/{size}")
                 if time.monotonic() - last_report >= 10:
                     _log(f"Drive 上传 {target}，{offset}/{size} 字节")
                     last_report = time.monotonic()
@@ -1515,8 +1561,11 @@ def _restore_weights(
                     cache.store(item["target"], source, sha256, md5, source.stat().st_size)
                     record["cache_stored"] = True
                 except Exception as exc:  # noqa: BLE001 - reported; the prep job is marked incomplete below
-                    record.update(cache_stored=False, cache_error=_safe_error(exc)[:200])
+                    err = _safe_error(exc)[:200]
+                    _log(f"上传 Drive 缓存失败 {item['target']}：{err}")
+                    record.update(cache_stored=False, cache_error=err)
             source.unlink(missing_ok=True)
+            shutil.rmtree(scratch / ".cache", ignore_errors=True)
         else:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             shutil.move(str(source), str(target))
@@ -1525,7 +1574,15 @@ def _restore_weights(
         _log(f"模型准备完成 {item['target']}，耗时 {record['seconds']} 秒")
         return record
 
-    outer_workers = 2 if (not prep and cache is not None) else 4
+    if prep:
+        # Process one weight file at a time on CPU prep VMs to avoid disk exhaustion on 40GB+ models.
+        results = []
+        for item in checked:
+            with tempfile.TemporaryDirectory(prefix="ai-studio-weight-") as scratch:
+                results.append(restore(item, Path(scratch)))
+        return results
+
+    outer_workers = 2 if cache is not None else 4
     with tempfile.TemporaryDirectory(prefix="ai-studio-weight-") as scratch:
         with ThreadPoolExecutor(max_workers=outer_workers) as pool:
             return list(pool.map(lambda item: restore(item, Path(scratch)), checked))
@@ -1780,9 +1837,14 @@ def _run_prep(root: Path, payload: dict, manifest: dict, stages: _Stages) -> lis
     stages.start("prep_weights")
     weights = _restore_weights(root / "ComfyUI", manifest, timeout, _drive_cache(payload), prep=True)
     stages.end()
-    failed = [item["target"] for item in weights if item.get("cache_stored") is False]
+    failed = [
+        f"{item['target']} ({item['cache_error']})" if item.get("cache_error") else item["target"]
+        for item in weights
+        if item.get("cache_stored") is False
+    ]
     if env.get("source") != "drive" and env.get("cache_stored") is not True:
-        failed.append("env")
+        env_err = env.get("cache_error")
+        failed.append(f"env ({env_err})" if env_err else "env")
     if failed:
         raise WorkerError("cache fill incomplete: " + ", ".join(failed))
     report = {

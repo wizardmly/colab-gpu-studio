@@ -9,7 +9,7 @@ import {
   apiFetch,
   getGpuComputeSpecs, getGpuGallery, getGpuInstance, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
   getGpuPresets, getGpuSettings, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects, getReferenceAssets, importGpuWorkflow,
-  isLoggedIn, login, publishGpuWorkflow, retryGpuJob, retryGpuAttempt, stopGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
+  isLoggedIn, login, prepareWorkflowCache, publishGpuWorkflow, retryGpuJob, retryGpuAttempt, stopGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, setGpuJobArchived, stopInstance, ApiError, type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
   type GpuManifest, type GpuModel, type GpuSettings, type GpuUsage, type GpuWorkflow, type Project, type Provider,
 } from './lib/gpu-api';
@@ -718,10 +718,13 @@ export default function App() {
   async function action(name: string, operation: () => Promise<unknown>) {
     setLoading(name);
     setError('');
+    if (['retry', 'cancel', 'retain', 'unretain', 'inspect'].includes(name)) setJobError('');
     try {
       await operation();
     } catch (cause) {
-      setError(apiMessage(cause));
+      const msg = apiMessage(cause);
+      setError(msg);
+      if (['retry', 'cancel', 'retain', 'unretain', 'inspect'].includes(name)) setJobError(msg);
     } finally {
       setLoading('');
     }
@@ -923,6 +926,34 @@ export default function App() {
 
   function retryJobById(id: string) {
     const job = jobs.find((item) => item.id === id);
+    if (job?.prep) {
+      const workflow = workflows.find((item) => item.workflow_key === job.workflow_key
+        && String(item.workflow_version) === String(job.workflow_version))
+        || workflows.find((item) => item.workflow_key === job.workflow_key && item.active)
+        || workflows.find((item) => item.workflow_key === job.workflow_key);
+      const targetProjectId = String(job.project_id || projectId || '');
+      if (!workflow || !targetProjectId) {
+        setJobError('找不到该预热任务对应的工作流或项目，请到「设置 › 工作流 + 模型设置 › Drive 缓存」重新触发。');
+        return;
+      }
+      const targetAccountId = String(job.account_id || job.requested_account_id || runtimeChoice.accountId || '').trim() || null;
+      void action('retry', async () => {
+        const key = retryKeys.current[id] || `prep-retry:${id}:${keyId()}`;
+        retryKeys.current[id] = key;
+        await prepareWorkflowCache(
+          workflow.id,
+          { project_id: targetProjectId, confirmed: true, ...(targetAccountId ? { account_id: targetAccountId } : {}) },
+          key,
+        );
+        delete retryKeys.current[id];
+        await refreshJobs();
+      });
+      return;
+    }
+    if (job?.workflow_smoke) {
+      setJobError('工作流冒烟任务请到「设置 › 工作流 + 模型设置 › 一键启用」重新触发。');
+      return;
+    }
     if (job?.provider === 'colab' && job.error_code === 'gpu_timeout' && !job.prep && (job.resolved_params || job.params)) {
       const workflow = workflows.find((item) => item.workflow_key === job.workflow_key
         && String(item.workflow_version) === String(job.workflow_version));

@@ -320,3 +320,53 @@ def test_drive_storage_inspect_model_cache_and_cache_status_route(monkeypatch):
     assert data["available"] is False
     assert data["total_count"] == 2
     assert data["total_bytes"] == 1500
+
+
+def test_drive_cache_store_resumes_after_429_and_connection_drop_using_range_query(tmp_path, monkeypatch):
+    payload = b"0123456789abcdef" * 300  # 4800 bytes
+    sha = hashlib.sha256(payload).hexdigest()
+    md5 = hashlib.md5(payload, usedforsecurity=False).hexdigest()
+    src = tmp_path / "big.safetensors"
+    src.write_bytes(payload)
+
+    monkeypatch.setattr(worker, "UPLOAD_CHUNK", 1600)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+
+    cache = worker.DriveCache("C" * 32, "folder1234567890")
+    monkeypatch.setattr(cache, "_parent", lambda target, create=True: ("parent1234567890", "big.safetensors"))
+    monkeypatch.setattr(cache, "_list", lambda name, parent, folder: [])
+
+    committed = bytearray()
+    injected = {"hit_429": False, "dropped_after_commit": False}
+
+    def fake_open(method, url, *, body=None, headers=None, timeout=120):
+        headers = headers or {}
+        if method == "POST" and "uploadType=resumable" in url:
+            return _FakeResponse(b"", status=200, headers={"Location": "https://www.googleapis.com/upload/drive/v3/files?upload_id=u1"})
+        if method == "PUT" and "upload_id=u1" in url:
+            cr = headers.get("Content-Range", "")
+            if cr == f"bytes */{len(payload)}":
+                if len(committed) == len(payload):
+                    return _FakeResponse(json.dumps({"id": "fid", "size": str(len(payload)), "md5Checksum": md5}).encode(), status=200)
+                rng_hdr = {"Range": f"bytes=0-{len(committed) - 1}"} if committed else {}
+                raise urllib.error.HTTPError(url, 308, "Resume Incomplete", rng_hdr, None)
+            span = cr.split(" ")[1].split("/")[0]
+            start, end = (int(x) for x in span.split("-"))
+            assert start == len(committed), f"expected resume at {len(committed)}, got {start}"
+            if start == 1600 and not injected["hit_429"]:
+                injected["hit_429"] = True
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+            committed.extend(body)
+            if start == 1600 and not injected["dropped_after_commit"]:
+                injected["dropped_after_commit"] = True
+                # Simulate TCP drop AFTER Drive committed bytes 1600..3199
+                raise TimeoutError("socket dropped after server commit")
+            if len(committed) < len(payload):
+                raise urllib.error.HTTPError(url, 308, "Resume Incomplete", {"Range": f"bytes=0-{len(committed) - 1}"}, None)
+            return _FakeResponse(json.dumps({"id": "fid", "size": str(len(payload)), "md5Checksum": md5}).encode(), status=200)
+        raise AssertionError(f"unexpected {method} {url}")
+
+    monkeypatch.setattr(cache, "_open", fake_open)
+    cache.store("diffusion_models/big.safetensors", src, sha, md5, len(payload))
+    assert bytes(committed) == payload
+    assert injected == {"hit_429": True, "dropped_after_commit": True}

@@ -647,4 +647,7 @@ test('WorkflowsPanel exposes Drive 缓存 inspection button on published version
   const wfSource = readFileSync('src/pages/WorkflowManager.tsx', 'utf8');
   assert.match(wfSource, /WorkflowCachePanel/);
   assert.match(wfSource, /Drive 缓存/);
+  const appSource = readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSource, /if \(job\?\.prep\)[\s\S]*prepareWorkflowCache\(/);
+  assert.match(appSource, /setJobError\(msg\)/);
 });

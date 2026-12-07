@@ -279,11 +279,11 @@ export function TasksPanel({
                     <button className={`button secondary small ${styles.jobMainAction}`} type="button" onClick={() => onCancel(job.id)}>
                       <Square size={13} strokeWidth={1.8} aria-hidden />取消
                     </button>
-                  ) : (
+                  ) : (!job.prep || failed) ? (
                     <button className={`button secondary small ${styles.jobMainAction}`} type="button" disabled={Boolean(busy)} onClick={() => onRetry(job.id)}>
-                      <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{canAdjustTimeout ? '调整参数' : failed ? '重试' : '再来一次'}
+                      <RotateCcw size={13} strokeWidth={1.8} aria-hidden />{job.prep ? '重试预热' : canAdjustTimeout ? '调整参数' : failed ? '重试' : '再来一次'}
                     </button>
-                  )}
+                  ) : null}
                   {terminalStates.has(s) && onArchive && <button className="button secondary small" type="button" disabled={Boolean(busy)} onClick={() => void archive(job)}>
                     {job.archived_at ? <ArchiveRestore size={13} aria-hidden /> : <Archive size={13} aria-hidden />}{job.archived_at ? '恢复到列表' : '归档'}
                   </button>}

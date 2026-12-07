@@ -460,8 +460,22 @@ class Scheduler:
         return self.instance_service is not None and not job.get("legacy_scheduler_only")
 
     def _allocate_instance(self, job: dict) -> dict:
-        if not self._is_v020_job(job) or job.get("instance_id"):
+        if not self._is_v020_job(job):
             return job
+        if job.get("instance_id"):
+            existing = self._service_instance_for_job(job)
+            if (
+                existing is None
+                or existing.get("state") in {"deleted", "unknown", "releasing", "cleanup_pending", "quarantined"}
+            ) and not self._lease(job):
+                job = self._update(
+                    "jobs",
+                    job["id"],
+                    {"instance_id": None, "instance_state": None, "instance_bound": False},
+                    job.get("owner_id"),
+                )
+            else:
+                return job
         try:
             instance = self._instance_call("allocate", self._instance_job(job))
         except Exception as exc:
@@ -1853,6 +1867,7 @@ class Scheduler:
             queue_state="runtime_retry" if is_runtime_err else "allocation_retry",
             message=note,
             reset_exhausted=self._spec_fallback_enabled(job),
+            avoid_instance_id=job.get("instance_id") if error_code == "gpu_instance_conflict" else None,
         )
 
     def _finish_cleanup(self, job: dict, state: str, message: str, **patch) -> dict:
@@ -2419,6 +2434,11 @@ class Scheduler:
 
         token = uuid.uuid4().hex
         durable_instance = self._get("instances", instance_id, owner_id) if instance_id else None
+        if durable_instance is not None and (
+            durable_instance.get("current_job_id")
+            or durable_instance.get("state") in {"allocating", "ready", "busy"}
+        ):
+            return False
         # Retained-idle cleanup is a normal lease-expiry path, not an orphan
         # claim.  claim_orphan_lease deliberately rejects retained_idle so a
         # concurrent allocation cannot be mistaken for an orphan.

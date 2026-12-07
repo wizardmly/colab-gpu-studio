@@ -397,12 +397,29 @@ class InstanceService:
 
     def _compatible(self, instance, job, account_id, session):
         data = self._data(instance)
+        if instance.id in set(job.get("avoid_instance_ids") or []):
+            return False
         if self._value(data, "account_id") != account_id:
             return False
         if data.get("current_job_id") is not None:
             return False
         if instance.state not in self._IDLE_STATES:
             return False
+        if data.get("manual_stop_requested") or data.get("runtime_deleted") or data.get("cleanup_claim_token"):
+            return False
+        now = self.clock()
+        if data.get("hard_deadline_at") is not None and now >= float(data["hard_deadline_at"]):
+            return False
+        if data.get("idle_deadline_at") is not None and now >= float(data["idle_deadline_at"]):
+            return False
+        if data.get("lease_id"):
+            lease = self._find(session, "leases", data["lease_id"], instance.owner_id)
+            if lease is None or lease.state != "idle":
+                return False
+            lease_data = self._data(lease)
+            for field in ("idle_deadline_at", "deadline_epoch"):
+                if lease_data.get(field) is not None and now >= float(lease_data[field]):
+                    return False
         policy = self._job_policy(job)
         requested = (
             job.get("requested_spec") or policy.get("requested_spec")
@@ -489,7 +506,11 @@ class InstanceService:
             data = self._data(job_row)
             existing = data.get("instance_id")
             if existing not in {None, instance.id}:
-                raise InstanceConflict("job already belongs to another instance")
+                prior = self._find(session, "instances", existing, job["owner_id"])
+                if prior is not None and prior.state not in {
+                    "deleted", "unknown", "releasing", "cleanup_pending", "quarantined",
+                }:
+                    raise InstanceConflict("job already belongs to another instance")
             data.update(account_id=account_id, instance_id=instance.id, budget_reserved=units,
                         account_alias_snapshot=account_alias)
             if not data.get("drive_account_id") and drive_account_id:
@@ -524,8 +545,14 @@ class InstanceService:
             existing = session.scalar(select(model).where(model.owner_id == owner_id, model.id == stable_id))
             if existing is None:
                 existing = session.scalar(select(model).where(model.owner_id == owner_id)) if False else None
-            if existing is not None and self._data(existing).get("allocation_key") == key:
+            if (
+                existing is not None
+                and self._data(existing).get("allocation_key") == key
+                and existing.state not in {"deleted", "unknown", "releasing", "cleanup_pending", "quarantined"}
+            ):
                 return self._dict(existing)
+            if existing is not None:
+                stable_id = str(uuid.uuid4())
             accounts = self._legal_accounts(session, owner_id, project_id, provider, requested_account)
             account_id = self._account_id(accounts[0]) if requested_account else None
 
@@ -651,9 +678,9 @@ class InstanceService:
                 raise AllocationError("job has no instance")
             data = self._data(instance)
             if instance.state in {"deleted", "unknown", "releasing", "cleanup_pending", "quarantined"}:
-                raise InstanceConflict("实例正在清理，不能接管租约")
+                raise InstanceConflict(f"实例正在清理，不能接管租约（实例 {instance.id[:8]}，状态 {instance.state}）")
             if data.get("cleanup_claim_token"):
-                raise InstanceConflict("实例已被清理流程围栏")
+                raise InstanceConflict(f"实例已被清理流程围栏（实例 {instance.id[:8]}，状态 {instance.state}）")
             if data.get("current_job_id") not in {None, job.get("id")}:
                 raise InstanceConflict("instance is owned by another job")
             explicit_hard = lease_data.get("hard_deadline_at") or job.get("hard_deadline_at")

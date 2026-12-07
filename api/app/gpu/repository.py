@@ -1304,8 +1304,9 @@ class Repository:
         "cancel_requested", "requested_outcome", "cleanup_final_state", "cleanup_attempts", "cleanup_next_epoch",
         "upload_attempts", "started_epoch", "stopped_at", "deadline_epoch", "validated_epoch", "budget_reserved",
         "runtime_deleted", "actual_units", "prep_report", "progress", "awaiting_prep",
-        "instance_completion_recorded", "instance_id", "instance_state", "instance_bound",
+        "instance_completion_recorded", "instance_id", "instance_state", "instance_bound", "instance_label",
         "requested_instance_id", "account_alias_snapshot", "selection_reason", "allocation_key",
+        "hard_deadline_at", "idle_deadline_at", "retained_until", "retention_mode",
         "attempt_id", "runtime_id", "request_id", "stage", "worker_timings", "output_bytes",
         "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
         "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",
@@ -1347,7 +1348,8 @@ class Repository:
                 {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
             )
             for k in self._RETRY_TRANSIENT_FIELDS | {
-                "account_id", "archived_at", "exhausted_spec_keys", "alloc_retry_count", "alloc_retry_at", "requested_spec",
+                "account_id", "archived_at", "exhausted_spec_keys", "alloc_retry_count", "alloc_retry_at",
+                "requested_spec", "avoid_instance_ids",
             }:
                 data.pop(k, None)
             policy = data.get("execution_policy")
@@ -1400,6 +1402,7 @@ class Repository:
         message: str,
         queue_state: str = "allocation_retry",
         reset_exhausted: bool = False,
+        avoid_instance_id: str | None = None,
     ):
         """Atomically requeue a cleaned capacity/create-failed Colab job after a cooldown backoff."""
         retry_key = f"alloc-retry-{retry_count}-{uuid.uuid4().hex[:12]}"
@@ -1431,6 +1434,10 @@ class Repository:
                 next_keys = next_keys[-50:]
             for k in self._RETRY_TRANSIENT_FIELDS:
                 data.pop(k, None)
+            if avoid_instance_id:
+                avoid = [item for item in (data.get("avoid_instance_ids") or []) if item != avoid_instance_id]
+                avoid.append(avoid_instance_id)
+                data["avoid_instance_ids"] = avoid[-20:]
             if reset_exhausted:
                 data.pop("exhausted_spec_keys", None)
                 data.pop("requested_spec", None)
@@ -1509,8 +1516,9 @@ class Repository:
                 "cancel_requested", "requested_outcome", "cleanup_final_state", "cleanup_attempts", "cleanup_next_epoch",
                 "upload_attempts", "started_epoch", "stopped_at", "deadline_epoch", "validated_epoch", "budget_reserved",
                 "runtime_deleted", "actual_units", "prep_report", "progress", "awaiting_prep",
-                "instance_completion_recorded", "instance_id", "instance_state", "instance_bound",
+                "instance_completion_recorded", "instance_id", "instance_state", "instance_bound", "instance_label",
                 "requested_instance_id", "account_alias_snapshot", "selection_reason", "allocation_key",
+                "hard_deadline_at", "idle_deadline_at", "retained_until", "retention_mode",
                 "attempt_id", "runtime_id", "request_id", "stage", "worker_timings", "output_bytes",
                 "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
                 "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",

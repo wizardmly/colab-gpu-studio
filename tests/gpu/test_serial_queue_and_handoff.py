@@ -1224,3 +1224,71 @@ def test_instance_conflict_exposes_chinese_reason_and_auto_unbinds_and_retries()
     done_busy = repo3.get("jobs", job_busy["id"], OWNER["id"])
     assert done_busy["state"] == "completed"
     assert done_busy["instance_id"] != hijacked_id[0]
+
+
+def test_allocate_skips_expired_idle_and_deleted_stable_id_and_retry_clears_hard_deadline():
+    import uuid
+
+    from app.gpu.instances import InstanceService
+
+    acct_id = str(uuid.uuid4())
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    a100_key = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+
+    # 1. Expired retained_idle instance (expired idle_deadline_at or expired idle lease) is NEVER reused.
+    expired_lease = repo.create(
+        "leases",
+        OWNER["id"],
+        {"state": "idle", "selected_spec": {"key": a100_key}, "idle_deadline_at": 1000.0, "deadline_epoch": 2000.0},
+    )
+    expired_inst = repo.create(
+        "instances",
+        OWNER["id"],
+        {
+            "account_id": acct_id,
+            "provider": "colab",
+            "state": "retained_idle",
+            "current_job_id": None,
+            "lease_id": expired_lease["id"],
+            "runtime_spec_requested": a100_key,
+            "idle_deadline_at": 1000.0,
+        },
+    )
+    service = InstanceService(repo, clock=lambda: 1500.0, config={"unit_rate": 0.1, "daily_units": 100.0})
+    job = repo.create_job(
+        OWNER["id"],
+        {
+            "project_id": "project-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.0.0",
+            "provider": "colab",
+            "requested_account_id": acct_id,
+            "budget_units": 1.0,
+            "execution_policy": {"provider": "colab", "account_id": acct_id, "gpu_selection": "specific", "requested_spec": a100_key},
+        },
+        "skip-expired-idle",
+        admitted={"snapshot": {"manifest": {"compute_spec": a100_key}}},
+    )[0]
+    fresh = service.allocate(job)
+    assert fresh["id"] != expired_inst["id"]
+    assert fresh["state"] == "allocating"
+
+    # 2. If an instance matching deterministic stable_id is already deleted, allocate mints a fresh id.
+    service.mark_deleted(OWNER["id"], fresh["id"], confirmed=True)
+    fresh2 = service.allocate(job)
+    assert fresh2["id"] != fresh["id"]
+    assert fresh2["state"] == "allocating"
+
+    # 3. Manual retry_attempt clears stale hard_deadline_at / idle_deadline_at / retained_until.
+    repo.update(
+        "jobs",
+        job["id"],
+        {"state": "failed", "hard_deadline_at": 500.0, "idle_deadline_at": 400.0, "retained_until": 400.0},
+        OWNER["id"],
+    )
+    retried = repo.retry_attempt(job["id"], OWNER["id"], "clear-stale-deadlines")
+    assert retried.get("hard_deadline_at") is None
+    assert retried.get("idle_deadline_at") is None
+    assert retried.get("retained_until") is None

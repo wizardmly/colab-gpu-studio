@@ -74,7 +74,7 @@ export function shortGpuName(record?: {
   if (record.prep) return 'CPU';
   const reported = typeof record.gpu_reported === 'string' ? record.gpu_reported.trim() : '';
   if (reported) {
-    const known = reported.match(/\b(A100|H100|L4|T4|V100|P100)\b/i);
+    const known = reported.match(/\b(A100|H100|G4|L4|T4|V100|P100)\b/i);
     if (known) return known[1].toUpperCase();
     return reported.replace(/^(NVIDIA|Tesla)\s+/i, '');
   }

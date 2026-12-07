@@ -651,3 +651,119 @@ test('WorkflowsPanel exposes Drive 缓存 inspection button on published version
   assert.match(appSource, /if \(job\?\.prep\)[\s\S]*prepareWorkflowCache\(/);
   assert.match(appSource, /setJobError\(msg\)/);
 });
+
+test('specific GPU selection builds options from live or preset specs and renders in RuntimeSelection and CreatePanel', async () => {
+  const React = requireFromWeb('react');
+  const { renderToStaticMarkup } = requireFromWeb('react-dom/server');
+  const { buildGpuSpecOptions, CreatePanel } = await loadSsrExports(
+    `export { buildGpuSpecOptions } from './src/lib/colab-check.ts';
+     export { CreatePanel } from './src/pages/CreatePage.tsx';`,
+    'specific-gpu-ssr-entry.ts',
+  );
+
+  const presetOptions = buildGpuSpecOptions([]);
+  assert.ok(presetOptions.some((opt) => opt.id === 'L4:SHAPE_STANDARD' && opt.source === 'preset'));
+  assert.ok(presetOptions.some((opt) => opt.id === 'G4:SHAPE_STANDARD' && opt.source === 'preset'));
+  assert.ok(presetOptions.some((opt) => opt.id === 'H100:SHAPE_STANDARD' && opt.source === 'preset'));
+
+  const liveSpecs = [
+    { key: { variant: 'VARIANT_GPU', accelerator: 'A100', shape: 'SHAPE_HIGHMEM' }, eligible: true },
+    { key: { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' }, eligible: true },
+    { key: { variant: 'VARIANT_CPU', accelerator: 'NONE', shape: 'SHAPE_STANDARD' }, eligible: true },
+  ];
+  const liveOptions = buildGpuSpecOptions(liveSpecs, {
+    variant: 'VARIANT_GPU',
+    accelerator: 'G4',
+    shape: 'SHAPE_STANDARD',
+  });
+  assert.deepEqual(liveOptions.map((o) => o.id), ['A100:SHAPE_HIGHMEM', 'G4:SHAPE_STANDARD']);
+  assert.ok(liveOptions.every((o) => o.source === 'live' && o.label.includes('有申请资格')));
+
+  const noop = () => {};
+  const manifest = {
+    model_id: 'minimax-h3',
+    title: 'MiniMax H3',
+    max_runtime_minutes: 60,
+    compute_spec: { variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD' },
+    parameters: [{ key: 'prompt', label: '提示词', type: 'text', default: '' }],
+  };
+  const workflow = {
+    id: 'wf-1',
+    workflow_key: 'minimax-h3-ref2v',
+    workflow_version: '1.0.0',
+    model_id: 'minimax-h3',
+    state: 'published',
+    active: true,
+    manifest,
+  };
+  const html = renderToStaticMarkup(React.createElement(CreatePanel, {
+    projectId: 'proj-1',
+    models: [{ model_id: 'minimax-h3', display_name: 'MiniMax H3', enabled: true }],
+    workflows: [workflow],
+    presets: [],
+    settings: realSettings,
+    manifest,
+    params: { prompt: 'hello' },
+    setParams: noop,
+    gallery: [],
+    outputs: [],
+    jobs: [{
+      id: 'job-running-1',
+      project_id: 'proj-1',
+      workflow_key: 'minimax-h3-ref2v',
+      provider: 'colab',
+      state: 'running',
+      stage: 'sampling',
+    }],
+    selectedAssets: [],
+    setSelectedAssets: noop,
+    uploadProgress: {},
+    onUpload: async () => null,
+    modelId: 'minimax-h3',
+    setModelId: noop,
+    workflowId: 'wf-1',
+    setWorkflowId: noop,
+    runtime: 'colab',
+    setRuntime: noop,
+    maxRuntime: 60,
+    setMaxRuntime: noop,
+    runtimeCap: 60,
+    runtimeError: '',
+    timeoutRisk: '',
+    batchCount: 1,
+    setBatchCount: noop,
+    batchMode: 'save',
+    setBatchMode: noop,
+    runtimeChoice: {
+      accountId: null,
+      instanceId: null,
+      lifecycle: 'save',
+      retainIdleMinutes: 15,
+      gpuSelection: 'specific',
+      requestedSpec: { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' },
+      queueMode: 'queue',
+    },
+    accounts: [usableAccount],
+    instances: [],
+    specs: liveSpecs,
+    onCheckGpu: noop,
+    onRuntimeChoiceChange: noop,
+    loading: '',
+    error: '',
+    onSubmit: noop,
+    onApplyPreset: noop,
+    onSavePreset: noop,
+  }));
+
+  assert.match(html, /value="specific"[^>]*>指定 GPU<\/option>/);
+  assert.match(html, /id="runtime-gpu-spec"/);
+  assert.match(html, /G4 · 标准内存（RTX PRO 6000 · 96GB 显存） · 有申请资格/);
+  assert.match(html, /指定 G4 · 标准内存/);
+  assert.match(html, /按 G4 排队接力/);
+
+  const barSource = readFileSync('src/components/ColabRuntimeBar.tsx', 'utf8');
+  assert.match(barSource, /id="topbar-runtime-gpu-spec"/);
+  assert.match(barSource, /value="specific">指定 GPU<\/option>/);
+  const appSource = readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSource, /requested_spec:\s*effectiveRequestedSpec/);
+});

@@ -4,6 +4,7 @@ import {
   Minus, Plus, RotateCcw, Square, Cpu, Bookmark,
 } from 'lucide-react';
 import {
+  type ComputeSpec,
   type GalleryAsset,
   type GpuJob,
   type GpuManifest,
@@ -13,6 +14,7 @@ import {
   type GpuWorkflow,
   type Provider,
 } from '../lib/gpu-api';
+import { formatGpuSpecLabel } from '../lib/colab-check';
 import { GpuParamForm, splitParams } from '../components/GpuParamForm';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { VisualAssetSlots } from '../components/VisualAssetSlots';
@@ -81,7 +83,7 @@ export function CreatePanel({
   jobs = [], highlightedJobId = null,
   selectedAssets, setSelectedAssets, uploadProgress, onUpload, setModelId, workflowId, setWorkflowId,
   runtime, setRuntime, maxRuntime, setMaxRuntime, runtimeCap, runtimeError, timeoutRisk, batchCount, setBatchCount, batchMode,
-  runtimeChoice, accounts, instances, onRuntimeChoiceChange,
+  runtimeChoice, accounts, instances, specs = [], loadingCheck = false, onCheckGpu, onRuntimeChoiceChange,
   loading, error, onSubmit, onApplyPreset, onSavePreset,
   onOpenJobDetail, onCancelJob, onRetryJob,
   onOpenGallery, onOpenJobs, onOpenSettings, onOpenWorkflows, onQuickEnableAccount,
@@ -120,6 +122,9 @@ export function CreatePanel({
   runtimeChoice: RuntimeChoice;
   accounts: GpuAccount[];
   instances: GpuInstance[];
+  specs?: ComputeSpec[];
+  loadingCheck?: boolean;
+  onCheckGpu?: () => void;
   onRuntimeChoiceChange: (value: RuntimeChoice) => void;
   loading: string;
   error: string;
@@ -236,7 +241,14 @@ export function CreatePanel({
   const warmInstance = summary.primaryInstance && instanceReusable(summary.primaryInstance)
     ? summary.primaryInstance
     : null;
-  const workflowGpu = specBadgeText(manifest ?? activeWorkflow?.manifest) || 'GPU';
+  const specificGpu = runtimeChoice.gpuSelection === 'specific' && !runtimeChoice.instanceId
+    ? runtimeChoice.requestedSpec || null
+    : null;
+  const workflowGpu = specificGpu?.accelerator
+    ? specificGpu.accelerator.toUpperCase()
+    : runtimeChoice.gpuSelection === 'auto' && !runtimeChoice.instanceId
+      ? 'GPU'
+      : (specBadgeText(manifest ?? activeWorkflow?.manifest) || 'GPU');
 
   const activeJobs = useMemo(
     () => jobs.filter((job) => !job.archived_at && !terminalStates.has(String(job.state || 'queued').toLowerCase())),
@@ -273,12 +285,16 @@ export function CreatePanel({
     : summary.usableAccounts.length > 0
       ? `Colab GPU · ${activeAccountAlias} · ${
         effectiveQueueMode === 'new_instance'
-          ? '新开机器并行'
+          ? (specificGpu ? `新开 ${formatGpuSpecLabel(specificGpu, true)} 并行` : '新开机器并行')
           : pinnedReusable
             ? `复用热机 ${shortGpuName(pinnedReusable)}`
             : pinnedInstance
               ? `排队接力 ${shortGpuName(pinnedInstance)}`
-              : '自动分配 GPU'
+              : specificGpu
+                ? `指定 ${formatGpuSpecLabel(specificGpu, true)}`
+                : runtimeChoice.gpuSelection === 'auto'
+                  ? '按列表自动选 GPU'
+                  : '自动分配 GPU'
       } · ${LIFECYCLE_SHORT[runtimeChoice.lifecycle]}`
       : '需先完成 Google 账号授权或开启算力分配';
 
@@ -686,6 +702,7 @@ export function CreatePanel({
               ]}
             />
             <RuntimeSelection value={runtimeChoice} accounts={accounts} instances={instances} provider={runtime}
+              specs={specs} loadingCheck={loadingCheck} onCheckGpu={onCheckGpu}
               onChange={onRuntimeChoiceChange} />
             {batchMode === 'retain' && <p className="muted small">保留机器会继续产生 CU；Google 仍可能按配额回收空闲 VM。</p>}
             {runtime === 'colab' && (

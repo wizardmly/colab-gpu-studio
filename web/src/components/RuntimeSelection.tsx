@@ -1,5 +1,7 @@
-import type { Provider } from '../lib/gpu-api';
+import type { ComputeSpec, Provider } from '../lib/gpu-api';
+import { buildGpuSpecOptions, gpuSpecKeyId } from '../lib/colab-check';
 import { instanceIdentity, instanceMachineLabel, instanceQueueable, instanceReusable } from '../lib/instance-submission';
+import type { GpuSelectionMode, GpuSpecKey } from '../lib/v020-types';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
 import { formatInstanceTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
@@ -12,7 +14,8 @@ export interface RuntimeSelectionValue {
   instanceId: string | null;
   lifecycle: RuntimeLifecycle;
   retainIdleMinutes: number;
-  gpuSelection?: 'workflow' | 'auto';
+  gpuSelection?: GpuSelectionMode;
+  requestedSpec?: GpuSpecKey | null;
   queueMode?: 'queue' | 'new_instance';
 }
 
@@ -21,6 +24,9 @@ export interface RuntimeSelectionProps {
   accounts: GpuAccount[];
   instances: GpuInstance[];
   provider: Provider;
+  specs?: ComputeSpec[];
+  loadingCheck?: boolean;
+  onCheckGpu?: () => void;
   onChange: (value: RuntimeSelectionValue) => void;
 }
 
@@ -49,8 +55,21 @@ function instanceLabel(instance: GpuInstance): string {
   return `${instance.instance_label || instance.label || instanceId(instance)} · ${gpuLabel(instance)} · ${instance.state || '状态未知'}${cutoff ? ` · 截止 ${formatInstanceTime(cutoff)}` : ''}`;
 }
 
-export function RuntimeSelection({ value, accounts, instances, provider, onChange }: RuntimeSelectionProps) {
+export function RuntimeSelection({
+  value,
+  accounts,
+  instances,
+  provider,
+  specs,
+  loadingCheck,
+  onCheckGpu,
+  onChange,
+}: RuntimeSelectionProps) {
   const queueMode = value.queueMode === 'new_instance' ? 'new_instance' : 'queue';
+  const gpuSelection: GpuSelectionMode = value.gpuSelection || 'workflow';
+  const gpuSpecOptions = buildGpuSpecOptions(specs, value.requestedSpec);
+  const selectedGpuSpec = value.requestedSpec || gpuSpecOptions[0]?.key || null;
+  const hasLiveGpuSpecs = gpuSpecOptions.some((opt) => opt.source === 'live');
   const selectedAccount = accounts.find((account) => account.account_id === value.accountId);
   const sameAccount = instances.filter((instance) => !value.accountId || instance.account_id === value.accountId);
   const queueableInstances = sameAccount.filter((instance) => instanceQueueable(instance));
@@ -134,15 +153,71 @@ export function RuntimeSelection({ value, accounts, instances, provider, onChang
           {selectedAccount && <span className={styles.selectionHint}>当前账号：{selectedAccount.alias}。指定机器时不会静默切换到其他账号。</span>}
           {instanceReason && <span className={styles.selectionHint}>{instanceReason}</span>}
         </div>
-        {provider === 'colab' && !value.instanceId && <div className={styles.selectionRow}>
-          <label htmlFor="runtime-gpu-selection">GPU 配置
-            <select id="runtime-gpu-selection" value={value.gpuSelection || 'workflow'} onChange={(event) => update({ gpuSelection: event.target.value as 'workflow' | 'auto' })}>
-              <option value="workflow">工作流默认配置</option>
-              <option value="auto">不指定，按机器列表自动尝试</option>
-            </select>
-          </label>
-          <p className={styles.selectionHint}>{value.gpuSelection === 'auto' ? '按机器列表顺序申请，当前配置无法分配时尝试下一项，每项尝试一次。' : '只申请工作流指定的 GPU 配置。'}</p>
-        </div>}
+        {provider === 'colab' && !value.instanceId && (
+          <>
+            <div className={styles.selectionRow}>
+              <label htmlFor="runtime-gpu-selection">GPU 配置
+                <select
+                  id="runtime-gpu-selection"
+                  value={gpuSelection}
+                  onChange={(event) => {
+                    const next = event.target.value as GpuSelectionMode;
+                    if (next === 'specific') {
+                      update({ gpuSelection: 'specific', requestedSpec: value.requestedSpec || gpuSpecOptions[0]?.key || null });
+                    } else {
+                      update({ gpuSelection: next, requestedSpec: null });
+                    }
+                  }}
+                >
+                  <option value="workflow">工作流默认配置</option>
+                  <option value="auto">不指定，按机器列表自动尝试</option>
+                  <option value="specific">指定 GPU</option>
+                </select>
+              </label>
+              <p className={styles.selectionHint}>
+                {gpuSelection === 'auto'
+                  ? '按机器列表顺序申请，当前配置无法分配时尝试下一项，每项尝试一次。'
+                  : gpuSelection === 'specific'
+                    ? '严格申请下方指定的 GPU 规格；排队等待与热机复用也会按该机型匹配。'
+                    : '只申请工作流指定的 GPU 配置。'}
+              </p>
+            </div>
+            {gpuSelection === 'specific' && (
+              <div className={styles.selectionRow}>
+                <label htmlFor="runtime-gpu-spec">指定目标 GPU
+                  <select
+                    id="runtime-gpu-spec"
+                    value={gpuSpecKeyId(selectedGpuSpec)}
+                    onChange={(event) => {
+                      const picked = gpuSpecOptions.find((opt) => opt.id === event.target.value);
+                      if (picked) update({ gpuSelection: 'specific', requestedSpec: picked.key });
+                    }}
+                  >
+                    {gpuSpecOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <p className={styles.selectionHint}>
+                  {hasLiveGpuSpecs
+                    ? '已加载当前账号的可用 Colab GPU 资格列表。'
+                    : '当前为常用 Colab GPU 规格列表，可刷新获取账号实际申请资格。'}
+                </p>
+                {onCheckGpu && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    style={{ alignSelf: 'flex-start' }}
+                    disabled={loadingCheck}
+                    onClick={onCheckGpu}
+                  >
+                    {loadingCheck ? '检查中…' : '刷新可用 GPU'}
+                  </button>
+                )}
+              </div>
+            )}
+          </>
+        )}
         <div className={styles.selectionRow}>
           <label htmlFor="runtime-lifecycle">任务完成后的策略
             <select id="runtime-lifecycle" value={value.lifecycle} onChange={(event) => update({ lifecycle: event.target.value as RuntimeLifecycle })}>

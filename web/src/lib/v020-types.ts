@@ -4,13 +4,21 @@ export type GpuAllocation = 'auto' | 'existing';
 export type GpuLifecycle = 'save' | 'batch' | 'smart' | 'retain';
 export type RetentionMode = 'save' | 'retain' | 'smart';
 export type QueueMode = 'queue' | 'new_instance';
+export type GpuSelectionMode = 'workflow' | 'auto' | 'specific';
+
+export interface GpuSpecKey {
+  variant: 'VARIANT_GPU';
+  accelerator: string;
+  shape: 'SHAPE_STANDARD' | 'SHAPE_HIGHMEM';
+}
 
 /** New execution policy fields are optional so legacy job payloads remain readable. */
 export interface GpuExecutionPolicyV020 {
   provider: V020Provider;
   max_runtime_minutes: number;
   allocation?: GpuAllocation;
-  gpu_selection?: 'workflow' | 'auto';
+  gpu_selection?: GpuSelectionMode;
+  requested_spec?: GpuSpecKey | null;
   queue_mode?: QueueMode;
   account_id?: string | null;
   instance_id?: string | null;

@@ -13,6 +13,8 @@ import {
   isAccountBudgetMissing,
   shortGpuName,
 } from '../lib/colab-studio';
+import { buildGpuSpecOptions, gpuSpecKeyId } from '../lib/colab-check';
+import type { GpuSelectionMode } from '../lib/v020-types';
 import { formatInstanceTime } from '../lib/instance-time';
 import { instanceIdentity, instanceQueueable, instanceReusable } from '../lib/instance-submission';
 import { cuNumber, keyId, readableState } from '../lib/ui-helpers';
@@ -88,6 +90,9 @@ export function ColabRuntimeBar({
   const enableKeys = useRef<Record<string, string>>({});
 
   const summary = describeColabRuntime({ runtime, settings, accounts, instances, runtimeChoice });
+  const gpuSelection: GpuSelectionMode = runtimeChoice.gpuSelection || 'workflow';
+  const gpuSpecOptions = buildGpuSpecOptions(specs, runtimeChoice.requestedSpec);
+  const selectedGpuSpec = runtimeChoice.requestedSpec || gpuSpecOptions[0]?.key || null;
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const dailyCap = Number(usage?.daily_limit || settings?.budget?.daily_units || 0);
   const used = Number(usage?.actual_units ?? usage?.estimated_units ?? 0);
@@ -394,17 +399,47 @@ export function ColabRuntimeBar({
               </label>
 
               {!runtimeChoice.instanceId && (
-                <label className="field">
-                  <span>GPU 选机策略</span>
-                  <select
-                    id="topbar-runtime-gpu"
-                    value={runtimeChoice.gpuSelection || 'workflow'}
-                    onChange={(event) => updateChoice({ gpuSelection: event.target.value as 'workflow' | 'auto' })}
-                  >
-                    <option value="workflow">按工作流推荐机型</option>
-                    <option value="auto">自动顺延可用机型</option>
-                  </select>
-                </label>
+                <>
+                  <label className="field">
+                    <span>GPU 选机策略</span>
+                    <select
+                      id="topbar-runtime-gpu"
+                      value={gpuSelection}
+                      onChange={(event) => {
+                        const next = event.target.value as GpuSelectionMode;
+                        if (next === 'specific') {
+                          updateChoice({
+                            gpuSelection: 'specific',
+                            requestedSpec: runtimeChoice.requestedSpec || gpuSpecOptions[0]?.key || null,
+                          });
+                        } else {
+                          updateChoice({ gpuSelection: next, requestedSpec: null });
+                        }
+                      }}
+                    >
+                      <option value="workflow">按工作流推荐机型</option>
+                      <option value="auto">自动顺延可用机型</option>
+                      <option value="specific">指定 GPU</option>
+                    </select>
+                  </label>
+                  {gpuSelection === 'specific' && (
+                    <label className="field">
+                      <span>指定目标 GPU</span>
+                      <select
+                        id="topbar-runtime-gpu-spec"
+                        value={gpuSpecKeyId(selectedGpuSpec)}
+                        onChange={(event) => {
+                          const picked = gpuSpecOptions.find((opt) => opt.id === event.target.value);
+                          if (picked) updateChoice({ gpuSelection: 'specific', requestedSpec: picked.key });
+                        }}
+                      >
+                        {gpuSpecOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>{opt.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </>
               )}
 
               <label className="field">

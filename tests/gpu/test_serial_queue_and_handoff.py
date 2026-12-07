@@ -441,3 +441,152 @@ def test_cancel_retention_while_running_restores_busy_and_releases_on_complete_a
     scheduler.watchdog()
     assert provider.delete_calls == 2
     assert repo.get("instances", inst2_id, OWNER["id"])["state"] == "deleted"
+
+
+def test_specific_gpu_policy_validation_and_rates():
+    from app.gpu.rates import A100_HIGHMEM, HOURLY, T4_HIGHMEM, minute_rate
+    from app.job_schemas import JobInput
+    from pydantic import ValidationError
+
+    # Empty Policy stays wire-compatible (no unexpected v0.2 defaults).
+    assert "requested_spec" not in Policy().model_dump()
+    assert "requested_spec" not in normalize_policy(Policy())
+
+    # Specific GPU normalizes shorthand / wrapped specs and round-trips through JobInput.
+    job = JobInput(
+        project_id="p",
+        model_id="m",
+        workflow_key="w",
+        workflow_version=1,
+        execution_policy=Policy(
+            provider="colab",
+            gpu_selection="specific",
+            requested_spec={"accelerator": "g4", "shape": "standard"},
+        ),
+    )
+    raw = job.model_dump()["execution_policy"]
+    assert raw["gpu_selection"] == "specific"
+    assert raw["requested_spec"] == {
+        "variant": "VARIANT_GPU",
+        "accelerator": "G4",
+        "shape": "SHAPE_STANDARD",
+    }
+    norm = normalize_policy(raw)
+    assert norm["gpu_selection"] == "specific"
+    assert norm["requested_spec"] == raw["requested_spec"]
+
+    # Providing requested_spec without gpu_selection infers specific mode.
+    inferred = Policy(
+        provider="colab",
+        requested_spec={"key": {"variant": "GPU", "accelerator": "a100", "shape": "HIGHMEM"}},
+    )
+    assert inferred.gpu_selection == "specific"
+    assert inferred.requested_spec == {
+        "variant": "VARIANT_GPU",
+        "accelerator": "A100",
+        "shape": "SHAPE_HIGHMEM",
+    }
+    assert normalize_policy(inferred)["gpu_selection"] == "specific"
+
+    # Switching back to workflow/auto drops requested_spec.
+    cleared = Policy(provider="colab", gpu_selection="workflow", requested_spec={"accelerator": "G4"})
+    assert cleared.requested_spec is None
+    assert "requested_spec" not in cleared.model_dump()
+
+    # Specific mode without requested_spec or with non-GPU spec is rejected.
+    with pytest.raises(ValidationError):
+        Policy(provider="colab", gpu_selection="specific")
+    with pytest.raises(ValidationError):
+        Policy(provider="colab", gpu_selection="specific", requested_spec={"variant": "VARIANT_CPU", "accelerator": "NONE"})
+
+    # CU rates cover G4, H100, and A100 high-memory specs.
+    assert minute_rate({"accelerator": "G4", "shape": "SHAPE_STANDARD"}) == pytest.approx(HOURLY["G4"] / 60)
+    assert minute_rate({"accelerator": "H100", "shape": "SHAPE_STANDARD"}) == pytest.approx(HOURLY["H100"] / 60)
+    assert minute_rate({"accelerator": "A100", "shape": "SHAPE_HIGHMEM"}) == pytest.approx(A100_HIGHMEM / 60)
+    assert minute_rate({"accelerator": "T4", "shape": "SHAPE_HIGHMEM"}) == pytest.approx(T4_HIGHMEM / 60)
+
+
+def test_specific_gpu_overrides_workflow_spec_without_fallback_and_routes_queue():
+    import uuid
+
+    from app.gpu.compute import ComputeError
+
+    acct_id = str(uuid.uuid4())
+    g4_spec = {"key": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}, "eligible": True}
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    now = [2000.0]
+    provider = MultiSpecProvider(specs=[L4_SPEC, g4_spec, A100_SPEC])
+    executor = MockGPUExecutor(polls_before_complete=2)
+    scheduler = _make_scheduler(repo, provider, executor, clock_box=now)
+
+    def _create_specific(key: str, accel: str, shape: str = "SHAPE_STANDARD") -> dict:
+        manifest_spec = {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}
+        requested = {"variant": "VARIANT_GPU", "accelerator": accel, "shape": shape}
+        policy = normalize_policy(
+            Policy(
+                provider="colab",
+                lifecycle="save",
+                account_id=acct_id,
+                gpu_selection="specific",
+                requested_spec=requested,
+                queue_mode="queue",
+            )
+        )
+        snapshot = {"manifest": {"compute_spec": manifest_spec}}
+        return repo.create_job(
+            OWNER["id"],
+            {
+                "project_id": "project-1",
+                "model_id": "minimax-h3-ref2v",
+                "workflow_key": "minimax-h3-ref2v",
+                "workflow_version": "1.0.0",
+                "provider": "colab",
+                "requested_account_id": acct_id,
+                "max_runtime_minutes": 30,
+                "budget_units": 3.0,
+                "estimated_units": 1.0,
+                "snapshot": snapshot,
+                "execution_policy": policy,
+            },
+            key,
+            admitted={"snapshot": snapshot},
+        )[0]
+
+    # Workflow manifest says L4, but user explicitly chose G4 -> must allocate G4 and disable auto-fallback.
+    job1 = _create_specific("spec-g4-1", "G4")
+    assert scheduler._spec_fallback_enabled(job1) is False
+    for _ in range(12):
+        scheduler.tick()
+        if repo.get("jobs", job1["id"], OWNER["id"])["state"] == "running":
+            break
+    j1_running = repo.get("jobs", job1["id"], OWNER["id"])
+    assert j1_running["state"] == "running"
+    assert len(provider.created_specs) == 1
+    assert provider.created_specs[0]["key"]["accelerator"] == "G4"
+
+    # A second G4-specific job queues on G4 and seamlessly reuses the warm G4 machine.
+    now[0] += 5.0
+    job2 = _create_specific("spec-g4-2", "G4")
+    for _ in range(5):
+        now[0] += 1.0
+        scheduler.tick()
+        j2_mid = repo.get("jobs", job2["id"], OWNER["id"])
+        if j2_mid["state"] == "waiting_for_capacity":
+            assert j2_mid.get("queue_gpu") == "G4"
+            break
+    for _ in range(50):
+        now[0] += 1.0
+        scheduler.tick()
+        if repo.get("jobs", job2["id"], OWNER["id"])["state"] == "completed":
+            break
+    j2_done = repo.get("jobs", job2["id"], OWNER["id"])
+    assert j2_done["state"] == "completed"
+    assert j2_done["instance_id"] == j1_running["instance_id"]
+    assert len(provider.created_specs) == 1
+    assert provider.delete_calls == 1
+
+    # Requesting an ineligible GPU (H100 not in provider specs) fails explicitly without silent fallback.
+    ineligible_job = _create_specific("spec-h100-missing", "H100")
+    with pytest.raises(ComputeError, match="H100"):
+        scheduler._select_spec(ineligible_job, provider)

@@ -1,4 +1,5 @@
 """Batch and lease HTTP boundary; admission stays injected by application assembly."""
+import json
 import os
 
 from fastapi import APIRouter, Depends, Request
@@ -56,8 +57,19 @@ def build_batch_router(JobInput, admit_job, public_job):
         account_ids = {policy.get("account_id") for policy in normalized}
         instance_ids = {policy.get("instance_id") for policy in normalized}
         queue_modes = {policy.get("queue_mode") for policy in normalized if "queue_mode" in policy}
-        if len(account_ids) > 1 or len(instance_ids) > 1 or len(queue_modes) > 1:
-            raise APIError("POLICY_INVALID", "同一批次必须使用一致的账号、实例与排队策略")
+        gpu_selections = {policy.get("gpu_selection", "workflow") for policy in normalized}
+        requested_specs = {
+            json.dumps(policy.get("requested_spec"), sort_keys=True, separators=(",", ":"))
+            for policy in normalized
+        }
+        if (
+            len(account_ids) > 1
+            or len(instance_ids) > 1
+            or len(queue_modes) > 1
+            or len(gpu_selections) > 1
+            or len(requested_specs) > 1
+        ):
+            raise APIError("POLICY_INVALID", "同一批次必须使用一致的账号、实例、GPU 与排队策略")
         if lifecycle in {"smart", "retain"}:
             retain_minutes = {policy["retain_idle_minutes"] for policy in normalized}
             if len(retain_minutes) > 1:

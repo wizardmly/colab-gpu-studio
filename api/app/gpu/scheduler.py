@@ -214,6 +214,28 @@ class Scheduler:
             raw = lease.get("selected_spec")
         return self._extract_spec_dict(raw)
 
+    @staticmethod
+    def _normalized_spec_tuple(raw: Any) -> tuple[str, str, str] | None:
+        if not isinstance(raw, Mapping):
+            return None
+        key = raw.get("key") if isinstance(raw.get("key"), Mapping) else raw
+        if not isinstance(key, Mapping) or not (key.get("accelerator") or key.get("variant")):
+            return None
+        variant = str(key.get("variant") or "VARIANT_GPU").upper()
+        if variant == "GPU":
+            variant = "VARIANT_GPU"
+        elif variant == "CPU":
+            variant = "VARIANT_CPU"
+        elif variant == "TPU":
+            variant = "VARIANT_TPU"
+        accel = str(key.get("accelerator") or "").upper()
+        shape = str(key.get("shape") or "SHAPE_STANDARD").upper()
+        if shape in {"", "STANDARD"}:
+            shape = "SHAPE_STANDARD"
+        elif shape in {"HIGHMEM", "HIGH_RAM"}:
+            shape = "SHAPE_HIGHMEM"
+        return (variant, accel, shape)
+
     def _spec_can_run_job(self, actual_spec: dict | None, job: dict, provider_name: str) -> bool:
         if provider_name == "mock":
             return True
@@ -225,17 +247,17 @@ class Scheduler:
             return True if actual_spec is None else bool(str(actual_spec.get("variant") or "").upper() in {"GPU", "VARIANT_GPU"})
         if actual_spec is None:
             return False
-        if str(actual_spec.get("variant") or "VARIANT_GPU").upper() != str(req.get("variant") or "VARIANT_GPU").upper():
+        actual_tuple = self._normalized_spec_tuple(actual_spec)
+        req_tuple = self._normalized_spec_tuple(req)
+        if not actual_tuple or not req_tuple:
             return False
-        if str(actual_spec.get("accelerator") or "").upper() != str(req.get("accelerator") or "").upper():
+        if actual_tuple[0] != req_tuple[0] or actual_tuple[1] != req_tuple[1]:
             return False
-        req_shape = str(req.get("shape") or "SHAPE_STANDARD").upper()
-        actual_shape = str(actual_spec.get("shape") or "SHAPE_STANDARD").upper()
-        if req_shape == "SHAPE_HIGHMEM":
-            return actual_shape == "SHAPE_HIGHMEM"
-        if req_shape == "SHAPE_STANDARD" and actual_shape in {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}:
+        if req_tuple[2] == "SHAPE_HIGHMEM":
+            return actual_tuple[2] == "SHAPE_HIGHMEM"
+        if req_tuple[2] == "SHAPE_STANDARD" and actual_tuple[2] in {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}:
             return True
-        return actual_shape == req_shape
+        return actual_tuple[2] == req_tuple[2]
 
     @staticmethod
     def _account_allows_job(account: Mapping, project_id: str | None, provider_name: str) -> bool:
@@ -988,8 +1010,20 @@ class Scheduler:
             specs = provider.list_specs()
         except Exception as exc:
             raise ComputeError(self._safe_error(exc)) from exc
-        requested = job.get("requested_spec") or (job.get("execution_policy") or {}).get("requested_spec")
-        requested_key = requested if isinstance(requested, str) else self._spec_key(requested or {})
+        policy = job.get("execution_policy") or {}
+        requested = job.get("requested_spec") or policy.get("requested_spec")
+        requested_tuple: tuple[str, str, str] | None = None
+        if isinstance(requested, str):
+            requested_key = requested
+        elif isinstance(requested, Mapping):
+            if "key" in requested:
+                requested_key = self._spec_key(dict(requested))
+            else:
+                extracted = self._extract_spec_dict(requested)
+                requested_key = self._spec_key({"key": extracted}) if extracted else None
+            requested_tuple = self._normalized_spec_tuple(requested)
+        else:
+            requested_key = None
         snapshot = job.get("snapshot") or {}
         smoke = snapshot.get("system_smoke") is True
         prep = snapshot.get("prep") is True
@@ -999,22 +1033,32 @@ class Scheduler:
                 return candidates[0]
             raise ComputeError("机器列表中的可申请 GPU 规格已全部尝试")
         # 官方 runtimespecs 只返回 key(variant/accelerator/shape)。经审查的工作流在
-        # manifest.compute_spec 写明已验证过的规格；普通任务只允许这个规格，
-        # 管理员冒烟任务按其请求的规格运行，缓存准备只用固定的 CPU 规格。
-        reviewed_key = self._spec_key({"key": (snapshot.get("manifest") or {}).get("compute_spec")})
+        # manifest.compute_spec 写明已验证过的规格；用户也可以通过 gpu_selection=specific
+        # 显式指定 GPU 规格；管理员冒烟按其请求的规格运行，缓存准备只用固定的 CPU 规格。
+        manifest_spec = (snapshot.get("manifest") or {}).get("compute_spec")
+        reviewed_key = self._spec_key({"key": manifest_spec})
         if prep:
             requested_key = reviewed_key = self._spec_key({"key": PREP_SPEC_KEY})
+            requested_tuple = self._normalized_spec_tuple(PREP_SPEC_KEY)
         if requested_key is None:
             requested_key = reviewed_key
-        if not (smoke or snapshot.get("workflow_smoke") is True or reviewed_key is not None):
+            requested_tuple = self._normalized_spec_tuple(manifest_spec)
+        if not (smoke or snapshot.get("workflow_smoke") is True or reviewed_key is not None or requested_key is not None):
             raise ComputeError("没有符合工作流runtime的GPU规格")
         if smoke and requested_key is None:
             raise ComputeError("system smoke必须绑定已选择的GPU规格")
         for spec in specs:
             if spec.get("eligible") is not True or self._has_gpu(spec) == prep:
                 continue
-            if requested_key is None or self._spec_key(spec) == requested_key:
+            if (
+                requested_key is None
+                or self._spec_key(spec) == requested_key
+                or (requested_tuple is not None and self._normalized_spec_tuple(spec) == requested_tuple)
+            ):
                 return spec
+        if policy.get("gpu_selection") == "specific" and requested_tuple is not None:
+            shape_label = "高内存" if requested_tuple[2] == "SHAPE_HIGHMEM" else "标准内存"
+            raise ComputeError(f"当前账号没有申请指定 GPU 规格 {requested_tuple[1]} ({shape_label}) 的资格")
         raise ComputeError("没有符合工作流runtime的GPU规格")
 
     def _recover_unknown_create(self, job: dict, lease: dict, provider: Any) -> str | bool:

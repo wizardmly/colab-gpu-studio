@@ -17,7 +17,7 @@ import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import { ColabRuntimeBar } from './components/ColabRuntimeBar';
 import { splitParams } from './components/GpuParamForm';
 import { referenceAssets, supportsReferences } from './components/ReferencePicker';
-import { resolveGpuCheckRequest } from './lib/colab-check';
+import { buildGpuSpecOptions, resolveGpuCheckRequest } from './lib/colab-check';
 import {
   isAccountBudgetMissing,
   mergeProjectReferenceAssets,
@@ -662,6 +662,12 @@ export default function App() {
       }
       const validAssetIds = new Set(projectReferenceAssets.filter((a) => a.project_id === projectId).map((a) => a.id));
       const hasAssetParamSlots = splitParams(manifest).assets.length > 0;
+      const effectiveGpuSelection = runtime === 'colab' && !decision.instanceId
+        ? (runtimeChoice.gpuSelection || 'workflow')
+        : 'workflow';
+      const effectiveRequestedSpec = runtime === 'colab' && !decision.instanceId && effectiveGpuSelection === 'specific'
+        ? (runtimeChoice.requestedSpec || buildGpuSpecOptions(specs)[0]?.key || null)
+        : null;
       const body = {
         project_id: projectId,
         model_id: modelId,
@@ -677,7 +683,8 @@ export default function App() {
           provider: runtime,
           max_runtime_minutes: runtime === 'colab' ? maxRuntime : Math.min(30, runtimeCap),
           allocation: decision.allocation,
-          gpu_selection: runtimeChoice.gpuSelection || 'workflow',
+          gpu_selection: effectiveGpuSelection,
+          ...(effectiveRequestedSpec ? { requested_spec: effectiveRequestedSpec } : {}),
           queue_mode: decision.queueMode,
           account_id: decision.accountId,
           instance_id: decision.instanceId,
@@ -1162,6 +1169,9 @@ export default function App() {
             runtimeChoice={runtimeChoice}
             accounts={accounts}
             instances={instances}
+            specs={specs}
+            loadingCheck={loading === 'check'}
+            onCheckGpu={() => void checkGpu()}
             onRuntimeChoiceChange={changeRuntimeChoice}
             loading={loading}
             error={error}

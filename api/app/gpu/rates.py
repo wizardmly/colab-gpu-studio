@@ -9,15 +9,28 @@ from __future__ import annotations
 
 import statistics
 
-HOURLY = {"L4": 1.64, "T4": 1.15, "A100": 5.37, "NONE": 0.07}
+HOURLY = {
+    "L4": 1.64,
+    "T4": 1.15,
+    "A100": 5.37,
+    "G4": 9.8,
+    "H100": 15.0,
+    "NONE": 0.07,
+}
 T4_HIGHMEM = 1.2
+A100_HIGHMEM = 7.5
 
 
 def minute_rate(spec_key: dict | None) -> float:
     key = spec_key or {}
+    if isinstance(key.get("key"), dict):
+        key = key["key"]
     accel = str(key.get("accelerator") or "NONE").upper()
-    if accel == "T4" and "HIGHMEM" in str(key.get("shape", "")).upper():
+    shape = str(key.get("shape", "")).upper()
+    if accel == "T4" and "HIGHMEM" in shape:
         return T4_HIGHMEM / 60
+    if accel == "A100" and "HIGHMEM" in shape:
+        return A100_HIGHMEM / 60
     return HOURLY.get(accel, HOURLY["A100"]) / 60
 
 

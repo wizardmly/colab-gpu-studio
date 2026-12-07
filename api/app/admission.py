@@ -29,7 +29,8 @@ def _job_estimate(repo, owner, workflow, policy, cfg, params) -> dict:
     manifest = workflow["manifest"]
     picked = mode_param(manifest)
     mode = params.get(picked[0]) if picked else None
-    units, rate = estimate_units(repo, owner, workflow["workflow_key"], manifest, manifest.get("compute_spec"), cap, mode=mode)
+    effective_spec = policy.get("requested_spec") or manifest.get("compute_spec")
+    units, rate = estimate_units(repo, owner, workflow["workflow_key"], manifest, effective_spec, cap, mode=mode)
     units = round(min(units * length_factor(manifest, params), cap * rate), 3)
     return {"estimated_units": units, "unit_rate": rate, "budget_units": cap * cfg.unit_rate}
 

@@ -371,12 +371,24 @@ class InstanceService:
     def _spec_satisfies(actual_key: Mapping, requested_key: Mapping) -> bool:
         actual_variant = str(actual_key.get("variant") or "").upper()
         req_variant = str(requested_key.get("variant") or "").upper()
+        if actual_variant == "GPU":
+            actual_variant = "VARIANT_GPU"
+        if req_variant == "GPU":
+            req_variant = "VARIANT_GPU"
         actual_accel = str(actual_key.get("accelerator") or "").upper()
         req_accel = str(requested_key.get("accelerator") or "").upper()
         if actual_variant != req_variant or actual_accel != req_accel:
             return False
         actual_shape = str(actual_key.get("shape") or "SHAPE_STANDARD").upper()
         req_shape = str(requested_key.get("shape") or "SHAPE_STANDARD").upper()
+        if actual_shape in {"", "STANDARD"}:
+            actual_shape = "SHAPE_STANDARD"
+        elif actual_shape in {"HIGHMEM", "HIGH_RAM"}:
+            actual_shape = "SHAPE_HIGHMEM"
+        if req_shape in {"", "STANDARD"}:
+            req_shape = "SHAPE_STANDARD"
+        elif req_shape in {"HIGHMEM", "HIGH_RAM"}:
+            req_shape = "SHAPE_HIGHMEM"
         if req_shape == "SHAPE_HIGHMEM":
             return actual_shape == "SHAPE_HIGHMEM"
         if actual_shape in {"SHAPE_STANDARD", "SHAPE_HIGHMEM"} and req_shape == "SHAPE_STANDARD":

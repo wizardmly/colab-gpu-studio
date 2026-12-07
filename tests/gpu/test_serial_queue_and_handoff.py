@@ -590,3 +590,277 @@ def test_specific_gpu_overrides_workflow_spec_without_fallback_and_routes_queue(
     ineligible_job = _create_specific("spec-h100-missing", "H100")
     with pytest.raises(ComputeError, match="H100"):
         scheduler._select_spec(ineligible_job, provider)
+
+
+def test_failed_colab_job_retries_in_place_on_same_record_preserving_specific_gpu():
+    import uuid
+
+    from app.gpu.colab import ColabAllocationError
+
+    acct_id = str(uuid.uuid4())
+    h100_spec = {"key": {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}, "eligible": True}
+
+    class FlakyH100Provider(MultiSpecProvider):
+        def __init__(self):
+            super().__init__(specs=[h100_spec, L4_SPEC])
+            self.fail_next = 1
+
+        def create(self, spec, request_id, job_id, runtime_id):
+            if self.fail_next > 0:
+                self.fail_next -= 1
+                self.created_specs.append(spec)
+                raise ColabAllocationError(9, "NO_RUNTIMES")
+            return super().create(spec, request_id, job_id, runtime_id)
+
+        def inspect(self, handle):
+            if not handle or handle.get("runtime_name", "").startswith("runtimes/"):
+                return {"deleted": True, "allocation_failed": True}
+            return super().inspect(handle)
+
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    now = [3000.0]
+    provider = FlakyH100Provider()
+    executor = MockGPUExecutor(polls_before_complete=1)
+    scheduler = _make_scheduler(repo, provider, executor, clock_box=now)
+
+    requested = {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}
+    policy = normalize_policy(
+        Policy(
+            provider="colab",
+            lifecycle="save",
+            account_id=acct_id,
+            gpu_selection="specific",
+            requested_spec=requested,
+            queue_mode="queue",
+        )
+    )
+    snapshot = {"manifest": {"compute_spec": L4_SPEC["key"]}}
+    job, _ = repo.create_job(
+        OWNER["id"],
+        {
+            "project_id": "project-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.0.0",
+            "provider": "colab",
+            "requested_account_id": acct_id,
+            "max_runtime_minutes": 30,
+            "budget_units": 3.0,
+            "estimated_units": 1.0,
+            "snapshot": snapshot,
+            "execution_policy": policy,
+        },
+        "colab-inplace-1",
+        admitted={"snapshot": snapshot},
+    )
+
+    for _ in range(15):
+        now[0] += 1.0
+        scheduler.tick()
+        if repo.get("jobs", job["id"], OWNER["id"])["state"] == "failed":
+            break
+    failed = repo.get("jobs", job["id"], OWNER["id"])
+    assert failed["state"] == "failed"
+    assert failed["error_code"] == "gpu_capacity_unavailable"
+
+    # Manual retry reuses the exact same job record (no duplicate job created) and keeps H100 spec.
+    retried = repo.retry_attempt(job["id"], OWNER["id"], "manual-retry-1")
+    assert retried["id"] == job["id"]
+    assert retried["state"] == "queued"
+    assert retried.get("error_code") is None
+    assert retried.get("instance_id") is None
+    assert retried["execution_policy"]["gpu_selection"] == "specific"
+    assert retried["execution_policy"]["requested_spec"] == requested
+    assert len(retried["attempt_history"]) == 1
+    assert retried["attempt_history"][0]["error_code"] == "gpu_capacity_unavailable"
+    assert len(repo.list("jobs", OWNER["id"])) == 1
+
+    # Second attempt now succeeds on H100 on the same job record.
+    for _ in range(30):
+        now[0] += 1.0
+        scheduler.tick()
+        if repo.get("jobs", job["id"], OWNER["id"])["state"] == "completed":
+            break
+    done = repo.get("jobs", job["id"], OWNER["id"])
+    assert done["state"] == "completed"
+    assert done["id"] == job["id"]
+    assert len(repo.list("jobs", OWNER["id"])) == 1
+    assert [s["key"]["accelerator"] for s in provider.created_specs] == ["H100", "H100"]
+
+
+def test_colab_allocation_no_runtimes_auto_retries_with_backoff_then_succeeds_or_fails():
+    import uuid
+
+    from app.gpu.colab import ColabAllocationError
+
+    acct_id = str(uuid.uuid4())
+    h100_spec = {"key": {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}, "eligible": True}
+
+    class CapacityFlakyProvider(MultiSpecProvider):
+        def __init__(self, fail_times: int):
+            super().__init__(specs=[h100_spec, L4_SPEC])
+            self.fail_times = fail_times
+            self.attempts = 0
+
+        def create(self, spec, request_id, job_id, runtime_id):
+            self.attempts += 1
+            self.created_specs.append(spec)
+            if self.attempts <= self.fail_times:
+                raise ColabAllocationError(9, "NO_RUNTIMES")
+            return super().create(spec, request_id, job_id, runtime_id)
+
+        def inspect(self, handle):
+            if not handle or handle.get("runtime_name", "").startswith("runtimes/"):
+                return {"deleted": True, "allocation_failed": True}
+            return super().inspect(handle)
+
+    def _new_h100_job(repo: Repository, key: str) -> dict:
+        requested = {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}
+        policy = normalize_policy(
+            Policy(
+                provider="colab",
+                lifecycle="save",
+                account_id=acct_id,
+                gpu_selection="specific",
+                requested_spec=requested,
+                queue_mode="queue",
+            )
+        )
+        snapshot = {"manifest": {"compute_spec": L4_SPEC["key"]}}
+        return repo.create_job(
+            OWNER["id"],
+            {
+                "project_id": "project-1",
+                "model_id": "minimax-h3-ref2v",
+                "workflow_key": "minimax-h3-ref2v",
+                "workflow_version": "1.0.0",
+                "provider": "colab",
+                "requested_account_id": acct_id,
+                "max_runtime_minutes": 30,
+                "budget_units": 3.0,
+                "estimated_units": 1.0,
+                "snapshot": snapshot,
+                "execution_policy": policy,
+            },
+            key,
+            admitted={"snapshot": snapshot},
+        )[0]
+
+    # Scenario A: fails twice with NO_RUNTIMES, auto-retries after 15s and 30s, then succeeds on 3rd attempt.
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    now = [4000.0]
+    provider = CapacityFlakyProvider(fail_times=2)
+    cfg = GpuConfig(
+        enabled=True,
+        real_enabled=True,
+        unit_rate=0.1,
+        daily_units=100.0,
+        monthly_units=500.0,
+        max_job_units=50.0,
+        max_runtime_minutes=60,
+        capacity_retries=3,
+        capacity_retry_base_seconds=15.0,
+        capacity_retry_max_seconds=60.0,
+    )
+    scheduler = Scheduler(
+        repo,
+        config=cfg,
+        provider_factory=lambda job: provider,
+        executor_factory=lambda job: MockGPUExecutor(polls_before_complete=1),
+        clock=lambda: now[0],
+    )
+    job = _new_h100_job(repo, "auto-retry-ok")
+
+    for _ in range(10):
+        scheduler.tick()
+        cur = repo.get("jobs", job["id"], OWNER["id"])
+        if cur.get("queue_state") == "allocation_retry":
+            break
+    wait1 = repo.get("jobs", job["id"], OWNER["id"])
+    assert wait1["state"] == "waiting_for_capacity"
+    assert wait1["queue_state"] == "allocation_retry"
+    assert wait1["queue_gpu"] == "H100"
+    assert wait1["alloc_retry_count"] == 1
+    assert wait1["alloc_retry_at"] == pytest.approx(4015.0)
+    assert "1/3" in (wait1.get("queue_message") or "")
+    assert provider.attempts == 1
+
+    # Before cooldown expires, ticks do NOT spam Colab create().
+    now[0] = 4010.0
+    for _ in range(4):
+        scheduler.tick()
+    assert provider.attempts == 1
+
+    # After 15s cooldown, 2nd attempt hits NO_RUNTIMES -> exponential backoff to 30s.
+    now[0] = 4015.0
+    for _ in range(12):
+        scheduler.tick()
+        cur = repo.get("jobs", job["id"], OWNER["id"])
+        if cur.get("alloc_retry_count") == 2:
+            break
+    wait2 = repo.get("jobs", job["id"], OWNER["id"])
+    assert wait2["state"] == "waiting_for_capacity"
+    assert wait2["alloc_retry_count"] == 2
+    assert wait2["alloc_retry_at"] == pytest.approx(4045.0)
+    assert provider.attempts == 2
+
+    # After 30s cooldown, 3rd attempt succeeds on the exact same job record.
+    now[0] = 4045.0
+    for _ in range(25):
+        now[0] += 1.0
+        scheduler.tick()
+        if repo.get("jobs", job["id"], OWNER["id"])["state"] == "completed":
+            break
+    done = repo.get("jobs", job["id"], OWNER["id"])
+    assert done["state"] == "completed"
+    assert provider.attempts == 3
+    assert len(repo.list("jobs", OWNER["id"])) == 1
+
+    # Scenario B: persistent NO_RUNTIMES exhausts configured retries and fails with retry summary.
+    repo2 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo2, acct_id, provider="colab")
+    now2 = [5000.0]
+    provider2 = CapacityFlakyProvider(fail_times=10)
+    cfg2 = GpuConfig(
+        enabled=True,
+        real_enabled=True,
+        unit_rate=0.1,
+        daily_units=100.0,
+        monthly_units=500.0,
+        max_job_units=50.0,
+        max_runtime_minutes=60,
+        capacity_retries=2,
+        capacity_retry_base_seconds=10.0,
+        capacity_retry_max_seconds=30.0,
+    )
+    scheduler2 = Scheduler(
+        repo2,
+        config=cfg2,
+        provider_factory=lambda job: provider2,
+        executor_factory=lambda job: MockGPUExecutor(polls_before_complete=1),
+        clock=lambda: now2[0],
+    )
+    job2 = _new_h100_job(repo2, "auto-retry-exhaust")
+    for _ in range(40):
+        now2[0] += 10.0
+        scheduler2.tick()
+        if repo2.get("jobs", job2["id"], OWNER["id"])["state"] == "failed":
+            break
+    exhausted = repo2.get("jobs", job2["id"], OWNER["id"])
+    assert exhausted["state"] == "failed"
+    assert exhausted["error_code"] == "gpu_capacity_unavailable"
+    assert provider2.attempts == 3  # 1 initial + 2 automatic retries
+    assert "已自动重试 2 次" in (exhausted.get("error_message") or "")
+
+    # Scenario C: cancelling a job during retry cooldown cancels immediately without waiting.
+    now2[0] = 6000.0
+    job3 = _new_h100_job(repo2, "auto-retry-cancel")
+    for _ in range(10):
+        scheduler2.tick()
+        if repo2.get("jobs", job3["id"], OWNER["id"]).get("queue_state") == "allocation_retry":
+            break
+    assert repo2.get("jobs", job3["id"], OWNER["id"])["state"] == "waiting_for_capacity"
+    cancelled = scheduler2.cancel(OWNER["id"], job3["id"])
+    assert cancelled["state"] == "cancelled"

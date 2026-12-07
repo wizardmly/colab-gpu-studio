@@ -200,6 +200,8 @@ export interface GpuJobSafetyFields {
   runtime_deleted?: boolean | null;
   stage?: string | null;
   actual_units?: number | null;
+  alloc_retry_count?: number | null;
+  alloc_retry_at?: number | null;
   queue_state?: string | null;
   queue_gpu?: string | null;
   queue_message?: string | null;

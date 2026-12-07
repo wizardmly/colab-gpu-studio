@@ -769,4 +769,35 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(appSource, /requested_spec:\s*effectiveRequestedSpec/);
   assert.match(appSource, /lifecycle:\s*'smart',\s*retainIdleMinutes:\s*15/);
   assert.match(appSource, /useState<'save'\|'smart'\|'batch'\|'retain'>\('smart'\)/);
+  assert.match(appSource, /if \(job\?\.state === 'completed'\)[\s\S]*retryGpuJob\(id, key\)[\s\S]*else[\s\S]*retryGpuAttempt\(id, key\)/);
+
+  const { jobStateLabel, TasksPanel } = await loadSsrExports(
+    `export { jobStateLabel } from './src/lib/job-stage-rows.ts';
+     export { TasksPanel } from './src/pages/JobsPage.tsx';`,
+    'alloc-retry-ssr-entry.ts',
+  );
+  assert.equal(
+    jobStateLabel('waiting_for_capacity', { queue_state: 'allocation_retry', queue_gpu: 'H100' }),
+    '重试申请 H100',
+  );
+  const retryingHtml = renderToStaticMarkup(React.createElement(TasksPanel, {
+    jobs: [{
+      id: 'job-h100-retry',
+      project_id: 'proj-1',
+      workflow_key: 'minimax-h3-ref2v',
+      provider: 'colab',
+      state: 'waiting_for_capacity',
+      queue_state: 'allocation_retry',
+      queue_gpu: 'H100',
+      queue_message: 'H100 暂时无空闲算力，15 秒后自动第 1/5 次重试',
+    }],
+    error: '',
+    refreshing: false,
+    onRefresh: noop,
+    onCancel: noop,
+    onRetry: noop,
+    onDetail: noop,
+  }));
+  assert.match(retryingHtml, /重试申请 H100/);
+  assert.match(retryingHtml, /H100 暂时无空闲算力，15 秒后自动第 1\/5 次重试/);
 });

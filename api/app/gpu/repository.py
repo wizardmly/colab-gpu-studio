@@ -1299,60 +1299,175 @@ class Repository:
                 where=row.c.data["retry_at"].as_float() < retry_at,
             ))
 
+    _RETRY_TRANSIENT_FIELDS = {
+        "execution_id", "lease_id", "outputs", "output_asset_ids", "persisted_outputs", "error_code", "error_message",
+        "cancel_requested", "requested_outcome", "cleanup_final_state", "cleanup_attempts", "cleanup_next_epoch",
+        "upload_attempts", "started_epoch", "stopped_at", "deadline_epoch", "validated_epoch", "budget_reserved",
+        "runtime_deleted", "actual_units", "prep_report", "progress", "awaiting_prep",
+        "instance_completion_recorded", "instance_id", "instance_state", "instance_bound",
+        "requested_instance_id", "account_alias_snapshot", "selection_reason", "allocation_key",
+        "attempt_id", "runtime_id", "request_id", "stage", "worker_timings", "output_bytes",
+        "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
+        "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",
+        "queue_state", "queue_gpu", "queue_message",
+        "ccu_after", "ccu_attribution", "ccu_source",
+    }
+
     def retry_attempt(self, job_id, owner_id, key):
-        """Requeue a cleaned failed Mock job; immutable snapshot and executions survive."""
-        if not key or len(key)>200:
-            raise ValueError('idempotency key required')
+        """Requeue a cleaned failed/cancelled job in-place; immutable snapshot and executions survive."""
+        if not key or len(key) > 200:
+            raise ValueError("idempotency key required")
         with self.store.db_lock(), self.store.Session.begin() as session:
-            job=session.scalar(select(GpuJobRow).where(GpuJobRow.id==job_id,GpuJobRow.owner_id==owner_id).with_for_update())
+            job = session.scalar(
+                select(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id).with_for_update()
+            )
             if not job:
                 raise KeyError(job_id)
-            data=copy.deepcopy(job.data)
-            keys=data.get('attempt_retry_keys') or []
+            data = copy.deepcopy(job.data)
+            keys = data.get("attempt_retry_keys") or []
             if key in keys:
                 return self._row(job)
-            if job.state not in {'failed','cancelled'}:
-                raise ValueError('job must be failed or cancelled')
-            if data.get('provider',(data.get('execution_policy') or {}).get('provider','mock'))!='mock':
-                raise ValueError('same-job retry is currently Mock only')
-            snapshot=data.get('snapshot') or {}
-            if data.get('prep') or any(snapshot.get(k) or data.get(k) for k in ('system_smoke','workflow_smoke','prep')) or (data.get('request_body') or {}).get('kind'):
-                raise ValueError('special job requires its confirmation entry')
-            leases=session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id==owner_id)).all()
-            if any(row.data.get('owner_job_id')==job_id and row.state!='deleted' for row in leases):
-                raise ValueError('lease cleanup must be confirmed before retry')
-            history=data.get('attempt_history') or []
-            history.append({k:copy.deepcopy(v) for k,v in data.items() if k not in {'snapshot','request_body','attempt_history','attempt_retry_keys'}})
-            transient={
-                'execution_id','lease_id','outputs','output_asset_ids','persisted_outputs','error_code','error_message',
-                'cancel_requested','requested_outcome','cleanup_final_state','cleanup_attempts','cleanup_next_epoch',
-                'upload_attempts','started_epoch','stopped_at','deadline_epoch','validated_epoch','budget_reserved',
-                'runtime_deleted','actual_units','prep_report','progress','awaiting_prep',
-                'instance_completion_recorded','instance_id','instance_state','instance_bound','account_id',
-                'requested_instance_id',
-                'account_alias_snapshot','selection_reason','allocation_key','attempt_id','runtime_id','request_id',
-                'stage','worker_timings','output_bytes','started_at','finished_at','poll_retry_count','poll_retry_at',
-                'poll_last_error','runtime_logs',
-                'gpu_reported','gpu_diagnostics',
-                'archived_at','poll_next_at','mcp_poll_interval','mcp_rate_limited',
-                'queue_state','queue_gpu','queue_message',
-            }
-            for k in transient:
-                data.pop(k,None)
-            policy=data.get('execution_policy')
-            if isinstance(policy, Mapping) and ('instance_id' in policy or 'requested_instance_id' in policy):
-                data['execution_policy']={**policy,'instance_id':None,'requested_instance_id':None}
-            data.update(state='queued',attempt_history=history,attempt_retry_keys=[*keys,key],attempt_id=key)
-            job.data=data
-            job.state='queued'
+            if job.state not in {"failed", "cancelled"}:
+                raise ValueError("job must be failed or cancelled")
+            provider = data.get("provider", (data.get("execution_policy") or {}).get("provider", "mock"))
+            if provider not in {"mock", "colab"}:
+                raise ValueError("unsupported provider for same-job retry")
+            snapshot = data.get("snapshot") or {}
+            if (
+                data.get("prep")
+                or any(snapshot.get(k) or data.get(k) for k in ("system_smoke", "workflow_smoke", "prep"))
+                or (data.get("request_body") or {}).get("kind")
+            ):
+                raise ValueError("special job requires its confirmation entry")
+            leases = session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id == owner_id)).all()
+            if any(row.data.get("owner_job_id") == job_id and row.state != "deleted" for row in leases):
+                raise ValueError("lease cleanup must be confirmed before retry")
+            history = data.get("attempt_history") or []
+            history.append(
+                {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
+            )
+            for k in self._RETRY_TRANSIENT_FIELDS | {
+                "account_id", "archived_at", "exhausted_spec_keys", "alloc_retry_count", "alloc_retry_at", "requested_spec",
+            }:
+                data.pop(k, None)
+            policy = data.get("execution_policy")
+            if isinstance(policy, Mapping) and (
+                "instance_id" in policy or "requested_instance_id" in policy or policy.get("allocation") == "existing"
+            ):
+                data["execution_policy"] = {
+                    **policy,
+                    "instance_id": None,
+                    "requested_instance_id": None,
+                    **({"allocation": "auto"} if policy.get("allocation") == "existing" else {}),
+                }
+            data.update(state="queued", attempt_history=history, attempt_retry_keys=[*keys, key], attempt_id=key)
+            job.data = data
+            job.state = "queued"
             job.instance_id = None
             job.account_id = None
-            job.version+=1
-            job.updated_at=utcnow()
-            session.add(GpuEventRow(id=str(uuid.uuid4()),owner_id=owner_id,project_id=job.project_id,state='queued',
-                version=0,created_at=utcnow(),updated_at=utcnow(),data={'job_id':job_id,'state':'queued','message':'Mock retry attempt queued; previous evidence retained'}))
-            if data.get('batch_id'):
-                self._refresh_batch(session,data['batch_id'],owner_id)
+            job.version += 1
+            job.updated_at = utcnow()
+            retry_msg = (
+                "Mock retry attempt queued; previous evidence retained"
+                if provider == "mock"
+                else "任务已原地重新入队重试，保留上次失败记录"
+            )
+            session.add(
+                GpuEventRow(
+                    id=str(uuid.uuid4()),
+                    owner_id=owner_id,
+                    project_id=job.project_id,
+                    state="queued",
+                    version=0,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                    data={"job_id": job_id, "state": "queued", "message": retry_msg},
+                )
+            )
+            if data.get("batch_id"):
+                self._refresh_batch(session, data["batch_id"], owner_id)
+            session.flush()
+            return self._row(job)
+
+    def requeue_allocation_retry(
+        self,
+        job_id: str,
+        owner_id: str,
+        *,
+        retry_count: int,
+        retry_at: float,
+        queue_gpu: str,
+        message: str,
+        reset_exhausted: bool = False,
+    ):
+        """Atomically requeue a cleaned capacity/create-failed Colab job after a cooldown backoff."""
+        retry_key = f"alloc-retry-{retry_count}-{uuid.uuid4().hex[:12]}"
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            job = session.scalar(
+                select(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id).with_for_update()
+            )
+            if not job:
+                raise KeyError(job_id)
+            if job.state not in {"cleaning_up", "cleanup_pending", "failed"} or job.data.get("cancel_requested"):
+                return None
+            leases = session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id == owner_id)).all()
+            if any(row.data.get("owner_job_id") == job_id and row.state != "deleted" for row in leases):
+                return None
+            data = copy.deepcopy(job.data)
+            account_id = job.account_id or data.get("account_id")
+            if account_id is not None:
+                data["account_id"] = account_id
+            keys = data.get("attempt_retry_keys") or []
+            history = data.get("attempt_history") or []
+            history.append(
+                {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
+            )
+            for k in self._RETRY_TRANSIENT_FIELDS:
+                data.pop(k, None)
+            if reset_exhausted:
+                data.pop("exhausted_spec_keys", None)
+                data.pop("requested_spec", None)
+            policy = data.get("execution_policy")
+            if isinstance(policy, Mapping) and (
+                "instance_id" in policy or "requested_instance_id" in policy or policy.get("allocation") == "existing"
+            ):
+                data["execution_policy"] = {
+                    **policy,
+                    "instance_id": None,
+                    "requested_instance_id": None,
+                    **({"allocation": "auto"} if policy.get("allocation") == "existing" else {}),
+                }
+            data.update(
+                state="waiting_for_capacity",
+                alloc_retry_count=retry_count,
+                alloc_retry_at=retry_at,
+                queue_state="allocation_retry",
+                queue_gpu=queue_gpu,
+                queue_message=message,
+                attempt_history=history,
+                attempt_retry_keys=[*keys, retry_key],
+                attempt_id=retry_key,
+            )
+            job.data = data
+            job.state = "waiting_for_capacity"
+            job.instance_id = None
+            job.account_id = account_id
+            job.version += 1
+            job.updated_at = utcnow()
+            session.add(
+                GpuEventRow(
+                    id=str(uuid.uuid4()),
+                    owner_id=owner_id,
+                    project_id=job.project_id,
+                    state="waiting_for_capacity",
+                    version=0,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                    data={"job_id": job_id, "state": "waiting_for_capacity", "message": message},
+                )
+            )
+            if data.get("batch_id"):
+                self._refresh_batch(session, data["batch_id"], owner_id)
             session.flush()
             return self._row(job)
 

@@ -1744,10 +1744,66 @@ class Scheduler:
         note = f"{failed_accel} 申请失败，按机器列表切换至 {next_accel} 重试"
         return requeue(job["id"], job["owner_id"], exhausted, next_spec, note)
 
+    _RETRYABLE_ALLOC_ERRORS = frozenset({
+        "gpu_capacity_unavailable",
+        "gpu_create_failed",
+        "gpu_runtime_inspect_failed",
+    })
+
+    def _try_allocation_retry(self, job: dict, state: str) -> dict | None:
+        if state != "failed" or self._provider_name(job) != "colab" or job.get("cancel_requested"):
+            return None
+        max_retries = int(getattr(self.config, "capacity_retries", 0) or 0)
+        if max_retries <= 0:
+            return None
+        snapshot = job.get("snapshot") or {}
+        if snapshot.get("system_smoke") is True or snapshot.get("workflow_smoke") is True:
+            return None
+        error_code = job.get("error_code")
+        if error_code not in self._RETRYABLE_ALLOC_ERRORS:
+            return None
+        current_retries = int(job.get("alloc_retry_count") or 0)
+        if current_retries >= max_retries:
+            return None
+        requeue = getattr(self.store, "requeue_allocation_retry", None)
+        if not callable(requeue):
+            return None
+        next_retry = current_retries + 1
+        base = max(0.0, float(getattr(self.config, "capacity_retry_base_seconds", 15.0)))
+        cap = max(base, float(getattr(self.config, "capacity_retry_max_seconds", 60.0)))
+        delay = min(cap, base * (2 ** max(0, next_retry - 1)))
+        retry_at = self.clock() + delay
+        gpu_label = "CPU" if (job.get("prep") or snapshot.get("prep")) else self._job_gpu_label(job)
+        delay_text = f"{int(round(delay))} 秒" if delay >= 1 else "稍候"
+        reason = "暂时无空闲算力" if error_code == "gpu_capacity_unavailable" else "申请过程异常"
+        note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry}/{max_retries} 次重试"
+        return requeue(
+            job["id"],
+            job["owner_id"],
+            retry_count=next_retry,
+            retry_at=retry_at,
+            queue_gpu=gpu_label,
+            message=note,
+            reset_exhausted=self._spec_fallback_enabled(job),
+        )
+
     def _finish_cleanup(self, job: dict, state: str, message: str, **patch) -> dict:
         retried = self._try_spec_fallback(job, state)
         if retried is not None:
             return retried
+        alloc_retried = self._try_allocation_retry(job, state)
+        if alloc_retried is not None:
+            return alloc_retried
+        if (
+            state == "failed"
+            and int(job.get("alloc_retry_count") or 0) > 0
+            and job.get("error_code") in self._RETRYABLE_ALLOC_ERRORS
+        ):
+            existing_msg = str(patch.get("error_message") or job.get("error_message") or "")
+            retry_count = int(job["alloc_retry_count"])
+            suffix = f"（已自动重试 {retry_count} 次）"
+            if existing_msg and suffix not in existing_msg:
+                patch["error_message"] = f"{existing_msg}{suffix}"
         if state in {"completed", "cancelled"} and job.get("error_code") in {
             "gpu_cleanup_pending", "gpu_instance_completion_pending",
         }:
@@ -1874,6 +1930,8 @@ class Scheduler:
                     "max_runtime_minutes": runtime,
                     "validated_epoch": cand.get("validated_epoch") or self.clock(),
                 }
+            if cand.get("alloc_retry_at") is not None:
+                validate_patch["alloc_retry_at"] = None
             rank = (
                 0 if (cand_req_inst and cand_req_inst == job_instance_id) else 1,
                 cand.get("created_epoch", cand.get("created_at", "")),
@@ -2079,6 +2137,17 @@ class Scheduler:
         if state == "validating":
             return self._validate(job)
         if state == "waiting_for_capacity":
+            # Backoff cooldown after a transient GPU allocation failure (e.g. NO_RUNTIMES).
+            if job.get("alloc_retry_at") is not None:
+                if float(job.get("alloc_retry_at") or 0) > self.clock():
+                    return job
+                job = self._update(
+                    "jobs",
+                    job["id"],
+                    {"alloc_retry_at": None, "queue_state": None, "queue_message": None},
+                    job.get("owner_id"),
+                )
+                return self._set_state(job, "validating", "冷却结束，自动重试申请 GPU")
             # CPU cache preparation owns the first wait.  Do not allocate a
             # durable/runtime instance until the prep decision is settled.
             if self._await_prep(job):
@@ -2150,17 +2219,20 @@ class Scheduler:
             elif x.get("awaiting_prep"):
                 bucket = 2
             elif st == "waiting_for_capacity":
-                owner = x.get("owner_id")
-                blocked = (
-                    self._capacity_wait_info(
-                        x,
-                        instances=instances_by_owner.get(owner) if instances_by_owner is not None else None,
-                        leases=leases_by_owner.get(owner),
-                        accounts=accounts_by_owner.get(owner),
+                if x.get("alloc_retry_at") is not None and float(x.get("alloc_retry_at") or 0) > now:
+                    bucket = 2
+                else:
+                    owner = x.get("owner_id")
+                    blocked = (
+                        self._capacity_wait_info(
+                            x,
+                            instances=instances_by_owner.get(owner) if instances_by_owner is not None else None,
+                            leases=leases_by_owner.get(owner),
+                            accounts=accounts_by_owner.get(owner),
+                        )
+                        is not None
                     )
-                    is not None
-                )
-                bucket = 2 if blocked else 1
+                    bucket = 2 if blocked else 1
             else:
                 bucket = 1
             return (bucket, x.get("created_epoch", x.get("created_at", "")), x.get("queue_order", 0))
@@ -2171,6 +2243,13 @@ class Scheduler:
                 continue
             until = float(job.get("claim_until") or 0)
             if job.get("claim_token") and until > now:
+                continue
+            if (
+                job.get("state") == "waiting_for_capacity"
+                and job.get("alloc_retry_at") is not None
+                and float(job.get("alloc_retry_at") or 0) > now
+                and not job.get("cancel_requested")
+            ):
                 continue
             if (
                 job.get("state") in {"loading", "running"}
@@ -2576,9 +2655,17 @@ class Scheduler:
             raise KeyError(job_id)
         if job.get("state") in TERMINAL_STATES:
             return job
-        if job.get("state") == "queued" and not self._lease(job):
+        if job.get("state") in {"queued", "waiting_for_capacity"} and not self._lease(job) and not job.get("instance_id"):
             return self._set_state(
-                job, "cancelled", "GPU job cancelled", cancel_requested=True, requested_outcome="cancelled"
+                job,
+                "cancelled",
+                "GPU job cancelled",
+                cancel_requested=True,
+                requested_outcome="cancelled",
+                alloc_retry_at=None,
+                queue_state=None,
+                queue_gpu=None,
+                queue_message=None,
             )
         return self._update(
             "jobs", job_id, {"cancel_requested": True, "requested_outcome": "cancelled"}, owner_id

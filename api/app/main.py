@@ -628,13 +628,16 @@ def retry_job(job_id: str, request: Request, user=Depends(current_user), st=Depe
 
 @router.post('/jobs/{job_id}/attempts')
 def retry_attempt(job_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
-    repo=Repository(st)
-    own(repo,'jobs',job_id,user)
+    repo = Repository(st)
+    original = own(repo, 'jobs', job_id, user)
+    provider = original.get('provider', (original.get('execution_policy') or {}).get('provider', 'mock'))
+    if provider == 'colab' and not GpuConfig.from_env().real_enabled:
+        raise APIError('REAL_GPU_DISABLED', '真实 GPU 未启用，不能重试真实任务', 403)
     try:
-        job=repo.retry_attempt(job_id,user['id'],request.headers.get('Idempotency-Key'))
+        job = repo.retry_attempt(job_id, user['id'], request.headers.get('Idempotency-Key'))
     except ValueError as exc:
-        raise APIError('ATTEMPT_RETRY_REJECTED',str(exc),409) from exc
-    return ok(public_job(job),request,202)
+        raise APIError('ATTEMPT_RETRY_REJECTED', str(exc), 409) from exc
+    return ok(public_job(job), request, 202)
 
 
 @router.get('/jobs/{job_id}/attempts')

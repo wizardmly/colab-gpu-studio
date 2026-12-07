@@ -37,6 +37,7 @@ export function jobStateLabel(
   const key = raw.toLowerCase();
   if (key === 'waiting_for_capacity') {
     if (job?.awaiting_prep) return '准备缓存';
+    if (job?.queue_state === 'allocation_retry') return job?.queue_gpu ? `重试申请 ${job.queue_gpu}` : '自动重试中';
     if (job?.queue_gpu) return `排队等 ${job.queue_gpu}`;
     if (job?.queue_state) return '排队等待';
   }

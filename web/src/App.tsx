@@ -979,8 +979,15 @@ export default function App() {
     void action('retry', async () => {
       const key = retryKeys.current[id] || `attempt:${id}:${keyId()}`;
       retryKeys.current[id] = key;
-      if (job?.provider === 'mock') await retryGpuAttempt(id, key);
-      else await retryGpuJob(id, key);
+      if (job?.state === 'completed') {
+        await retryGpuJob(id, key);
+      } else {
+        const retried = await retryGpuAttempt(id, key);
+        if (retried?.id) {
+          setJobs((current) => current.map((item) => (item.id === retried.id ? { ...item, ...retried } : item)));
+          setDetail((current) => (current?.id === retried.id ? { ...current, ...retried } : current));
+        }
+      }
       delete retryKeys.current[id];
       await refreshJobs();
     });

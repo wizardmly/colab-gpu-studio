@@ -38,6 +38,9 @@ class GpuConfig:
     max_job_units: float = 5.0
     create_retries: int = 2
     create_timeout_seconds: float = 30.0
+    capacity_retries: int = 0
+    capacity_retry_base_seconds: float = 15.0
+    capacity_retry_max_seconds: float = 60.0
     cleanup_retry_base_seconds: float = 2.0
     cleanup_retry_max_seconds: float = 300.0
     claim_ttl_seconds: float = 120.0
@@ -88,6 +91,9 @@ class GpuConfig:
             max_job_units=cls._number("GPU_MAX_JOB_UNITS", 5),
             create_retries=retries,
             create_timeout_seconds=cls._number("GPU_CREATE_TIMEOUT_SECONDS", 30),
+            capacity_retries=max(0, int(cls._number("GPU_CAPACITY_RETRIES", 5))),
+            capacity_retry_base_seconds=max(0.0, cls._number("GPU_CAPACITY_RETRY_BASE_SECONDS", 15)),
+            capacity_retry_max_seconds=max(0.0, cls._number("GPU_CAPACITY_RETRY_MAX_SECONDS", 60)),
             cleanup_retry_base_seconds=max(0.0, cls._number("GPU_CLEANUP_RETRY_BASE_SECONDS", 2)),
             cleanup_retry_max_seconds=max(0.0, cls._number("GPU_CLEANUP_RETRY_MAX_SECONDS", 300)),
             claim_ttl_seconds=max(1.0, cls._number("GPU_CLAIM_TTL_SECONDS", 120)),

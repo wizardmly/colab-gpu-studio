@@ -68,6 +68,8 @@ def public_job(job, *, include_runtime_logs=False):
         "poll_retry_count",
         "mcp_rate_limited",
         "poll_retry_at",
+        "alloc_retry_count",
+        "alloc_retry_at",
         "queue_state",
         "queue_gpu",
         "queue_message",

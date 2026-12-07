@@ -1,8 +1,10 @@
 import { Fragment, useCallback, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Search } from 'lucide-react';
+import { ChevronDown, HardDrive, Search } from 'lucide-react';
 import type { GpuWorkflow } from '../lib/gpu-api';
+import type { GpuAccount } from '../components/AccountDirectory';
 import { Pager } from '../components/ui';
 import { WorkflowActivationPanel } from '../components/WorkflowActivation';
+import { WorkflowCachePanel } from '../components/WorkflowCachePanel';
 import { WorkflowGraphPreview, type WorkflowGraphPreviewData } from '../components/WorkflowGraphPreview';
 import { readActivationWatch, writeActivationWatch, type ActivationWatch } from '../lib/activation-resume';
 import { workflowSearchText, workflowTitle, workflowUsage } from '../lib/workflow-copy';
@@ -28,11 +30,12 @@ async function fetchWorkflowGraphPreview(workflow: Pick<GpuWorkflow, 'workflow_k
 }
 
 export function WorkflowsPanel({
-  workflows, projectId = '', projectTitle = '', onImport, onValidate, onPublish, onRollback, onDeactivate, onActivated, onOpenJob, onUseProject,
+  workflows, projectId = '', projectTitle = '', accounts = [], onImport, onValidate, onPublish, onRollback, onDeactivate, onActivated, onOpenJob, onUseProject,
 }: {
   workflows: GpuWorkflow[];
   projectId?: string;
   projectTitle?: string;
+  accounts?: GpuAccount[];
   onImport: (bundle: string) => void;
   onValidate: (workflow: GpuWorkflow) => void;
   onPublish: (workflow: GpuWorkflow) => void;
@@ -46,6 +49,7 @@ export function WorkflowsPanel({
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
   const [activating, setActivating] = useState<string | null>(null);
+  const [cacheInspecting, setCacheInspecting] = useState<string | null>(null);
   const [previewing, setPreviewing] = useState<GpuWorkflow | null>(null);
   const [openKeys, setOpenKeys] = useState<Set<string>>(new Set());
   const [showAll, setShowAll] = useState<Set<string>>(new Set());
@@ -153,6 +157,16 @@ export function WorkflowsPanel({
                           </span>
                           <span className={styles.versionActions}>
                             <button className="button secondary small" type="button" onClick={() => setPreviewing(wf)}>离线预览</button>
+                            {published && (
+                              <button
+                                className="button secondary small"
+                                type="button"
+                                onClick={() => setCacheInspecting(cacheInspecting === wf.id ? null : wf.id)}
+                              >
+                                <HardDrive size={13} aria-hidden />
+                                {cacheInspecting === wf.id ? '收起缓存' : 'Drive 缓存'}
+                              </button>
+                            )}
                             {!published && (
                               <button className="button small" type="button" onClick={() => setActivating(activating === wf.id ? null : wf.id)}>
                                 {activating === wf.id ? '收起启用向导' : watch[wf.id] && ['queued', 'running', 'pending'].includes(watch[wf.id].state.toLowerCase()) ? '查看启用进度' : '一键启用'}
@@ -164,6 +178,17 @@ export function WorkflowsPanel({
                             {published && !wf.active && <button className="button secondary small" type="button" onClick={() => onRollback(wf)}>设为当前</button>}
                           </span>
                         </div>
+                        {cacheInspecting === wf.id && (
+                          <div className={styles.versionDetail}>
+                            <WorkflowCachePanel
+                              workflow={wf}
+                              projectId={projectId}
+                              accounts={accounts}
+                              onOpenJob={onOpenJob}
+                              onClose={() => setCacheInspecting(null)}
+                            />
+                          </div>
+                        )}
                         {activating === wf.id && (
                           <div className={styles.versionDetail}>
                             <WorkflowActivationPanel

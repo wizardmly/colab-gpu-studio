@@ -639,3 +639,12 @@ test('TasksPanel renders retained state as a uniform action button with cancel-r
   assert.match(unretainedJobHtml, /保留这台机器/);
   assert.doesNotMatch(unretainedJobHtml, /已保留/);
 });
+
+test('WorkflowsPanel exposes Drive 缓存 inspection button on published versions and gpu-api exports cache helpers', async () => {
+  const apiSource = readFileSync('src/lib/gpu-api.ts', 'utf8');
+  assert.match(apiSource, /export const getWorkflowCacheStatus\b/);
+  assert.match(apiSource, /export const prepareWorkflowCache\b/);
+  const wfSource = readFileSync('src/pages/WorkflowManager.tsx', 'utf8');
+  assert.match(wfSource, /WorkflowCachePanel/);
+  assert.match(wfSource, /Drive 缓存/);
+});

@@ -23,6 +23,7 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,16 @@ DRIVE_ID = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
 DRIVE_TOKEN = re.compile(r"^[A-Za-z0-9._~+/=-]{20,4096}$")
 FOLDER_MIME = "application/vnd.google-apps.folder"
 UPLOAD_CHUNK = 64 * 1024 * 1024  # must be a multiple of 256 KiB
+DRIVE_CHUNK_THRESHOLD = 64 * 1024 * 1024
+DRIVE_RANGE_CHUNK_SIZE = 64 * 1024 * 1024
+DRIVE_RANGE_WORKERS = 6
+DRIVE_FETCH_RETRIES = 4
+DRIVE_RETRYABLE_CODES = frozenset({429, 500, 502, 503, 504})
+_SYSTEM_GPU_PREFIXES = (
+    "torch", "torchvision", "torchaudio", "triton", "nvidia",
+    "cuda", "cudnn", "cublas", "cufft", "curand", "cusolver", "cusparse",
+    "nccl", "nvjitlink", "nvtx",
+)
 # Third-party ComfyUI nodes that were read line by line and pinned. Nothing else may be installed;
 # no pip step runs for them (their only dependency, einops, is already in ComfyUI's requirements).
 REVIEWED_CUSTOM_NODES = {
@@ -666,17 +677,48 @@ def _site_state(site: Path) -> dict[str, int]:
     return {entry.name: entry.stat().st_mtime_ns for entry in site.iterdir()}
 
 
-def _env_key(commit: str, timeout: float, custom_nodes: list[dict] | None = None) -> str:
-    """Cache key: ComfyUI commit + Python + hash of the packages already on the image + requirements hash.
+def _is_system_gpu_entry(name: str) -> bool:
+    """Exclude Colab's preinstalled CUDA/torch stack so CPU prep env archives work on GPU VMs."""
+    norm = name.lower().replace("-", "_")
+    return any(
+        norm == prefix
+        or norm.startswith(prefix + "_")
+        or norm.startswith(prefix + ".")
+        for prefix in _SYSTEM_GPU_PREFIXES
+    )
 
-    Hashing the image's package list means the cache can only hit on a runtime whose torch/CUDA/etc.
-    are the same as when the environment was built.
-    """
-    packages = sorted(f"{d.metadata['Name'].lower()}=={d.version}" for d in importlib.metadata.distributions())
-    image = hashlib.sha256("\n".join(packages).encode()).hexdigest()[:12]
+
+def _requirements_hash(commit: str, timeout: float) -> str:
     url = COMFY_REPO.replace("https://github.com/", "https://raw.githubusercontent.com/") + f"/{commit}/requirements.txt"
     with urlopen(url, timeout=timeout) as response:
-        requirements = hashlib.sha256(response.read(1024 * 1024)).hexdigest()[:12]
+        return hashlib.sha256(response.read(1024 * 1024)).hexdigest()[:12]
+
+
+def _env_key(
+    commit: str, timeout: float, custom_nodes: list[dict] | None = None, *, req_hash: str | None = None
+) -> str:
+    """Portable env cache key shared across CPU prep and GPU runtimes.
+
+    Colab's preinstalled torch/nvidia stack is excluded from packed site diffs, so
+    keying on Python minor version + ComfyUI commit + requirements + custom_nodes
+    lets a CPU prep env cache hit reliably on T4/L4/A100 GPU runtimes.
+    """
+    requirements = req_hash or _requirements_hash(commit, timeout)
+    py = f"py{sys.version_info.major}{sys.version_info.minor}"
+    key = f"comfy-{commit[:12]}-{py}-portable-req{requirements}"
+    if custom_nodes:
+        pins = "\n".join(sorted(f"{n['repo']}@{n['commit']}" for n in custom_nodes))
+        key += "-nodes" + hashlib.sha256(pins.encode()).hexdigest()[:12]
+    return key
+
+
+def _legacy_env_key(
+    commit: str, timeout: float, custom_nodes: list[dict] | None = None, *, req_hash: str | None = None
+) -> str:
+    """Previous full-image-hash key kept as read-only fallback for existing Drive env archives."""
+    packages = sorted(f"{d.metadata['Name'].lower()}=={d.version}" for d in importlib.metadata.distributions())
+    image = hashlib.sha256("\n".join(packages).encode()).hexdigest()[:12]
+    requirements = req_hash or _requirements_hash(commit, timeout)
     py = f"py{sys.version_info.major}{sys.version_info.minor}"
     key = f"comfy-{commit[:12]}-{py}-img{image}-req{requirements}"
     if custom_nodes:
@@ -694,10 +736,16 @@ def _pip_install(comfy: Path, timeout: float) -> None:
 
 
 def _pack_env(comfy: Path, site: Path, before: dict[str, int], key: str, out: Path) -> dict:
-    """Tar the ComfyUI checkout plus every site-packages entry the install added or changed."""
+    """Tar the ComfyUI checkout plus incremental non-GPU site-packages entries."""
     after = _site_state(site)
-    added = sorted(name for name, mtime in after.items() if before.get(name) != mtime)
-    removed = sorted(name for name in before if name not in after)
+    added = sorted(
+        name for name, mtime in after.items()
+        if before.get(name) != mtime and not _is_system_gpu_entry(name)
+    )
+    removed = sorted(
+        name for name in before
+        if name not in after and not _is_system_gpu_entry(name)
+    )
     with tarfile.open(out, "w:gz", compresslevel=1) as tar:
         tar.add(comfy, arcname="ComfyUI")
         for name in added:
@@ -716,10 +764,13 @@ def _unpack_env(archive: Path, root: Path, site: Path) -> None:
         tar.extractall(stage, filter="data")
     removed = json.loads((stage / "env.json").read_text())["removed"]
     for name in removed:
-        _remove(site / name)
+        if not _is_system_gpu_entry(name):
+            _remove(site / name)
     staged_site = stage / "site"
     if staged_site.is_dir():
         for entry in staged_site.iterdir():
+            if _is_system_gpu_entry(entry.name):
+                continue
             _remove(site / entry.name)
             shutil.move(str(entry), str(site / entry.name))
     shutil.move(str(stage / "ComfyUI"), str(root / "ComfyUI"))
@@ -817,12 +868,18 @@ def _restore_env(
     key = target = None
     if cache is not None:
         try:
-            key = _env_key(commit, timeout, custom_nodes)
+            req_hash = _requirements_hash(commit, timeout)
+            key = _env_key(commit, timeout, custom_nodes, req_hash=req_hash)
             target = f"env/{key}.tar.gz"
             record["key"] = key
             entry = cache.lookup(target, None, None)
+            if not entry:
+                legacy_key = _legacy_env_key(commit, timeout, custom_nodes, req_hash=req_hash)
+                entry = cache.lookup(f"env/{legacy_key}.tar.gz", None, None)
+                if entry:
+                    record["key"] = legacy_key
             if entry:
-                _log("从 Drive 恢复环境缓存")
+                _log("从 Drive 内网恢复环境缓存")
                 archive = root / "env.tar.gz"
                 cache.fetch(entry, archive, sha256=entry["appProperties"]["sha256"])
                 _unpack_env(archive, root, site)
@@ -857,6 +914,75 @@ def _restore_env(
         except Exception as exc:  # noqa: BLE001 - the prep job still succeeded in installing
             record.update(cache_stored=False, cache_error=_safe_error(exc)[:200])
     return record
+
+
+def _link_or_copy(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if destination.exists() or destination.is_symlink():
+        destination.unlink()
+    try:
+        os.link(source, destination)
+    except OSError:
+        shutil.copy2(source, destination)
+
+
+def _pool_lookup(pool: Path | None, sha256: str, size: int | None) -> Path | None:
+    if pool is None or not isinstance(sha256, str) or not SHA256.fullmatch(sha256):
+        return None
+    digest_name = sha256.lower()
+    marker = pool / f"{digest_name}.ok"
+    candidate = pool / digest_name
+    if not marker.is_file() or not candidate.is_file() or candidate.is_symlink():
+        return None
+    if size is not None and candidate.stat().st_size != size:
+        return None
+    return candidate
+
+
+def _pool_store(pool: Path | None, sha256: str, source: Path) -> None:
+    if pool is None or not isinstance(sha256, str) or not SHA256.fullmatch(sha256) or not source.is_file():
+        return
+    digest_name = sha256.lower()
+    candidate = pool / digest_name
+    marker = pool / f"{digest_name}.ok"
+    try:
+        if marker.is_file() and candidate.is_file() and candidate.stat().st_size == source.stat().st_size:
+            return
+        pool.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = pool / f"{digest_name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            try:
+                os.link(source, tmp)
+            except OSError:
+                shutil.copy2(source, tmp)
+            os.replace(tmp, candidate)
+            _atomic_json(marker, {"sha256": digest_name, "size": candidate.stat().st_size, "saved_at": time.time()})
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError:
+        pass  # local SSD pool is a best-effort acceleration
+
+
+def _verify_file_hashes(
+    path: Path, expected_size: int | None, expected_md5: str | None, expected_sha256: str | None
+) -> int:
+    md5 = hashlib.md5(usedforsecurity=False) if expected_md5 else None
+    sha = hashlib.sha256() if expected_sha256 is not None else None
+    total = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            total += len(block)
+            if md5 is not None:
+                md5.update(block)
+            if sha is not None:
+                sha.update(block)
+    if expected_size is not None and total != expected_size:
+        raise WorkerError("drive cached file failed size/md5 check")
+    if md5 is not None and md5.hexdigest() != expected_md5:
+        raise WorkerError("drive cached file failed size/md5 check")
+    if sha is not None and sha.hexdigest() != expected_sha256:
+        raise WorkerError("env cache sha256 mismatch")
+    return total
 
 
 def _hash_file(path: Path) -> tuple[str, str]:
@@ -913,7 +1039,8 @@ class DriveCache:
     def _json(self, method: str, url: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
         headers = {"Content-Type": "application/json; charset=UTF-8"} if data is not None else {}
-        with self._open(method, url, body=data, headers=headers, timeout=60) as response:
+        opener = self._open_with_retry if method.upper() == "GET" else self._open
+        with opener(method, url, body=data, headers=headers, timeout=60) as response:
             raw = response.read(1024 * 1024)
         value = json.loads(raw.decode("utf-8")) if raw else {}
         return value if isinstance(value, dict) else {}
@@ -977,34 +1104,190 @@ class DriveCache:
             return entry
         return None
 
+    def _open_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        body: bytes | None = None,
+        headers: dict | None = None,
+        timeout: float = 180,
+        retries: int = DRIVE_FETCH_RETRIES,
+    ):
+        for attempt in range(max(1, retries)):
+            try:
+                return self._open(method, url, body=body, headers=headers, timeout=timeout)
+            except HTTPError as exc:
+                if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= retries:
+                    raise
+            except (URLError, OSError, TimeoutError):
+                if attempt + 1 >= retries:
+                    raise
+            time.sleep(min(8, 2**attempt))
+        raise WorkerError("drive request retries exhausted")
+
+    def _fetch_single_stream(self, url: str, temporary: Path, expected_size: int | None, name: str) -> int:
+        for attempt in range(DRIVE_FETCH_RETRIES):
+            written = 0
+            last_report = time.monotonic()
+            try:
+                with self._open("GET", url, timeout=300) as response, temporary.open("wb") as out:
+                    for block in iter(lambda: response.read(8 * 1024 * 1024), b""):
+                        out.write(block)
+                        written += len(block)
+                        if time.monotonic() - last_report >= 10:
+                            size_text = str(expected_size) if expected_size else "未知"
+                            _log(f"Drive 内网恢复 {name}，{written}/{size_text} 字节")
+                            last_report = time.monotonic()
+                if expected_size and written != expected_size:
+                    raise OSError(f"short read {written}/{expected_size}")
+                return written
+            except HTTPError as exc:
+                if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
+                    raise
+            except (URLError, OSError, TimeoutError):
+                if attempt + 1 >= DRIVE_FETCH_RETRIES:
+                    raise
+            time.sleep(min(8, 2**attempt))
+        raise WorkerError("drive single-stream fetch failed")
+
+    def _fetch_parallel_ranges(self, url: str, temporary: Path, total_size: int, name: str) -> int:
+        chunk_size = DRIVE_RANGE_CHUNK_SIZE
+        first_end = min(chunk_size - 1, total_size - 1)
+        expected_first = first_end + 1
+        started = time.monotonic()
+        with self._open_with_retry("GET", url, headers={"Range": f"bytes=0-{first_end}"}, timeout=180) as first_resp:
+            status = getattr(first_resp, "status", 200)
+            if status != 206:
+                # Server ignored Range header (e.g. small/mock endpoint): consume full 200 stream cleanly.
+                written = 0
+                last_report = time.monotonic()
+                with temporary.open("wb") as out:
+                    for block in iter(lambda: first_resp.read(8 * 1024 * 1024), b""):
+                        out.write(block)
+                        written += len(block)
+                        if time.monotonic() - last_report >= 10:
+                            _log(f"Drive 内网恢复 {name}，{written}/{total_size} 字节")
+                            last_report = time.monotonic()
+                return written
+            first_chunks: list[bytes] = []
+            first_len = 0
+            for block in iter(lambda: first_resp.read(4 * 1024 * 1024), b""):
+                first_chunks.append(block)
+                first_len += len(block)
+            if first_len != expected_first:
+                raise WorkerError(f"drive range probe returned {first_len}/{expected_first} bytes")
+
+        ranges = [
+            (start, min(start + chunk_size - 1, total_size - 1))
+            for start in range(first_end + 1, total_size, chunk_size)
+        ]
+        workers = min(DRIVE_RANGE_WORKERS, max(1, len(ranges)))
+        _log(
+            f"从 Drive 内网并发恢复 {name}（{len(ranges) + 1} 分片 / {workers} 并发流，"
+            f"共 {total_size / (1024 * 1024):.1f} MB）"
+        )
+
+        progress_lock = threading.Lock()
+        write_lock = threading.Lock()
+        state = {"written": first_len, "last_report": time.monotonic()}
+        use_pwrite = hasattr(os, "pwrite")
+
+        with temporary.open("wb+") as out:
+            out.truncate(total_size)
+            out.seek(0)
+            for part in first_chunks:
+                out.write(part)
+            out.flush()
+            fd = out.fileno()
+
+            def write_at(offset: int, data: bytes) -> None:
+                if use_pwrite:
+                    view = memoryview(data)
+                    pos = 0
+                    while pos < len(view):
+                        n = os.pwrite(fd, view[pos:], offset + pos)
+                        if n <= 0:
+                            raise OSError("short pwrite")
+                        pos += n
+                else:
+                    with write_lock:
+                        out.seek(offset)
+                        out.write(data)
+
+            def download_range(span: tuple[int, int]) -> int:
+                start, end = span
+                expected = end - start + 1
+                for attempt in range(DRIVE_FETCH_RETRIES):
+                    chunk_written = 0
+                    try:
+                        with self._open(
+                            "GET", url, headers={"Range": f"bytes={start}-{end}"}, timeout=180
+                        ) as response:
+                            if getattr(response, "status", 200) != 206:
+                                raise OSError(f"expected 206 for range {start}-{end}")
+                            for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
+                                write_at(start + chunk_written, block)
+                                chunk_written += len(block)
+                                with progress_lock:
+                                    state["written"] += len(block)
+                                    now = time.monotonic()
+                                    if now - state["last_report"] >= 10:
+                                        elapsed = max(0.1, now - started)
+                                        speed = state["written"] / (1024 * 1024) / elapsed
+                                        _log(
+                                            f"Drive 内网恢复 {name}，{state['written']}/{total_size} 字节"
+                                            f"（{speed:.0f} MB/s）"
+                                        )
+                                        state["last_report"] = now
+                        if chunk_written != expected:
+                            raise OSError(f"short range read {chunk_written}/{expected}")
+                        return chunk_written
+                    except HTTPError as exc:
+                        if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
+                            raise
+                    except (URLError, OSError, TimeoutError):
+                        if attempt + 1 >= DRIVE_FETCH_RETRIES:
+                            raise
+                    with progress_lock:
+                        state["written"] = max(first_len, state["written"] - chunk_written)
+                    time.sleep(min(8, 2**attempt))
+                raise WorkerError(f"drive range {start}-{end} retries exhausted")
+
+            if ranges:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    done_bytes = sum(pool.map(download_range, ranges))
+            else:
+                done_bytes = 0
+            out.flush()
+        return first_len + done_bytes
+
     def fetch(self, entry: dict, destination: Path, *, sha256: str | None = None) -> None:
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = destination.with_name(destination.name + ".part")
-        md5 = hashlib.md5(usedforsecurity=False)
-        sha = hashlib.sha256() if sha256 is not None else None
-        written = 0
-        last_report = time.monotonic()
-        _log(f"从 Drive 下载 {destination.name}，共 {entry['size']} 字节")
+        total_size = int(entry.get("size") or 0) or None
+        started = time.monotonic()
         url = f"{DRIVE_API}/files/{quote(entry['id'])}?alt=media"
         try:
-            with self._open("GET", url, timeout=300) as response, temporary.open("wb") as out:
-                for block in iter(lambda: response.read(8 * 1024 * 1024), b""):
-                    out.write(block)
-                    md5.update(block)
-                    if sha is not None:
-                        sha.update(block)
-                    written += len(block)
-                    if time.monotonic() - last_report >= 10:
-                        _log(f"Drive 下载 {destination.name}，{written}/{entry['size']} 字节")
-                        last_report = time.monotonic()
-            if written != int(entry["size"]) or md5.hexdigest() != entry.get("md5Checksum"):
+            if total_size is not None and total_size > DRIVE_CHUNK_THRESHOLD:
+                written = self._fetch_parallel_ranges(url, temporary, total_size, destination.name)
+            else:
+                _log(f"从 Drive 内网恢复 {destination.name}，共 {entry.get('size', '未知')} 字节")
+                written = self._fetch_single_stream(url, temporary, total_size, destination.name)
+            verified_bytes = _verify_file_hashes(
+                temporary, total_size, entry.get("md5Checksum"), sha256
+            )
+            if total_size is not None and written != total_size:
                 raise WorkerError("drive cached file failed size/md5 check")
-            if sha is not None and sha.hexdigest() != sha256:
-                raise WorkerError("env cache sha256 mismatch")
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
-        _log(f"Drive 下载完成 {destination.name}，{written} 字节")
+        elapsed = max(0.05, time.monotonic() - started)
+        speed_mbs = (verified_bytes / (1024 * 1024)) / elapsed
+        _log(
+            f"Drive 内网恢复完成 {destination.name}，{verified_bytes / (1024 * 1024):.1f} MB，"
+            f"耗时 {elapsed:.1f}s（{speed_mbs:.0f} MB/s）"
+        )
 
     def store(self, target: str, source: Path, sha256: str, md5: str, size: int) -> None:
         _log(f"上传 Drive 缓存 {target}，共 {size} 字节")
@@ -1105,7 +1388,7 @@ def _restore_user_loras(comfy: Path, files: list[dict], cache: DriveCache | None
 
 def _restore_weights(
     comfy: Path, manifest: dict, timeout: float, cache: DriveCache | None, prep: bool,
-    *, wait_for_env: Callable[[], Any] | None = None,
+    *, wait_for_env: Callable[[], Any] | None = None, pool_dir: Path | None = None,
 ) -> list[dict]:
     """Bring every reviewed weight file in, four at a time."""
     checked = _validate_weights(manifest)
@@ -1154,6 +1437,12 @@ def _restore_weights(
         record = {"target": item["target"], "sha256": item["sha256"]}
         if is_drive:
             record.update(source="drive", drive_file_id=item["drive_file_id"])
+        if not prep and pool_dir is not None:
+            pooled = _pool_lookup(pool_dir, item["sha256"], item.get("size"))
+            if pooled is not None:
+                _link_or_copy(pooled, target)
+                _log(f"命中本机 SSD 共享权重池 {item['target']}（0 秒硬链接复用）")
+                return {**record, "source": "local_ssd", "seconds": 0.0}
         if cache is not None:
             try:
                 entry = cache.lookup(item["target"], item["sha256"], item["size"])
@@ -1162,6 +1451,7 @@ def _restore_weights(
                         _log(f"模型已缓存 {item['target']}")
                         return {**record, "source": "drive", "seconds": round(time.time() - started, 1)}
                     cache.fetch(entry, target)
+                    _pool_store(pool_dir, item["sha256"], target)
                     _log(f"模型恢复完成 {item['target']}")
                     return {**record, "source": "drive", "seconds": round(time.time() - started, 1)}
                 if entry and is_drive:
@@ -1169,11 +1459,14 @@ def _restore_weights(
                     verify_file(target, item)
                     if prep:
                         target.unlink(missing_ok=True)
+                    else:
+                        _pool_store(pool_dir, item["sha256"], target)
                     return {**record, "seconds": round(time.time() - started, 1)}
             except Exception as exc:  # noqa: BLE001 - Drive sources never fall back to Hugging Face
                 if is_drive:
                     raise WorkerError(f"Drive weight import failed: {_safe_error(exc)[:200]}") from exc
                 record["cache_error"] = _safe_error(exc)[:200]
+                _log(f"Drive 缓存恢复失败，回退 Hugging Face：{item['target']} ({record['cache_error']})")
                 target.unlink(missing_ok=True)
         if is_drive:
             entry = drive_entry(item)
@@ -1184,6 +1477,8 @@ def _restore_weights(
                     cache.store(item["target"], target, sha256, md5, size)  # type: ignore[union-attr]
                     target.unlink(missing_ok=True)
                     record["cache_stored"] = True
+                else:
+                    _pool_store(pool_dir, item["sha256"], target)
                 record["seconds"] = round(time.time() - started, 1)
                 return record
             except WorkerError:
@@ -1225,12 +1520,14 @@ def _restore_weights(
         else:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             shutil.move(str(source), str(target))
+            _pool_store(pool_dir, item["sha256"], target)
         record["seconds"] = round(time.time() - started, 1)
         _log(f"模型准备完成 {item['target']}，耗时 {record['seconds']} 秒")
         return record
 
+    outer_workers = 2 if (not prep and cache is not None) else 4
     with tempfile.TemporaryDirectory(prefix="ai-studio-weight-") as scratch:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=outer_workers) as pool:
             return list(pool.map(lambda item: restore(item, Path(scratch)), checked))
 
 
@@ -1297,13 +1594,14 @@ def _restore_comfy(
     root: Path, payload: dict, manifest: dict, commit: str, nodes: list[dict], timeout: float, stages: _Stages,
 ) -> tuple[dict, list[dict]]:
     comfy = root / "ComfyUI"
+    pool_dir = root.parent / ".model-cache"
     model_cache = _drive_cache(payload)
     env_cache = _drive_cache(payload, "runtime_folder_id")
     if model_cache is None:
         stages.start("restore_env")
         env = _restore_env(root, commit, timeout, env_cache, build=False, custom_nodes=nodes)
         stages.start("restore_weights")
-        return env, _restore_weights(comfy, manifest, timeout, None, prep=False)
+        return env, _restore_weights(comfy, manifest, timeout, None, prep=False, pool_dir=pool_dir)
 
     stages.start("restore_runtime")
     # The environment can replace ComfyUI. Keep downloads outside it until both are ready.
@@ -1312,7 +1610,7 @@ def _restore_comfy(
         with ThreadPoolExecutor(max_workers=1) as pool:
             env_ready = pool.submit(_restore_env, root, commit, timeout, env_cache, build=False, custom_nodes=nodes)
             weights = _restore_weights(
-                staged, manifest, timeout, model_cache, prep=False, wait_for_env=env_ready.result,
+                staged, manifest, timeout, model_cache, prep=False, wait_for_env=env_ready.result, pool_dir=pool_dir,
             )
             env = env_ready.result()
         # Both directories are on the same filesystem. Install the files without copying them again.
@@ -1357,6 +1655,7 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
             stages.start("restore_weights")
             weights.extend(_restore_weights(
                 comfy, {**manifest, "weight_files": missing}, timeout, _drive_cache(payload), prep=False,
+                pool_dir=root.parent / ".model-cache",
             ))
         else:
             stages.start("warm_reuse")

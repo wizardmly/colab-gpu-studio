@@ -219,6 +219,7 @@ export function SettingsPanel({
               workflows={workflows}
               projectId={projectId}
               projectTitle={projectTitle}
+              accounts={accounts}
               onImport={onImport}
               onValidate={onValidate}
               onPublish={onPublish}

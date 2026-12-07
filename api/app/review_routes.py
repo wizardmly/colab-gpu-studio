@@ -24,7 +24,7 @@ from .gpu.compute import GpuConfig
 from .gpu.google import GoogleService
 from .gpu.inputs import resolve_input_images
 from .gpu.manifest import bind_parameters, digest, resolve_parameters, validate_manifest
-from .gpu.prep import create_prep_job, prep_idempotency_key
+from .gpu.prep import create_prep_job, prep_idempotency_key, prep_jobs_for
 from .gpu.rates import estimate as estimate_units
 from .gpu.rates import mode_param
 from .gpu.repository import Repository
@@ -826,6 +826,143 @@ def _prepare_account_ids(repo, owner_id, requested_account_id):
     if not GoogleService(repo, owner_id, account_id=drive_account_id).status().get("drive", {}).get("connected"):
         raise APIError("DRIVE_NOT_CONNECTED", "所选存储账号尚未完成Drive OAuth授权")
     return account_id, drive_account_id
+
+
+@router.get("/workflows/{workflow_id}/cache-status")
+def workflow_cache_status(
+    workflow_id: str,
+    request: Request,
+    account_id: str | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):  # noqa: B008
+    """Inspect Drive model/env cache coverage and latest CPU prep status for a workflow."""
+    import os
+
+    from .gpu.accounts import AccountService
+    from .gpu.drive import DriveError, DriveStorage
+
+    repo = Repository(st)
+    row = own(repo, "workflows", workflow_id, user)
+    manifest = row.get("manifest") or {}
+    weights = [
+        w for w in (manifest.get("weight_files") or (manifest.get("dependencies") or {}).get("weight_files") or [])
+        if isinstance(w, dict) and not w.get("lora")
+    ]
+    total_bytes = sum(int(w.get("size") or 0) for w in weights)
+    commit = manifest.get("comfy_commit") or manifest.get("comfyui_commit") or (manifest.get("dependencies") or {}).get("comfyui_commit")
+    snapshot = {"manifest": manifest, "weight_files": weights, "comfyui_commit": commit}
+
+    def _latest_prep(drive_acct: str | None):
+        preps = prep_jobs_for(repo, user["id"], snapshot, drive_account_id=drive_acct)
+        if not preps:
+            return None
+        preps.sort(key=lambda j: str(j.get("updated_at") or j.get("created_at") or ""), reverse=True)
+        top = preps[0]
+        return {
+            "id": top.get("id"),
+            "state": top.get("state"),
+            "stage": top.get("stage"),
+            "error_code": top.get("error_code"),
+            "error_message": top.get("error_message"),
+            "created_at": top.get("created_at"),
+            "updated_at": top.get("updated_at"),
+        }
+
+    cfg = GpuConfig.from_env()
+    if os.getenv("STUDIO_OFFLINE_TEST") == "1" or not cfg.real_enabled or not weights:
+        return ok(
+            {
+                "workflow_id": row["id"],
+                "workflow_key": row["workflow_key"],
+                "workflow_version": row["workflow_version"],
+                "available": False,
+                "reason": "该工作流无需外部模型缓存" if not weights else "真实 GPU / Drive 缓存未启用",
+                "can_prepare": False,
+                "cached_count": 0,
+                "total_count": len(weights),
+                "cached_bytes": 0,
+                "total_bytes": total_bytes,
+                "all_cached": False,
+                "env_cached": False,
+                "env_portable": False,
+                "items": [],
+                "latest_prep": _latest_prep(None),
+            },
+            request,
+        )
+
+    accounts = AccountService(repo, user["id"])
+    resolved_account = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
+    if resolved_account is None:
+        connected = [
+            a for a in accounts.list()
+            if a.get("enabled", True) and a.get("authorization", {}).get("drive", {}).get("connected")
+        ]
+        if connected:
+            resolved_account = connected[0]["account_id"]
+    drive_account_id = accounts.resolve_drive_account_id(resolved_account) if resolved_account else None
+    latest = _latest_prep(drive_account_id)
+    if not drive_account_id or not GoogleService(repo, user["id"], account_id=drive_account_id).status().get("drive", {}).get("connected"):
+        return ok(
+            {
+                "workflow_id": row["id"],
+                "workflow_key": row["workflow_key"],
+                "workflow_version": row["workflow_version"],
+                "available": False,
+                "reason": "尚未连接可用的 Google Drive 账号",
+                "can_prepare": False,
+                "drive_account_id": drive_account_id,
+                "cached_count": 0,
+                "total_count": len(weights),
+                "cached_bytes": 0,
+                "total_bytes": total_bytes,
+                "all_cached": False,
+                "env_cached": False,
+                "env_portable": False,
+                "items": [],
+                "latest_prep": latest,
+            },
+            request,
+        )
+    try:
+        storage = DriveStorage({"id": f"cache-inspect:{workflow_id}", "owner_id": user["id"]}, repo, account_id=drive_account_id)
+        report = storage.inspect_model_cache(weights, comfy_commit=commit)
+    except DriveError as exc:
+        return ok(
+            {
+                "workflow_id": row["id"],
+                "workflow_key": row["workflow_key"],
+                "workflow_version": row["workflow_version"],
+                "available": False,
+                "reason": str(exc),
+                "can_prepare": bool(row.get("review_approved")),
+                "drive_account_id": drive_account_id,
+                "cached_count": 0,
+                "total_count": len(weights),
+                "cached_bytes": 0,
+                "total_bytes": total_bytes,
+                "all_cached": False,
+                "env_cached": False,
+                "env_portable": False,
+                "items": [],
+                "latest_prep": latest,
+            },
+            request,
+        )
+    return ok(
+        {
+            "workflow_id": row["id"],
+            "workflow_key": row["workflow_key"],
+            "workflow_version": row["workflow_version"],
+            "available": True,
+            "reason": None,
+            "can_prepare": bool(row.get("review_approved")),
+            "latest_prep": latest,
+            **report,
+        },
+        request,
+    )
 
 
 @router.post("/workflows/{workflow_id}/prepare")

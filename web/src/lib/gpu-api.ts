@@ -144,6 +144,41 @@ export interface ComputeSpec {
   reason?: string;
   [key: string]: unknown;
 }
+export interface WorkflowCacheItem {
+  target: string;
+  filename: string;
+  size?: number | null;
+  cached: boolean;
+  drive_file_id?: string | null;
+}
+export interface WorkflowPrepSummary {
+  id: string;
+  state: string;
+  stage?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+export interface WorkflowCacheStatus {
+  workflow_id: string;
+  workflow_key: string;
+  workflow_version: string | number;
+  available: boolean;
+  reason?: string | null;
+  drive_account_id?: string | null;
+  can_prepare: boolean;
+  env_cached: boolean;
+  env_portable: boolean;
+  env_archive_count?: number;
+  cached_count: number;
+  total_count: number;
+  cached_bytes: number;
+  total_bytes: number;
+  all_cached: boolean;
+  items: WorkflowCacheItem[];
+  latest_prep?: WorkflowPrepSummary | null;
+}
 export interface WorkflowBundle { manifest: GpuManifest; api_graph: Record<string, unknown>; object_info: Record<string, unknown>; editable_graph?: Record<string, unknown>; }
 
 const TOKEN_KEY = 'colab-gpu-studio-token';
@@ -258,6 +293,18 @@ export const realSmokeGpuWorkflow = (
   method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body),
 });
 export const acceptGpuWorkflowSmoke = (id: string, jobId: string) => apiFetch<GpuWorkflow>(`/api/gpu/workflows/${encodeURIComponent(id)}/accept-smoke`, post({ confirmed: true, job_id: jobId }));
+export const getWorkflowCacheStatus = (id: string, accountId?: string | null) => {
+  const suffix = accountId ? `?account_id=${encodeURIComponent(accountId)}` : '';
+  return apiFetch<WorkflowCacheStatus>(`/api/gpu/workflows/${encodeURIComponent(id)}/cache-status${suffix}`);
+};
+export const prepareWorkflowCache = (
+  id: string,
+  body: { project_id: string; confirmed: true; account_id?: string | null },
+  idempotencyKey: string,
+) => apiFetch<{ id: string; job_id: string; state: string }>(
+  `/api/gpu/workflows/${encodeURIComponent(id)}/prepare`,
+  { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify(body) },
+);
 export const getGpuPresets = () => apiFetch<GpuPreset[]>('/api/gpu/presets');
 export const saveGpuPreset = (body: { name: string; workflow_version_id: string; overrides: Record<string, unknown> }) => apiFetch<GpuPreset>('/api/gpu/presets', post(body));
 

@@ -281,6 +281,131 @@ class DriveStorage:
             "access_token": self.google.access_token("drive"),
         }
 
+    def _list_folder_files(self, folder_id: str, *, page_size: int = 200) -> list[dict]:
+        q = f"'{self._q(folder_id)}' in parents and trashed = false and mimeType != '{FOLDER_MIME}'"
+        response = self._request(
+            "GET",
+            self.base_url + "/files",
+            params={
+                "q": q,
+                "pageSize": str(page_size),
+                "fields": "files(id,name,size,md5Checksum,appProperties)",
+            },
+        )
+        files = self._ensure_ok(response, "缓存目录列表").get("files") or []
+        return [f for f in files if isinstance(f, dict)]
+
+    def _find_owner_folder_readonly(self) -> str | None:
+        if self._owner_folder_id:
+            return self._owner_folder_id
+        root_id = self._root_folder_id
+        if not root_id:
+            for row in self._repo_files():
+                if row.get("kind") == "drive_root" and self._account_matches(row):
+                    remote_id = row.get("remote_id") or row.get("root_id")
+                    if isinstance(remote_id, str) and remote_id:
+                        root_id = remote_id
+                        break
+        if not root_id:
+            root_id = self._find_folder("AI-Studio", "root")
+        if not root_id:
+            return None
+        return self._find_folder(self.owner_id, root_id)
+
+    def inspect_model_cache(
+        self, weights: list[dict], *, comfy_commit: str | None = None
+    ) -> dict:
+        """Read-only check of which reviewed weight files & env archives exist in Drive."""
+        cleaned = [
+            w for w in weights
+            if isinstance(w, dict) and isinstance(w.get("target"), str) and w.get("target") and not w.get("lora")
+        ]
+        owner_folder = self._find_owner_folder_readonly()
+        models_folder = self._find_folder("models", owner_folder) if owner_folder else None
+        runtime_folder = self._find_folder("runtime-cache", owner_folder) if owner_folder else None
+        env_folder = self._find_folder("env", runtime_folder) if runtime_folder else None
+
+        env_files = self._list_folder_files(env_folder, page_size=100) if env_folder else []
+        commit_prefix = f"comfy-{comfy_commit[:12]}-" if isinstance(comfy_commit, str) and len(comfy_commit) >= 12 else None
+        matching_envs = [
+            f for f in env_files
+            if (f.get("appProperties") or {}).get("sha256")
+            and int(f.get("size") or 0) > 0
+            and (commit_prefix is None or str(f.get("name") or "").startswith(commit_prefix))
+        ]
+        env_portable = any("-portable-" in str(f.get("name") or "") for f in matching_envs)
+
+        folder_cache: dict[tuple[str, ...], str | None] = {(): models_folder}
+        files_cache: dict[str, list[dict]] = {}
+
+        def resolve_dir(parts: tuple[str, ...]) -> str | None:
+            if parts in folder_cache:
+                return folder_cache[parts]
+            parent_id = resolve_dir(parts[:-1])
+            found = self._find_folder(parts[-1], parent_id) if parent_id else None
+            folder_cache[parts] = found
+            return found
+
+        items = []
+        cached_count = 0
+        cached_bytes = 0
+        total_bytes = 0
+        for item in cleaned:
+            target = str(item["target"])
+            parts = Path(target).parts
+            dir_parts, filename = parts[:-1], parts[-1]
+            expected_size = int(item["size"]) if item.get("size") is not None else None
+            expected_sha = item.get("sha256")
+            if expected_size is not None:
+                total_bytes += expected_size
+            dir_id = resolve_dir(dir_parts)
+            matched = None
+            if dir_id:
+                entries = files_cache.get(dir_id)
+                if entries is None:
+                    entries = self._list_folder_files(dir_id)
+                    files_cache[dir_id] = entries
+                for entry in entries:
+                    if entry.get("name") != filename:
+                        continue
+                    props = entry.get("appProperties") or {}
+                    stored_size = int(entry.get("size") or 0)
+                    if not props.get("sha256") or stored_size <= 0:
+                        continue
+                    if expected_sha and props.get("sha256") != expected_sha:
+                        continue
+                    if expected_size is not None and stored_size != expected_size:
+                        continue
+                    if props.get("size") not in (None, str(stored_size)):
+                        continue
+                    matched = entry
+                    break
+            is_cached = matched is not None
+            if is_cached:
+                cached_count += 1
+                cached_bytes += int(matched.get("size") or expected_size or 0)
+            items.append(
+                {
+                    "target": target,
+                    "filename": item.get("filename") or filename,
+                    "size": expected_size,
+                    "cached": is_cached,
+                    "drive_file_id": matched.get("id") if matched else None,
+                }
+            )
+        return {
+            "drive_account_id": self.account_id,
+            "env_cached": bool(matching_envs),
+            "env_portable": env_portable,
+            "env_archive_count": len(matching_envs),
+            "cached_count": cached_count,
+            "total_count": len(items),
+            "cached_bytes": cached_bytes,
+            "total_bytes": total_bytes,
+            "all_cached": len(items) > 0 and cached_count == len(items),
+            "items": items,
+        }
+
     def lora_folder(self) -> str:
         """``AI-Studio/<owner>/loras/h3``; created on first use."""
         if self._owner_folder_id is None:

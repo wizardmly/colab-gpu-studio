@@ -370,3 +370,47 @@ def test_drive_cache_store_resumes_after_429_and_connection_drop_using_range_que
     cache.store("diffusion_models/big.safetensors", src, sha, md5, len(payload))
     assert bytes(committed) == payload
     assert injected == {"hit_429": True, "dropped_after_commit": True}
+
+
+def test_disk_budget_allows_parallel_prep_when_roomy_and_throttles_when_tight(tmp_path, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Ample disk (100 GB free) -> three 15 GB jobs run in parallel simultaneously.
+    monkeypatch.setattr(worker.shutil, "disk_usage", lambda _: SimpleNamespace(total=100 * 1024**3, used=0, free=100 * 1024**3))
+    budget_roomy = worker._DiskBudget(tmp_path, min_free_bytes=6 * 1024**3)
+    lock = threading.Lock()
+    state = {"cur": 0, "peak": 0}
+    barrier = threading.Barrier(3, timeout=3.0)
+
+    def run_roomy(_):
+        with budget_roomy.reserve(15 * 1024**3):
+            with lock:
+                state["cur"] += 1
+                state["peak"] = max(state["peak"], state["cur"])
+            barrier.wait()
+            with lock:
+                state["cur"] -= 1
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(run_roomy, range(3)))
+    assert state["peak"] == 3
+
+    # Tight disk (28 GB free) -> two 20 GB jobs must serialize (peak == 1), never deadlock.
+    monkeypatch.setattr(worker.shutil, "disk_usage", lambda _: SimpleNamespace(total=100 * 1024**3, used=72 * 1024**3, free=28 * 1024**3))
+    budget_tight = worker._DiskBudget(tmp_path, min_free_bytes=6 * 1024**3)
+    state_tight = {"cur": 0, "peak": 0}
+
+    def run_tight(_):
+        with budget_tight.reserve(20 * 1024**3):
+            with lock:
+                state_tight["cur"] += 1
+                state_tight["peak"] = max(state_tight["peak"], state_tight["cur"])
+            time.sleep(0.05)
+            with lock:
+                state_tight["cur"] -= 1
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(run_tight, range(2)))
+    assert state_tight["peak"] == 1

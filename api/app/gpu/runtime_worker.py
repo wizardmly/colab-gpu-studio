@@ -48,6 +48,8 @@ DRIVE_RANGE_CHUNK_SIZE = 64 * 1024 * 1024
 DRIVE_RANGE_WORKERS = 6
 DRIVE_FETCH_RETRIES = 4
 DRIVE_UPLOAD_RETRIES = 5
+PREP_MAX_WORKERS = 3
+PREP_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 DRIVE_RETRYABLE_CODES = frozenset({429, 500, 502, 503, 504})
 _RANGE_END_RE = re.compile(r"bytes\s*=\s*\d+-(\d+)", re.IGNORECASE)
 _SYSTEM_GPU_PREFIXES = (
@@ -1432,6 +1434,39 @@ def _restore_user_loras(comfy: Path, files: list[dict], cache: DriveCache | None
         cache.fetch({"id": item["id"], "size": item["size"], "md5Checksum": item.get("md5Checksum")}, target)
 
 
+class _DiskBudget:
+    """Gate parallel CPU prep downloads against live free disk space to maximize speed without ENOSPC."""
+
+    def __init__(self, path: Path, *, min_free_bytes: int = PREP_MIN_FREE_BYTES):
+        self._path = path
+        self._min_free = min_free_bytes
+        self._cond = threading.Condition()
+        self._reserved = 0
+        self._active = 0
+
+    @contextlib.contextmanager
+    def reserve(self, size_bytes: int | None):
+        need = int((size_bytes or 0) * 1.15)
+        with self._cond:
+            while self._active > 0 and need > 0:
+                try:
+                    free = shutil.disk_usage(self._path).free
+                except OSError:
+                    break
+                if free - self._reserved >= need + self._min_free:
+                    break
+                self._cond.wait(timeout=2.0)
+            self._active += 1
+            self._reserved += need
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active = max(0, self._active - 1)
+                self._reserved = max(0, self._reserved - need)
+                self._cond.notify_all()
+
+
 def _restore_weights(
     comfy: Path, manifest: dict, timeout: float, cache: DriveCache | None, prep: bool,
     *, wait_for_env: Callable[[], Any] | None = None, pool_dir: Path | None = None,
@@ -1539,48 +1574,60 @@ def _restore_weights(
             from huggingface_hub import hf_hub_download
         except Exception as exc:
             raise WorkerError("Hugging Face client is unavailable") from exc
-        try:
-            _log(f"从 Hugging Face 下载 {item['repo_id']}/{item['filename']}")
-            source = Path(
-                hf_hub_download(
-                    item["repo_id"], item["filename"], revision=item["revision"], local_dir=str(scratch)
-                )
+        budget_ctx = disk_budget.reserve(item.get("size")) if (prep and disk_budget is not None) else contextlib.nullcontext()
+        with budget_ctx:
+            item_scratch_cm = (
+                tempfile.TemporaryDirectory(prefix="ai-studio-weight-")
+                if prep
+                else contextlib.nullcontext(str(scratch))
             )
-        except Exception as exc:
-            raise WorkerError(f"reviewed model download failed: {_safe_error(exc)[:200]}") from exc
-        if not source.is_file():
-            raise WorkerError("reviewed model download produced no file")
-        _log(f"模型下载完成，校验文件 {item['target']}")
-        sha256, md5 = _hash_file(source)
-        if sha256 != item["sha256"] or (item["size"] is not None and source.stat().st_size != item["size"]):
-            raise WorkerError("downloaded model sha256 mismatch")
-        record.update(source="huggingface")
-        if prep:
-            if cache is not None:
+            with item_scratch_cm as work_dir:
+                work_path = Path(work_dir)
                 try:
-                    cache.store(item["target"], source, sha256, md5, source.stat().st_size)
-                    record["cache_stored"] = True
-                except Exception as exc:  # noqa: BLE001 - reported; the prep job is marked incomplete below
-                    err = _safe_error(exc)[:200]
-                    _log(f"上传 Drive 缓存失败 {item['target']}：{err}")
-                    record.update(cache_stored=False, cache_error=err)
-            source.unlink(missing_ok=True)
-            shutil.rmtree(scratch / ".cache", ignore_errors=True)
-        else:
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.move(str(source), str(target))
-            _pool_store(pool_dir, item["sha256"], target)
+                    _log(f"从 Hugging Face 下载 {item['repo_id']}/{item['filename']}")
+                    source = Path(
+                        hf_hub_download(
+                            item["repo_id"], item["filename"], revision=item["revision"], local_dir=str(work_path)
+                        )
+                    )
+                except Exception as exc:
+                    raise WorkerError(f"reviewed model download failed: {_safe_error(exc)[:200]}") from exc
+                if not source.is_file():
+                    raise WorkerError("reviewed model download produced no file")
+                _log(f"模型下载完成，校验文件 {item['target']}")
+                sha256, md5 = _hash_file(source)
+                if sha256 != item["sha256"] or (item["size"] is not None and source.stat().st_size != item["size"]):
+                    raise WorkerError("downloaded model sha256 mismatch")
+                record.update(source="huggingface")
+                if prep:
+                    if cache is not None:
+                        try:
+                            cache.store(item["target"], source, sha256, md5, source.stat().st_size)
+                            record["cache_stored"] = True
+                        except Exception as exc:  # noqa: BLE001 - reported; the prep job is marked incomplete below
+                            err = _safe_error(exc)[:200]
+                            _log(f"上传 Drive 缓存失败 {item['target']}：{err}")
+                            record.update(cache_stored=False, cache_error=err)
+                    source.unlink(missing_ok=True)
+                    shutil.rmtree(work_path / ".cache", ignore_errors=True)
+                else:
+                    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    shutil.move(str(source), str(target))
+                    _pool_store(pool_dir, item["sha256"], target)
         record["seconds"] = round(time.time() - started, 1)
         _log(f"模型准备完成 {item['target']}，耗时 {record['seconds']} 秒")
         return record
 
+    disk_budget = _DiskBudget(models) if prep else None
     if prep:
-        # Process one weight file at a time on CPU prep VMs to avoid disk exhaustion on 40GB+ models.
-        results = []
-        for item in checked:
-            with tempfile.TemporaryDirectory(prefix="ai-studio-weight-") as scratch:
-                results.append(restore(item, Path(scratch)))
-        return results
+        # Run up to PREP_MAX_WORKERS concurrently (largest-first LPT order) gated by live disk headroom.
+        indexed = sorted(enumerate(checked), key=lambda pair: int(pair[1].get("size") or 0), reverse=True)
+        ordered_results: list[dict | None] = [None] * len(checked)
+        with ThreadPoolExecutor(max_workers=min(PREP_MAX_WORKERS, max(1, len(indexed)))) as pool:
+            futures = [(idx, pool.submit(restore, item, models)) for idx, item in indexed]
+            for idx, fut in futures:
+                ordered_results[idx] = fut.result()
+        return [r for r in ordered_results if r is not None]
 
     outer_workers = 2 if cache is not None else 4
     with tempfile.TemporaryDirectory(prefix="ai-studio-weight-") as scratch:

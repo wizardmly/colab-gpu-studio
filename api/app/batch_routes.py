@@ -18,7 +18,7 @@ def build_batch_router(JobInput, admit_job, public_job):
         model_config = ConfigDict(extra="forbid")
         jobs: list[JobInput] = Field(min_length=1, max_length=100)
         mode: str = "save"
-        idle_seconds: int = Field(default=120, ge=0, le=300)
+        idle_seconds: int = Field(default=900, ge=0, le=1800)
 
 
     @router.post("/batches", status_code=202)

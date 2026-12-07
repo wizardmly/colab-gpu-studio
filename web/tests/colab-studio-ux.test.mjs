@@ -764,6 +764,9 @@ test('specific GPU selection builds options from live or preset specs and render
   const barSource = readFileSync('src/components/ColabRuntimeBar.tsx', 'utf8');
   assert.match(barSource, /id="topbar-runtime-gpu-spec"/);
   assert.match(barSource, /value="specific">指定 GPU<\/option>/);
+  assert.match(barSource, /智能：短暂空闲保留（默认）/);
   const appSource = readFileSync('src/App.tsx', 'utf8');
   assert.match(appSource, /requested_spec:\s*effectiveRequestedSpec/);
+  assert.match(appSource, /lifecycle:\s*'smart',\s*retainIdleMinutes:\s*15/);
+  assert.match(appSource, /useState<'save'\|'smart'\|'batch'\|'retain'>\('smart'\)/);
 });

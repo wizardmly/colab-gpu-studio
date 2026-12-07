@@ -24,9 +24,9 @@ import { ComputeSpecs } from './ComputeSpecs';
 import type { RuntimeLifecycle } from './RuntimeSelection';
 
 const LIFECYCLE_OPTIONS: Array<{ value: RuntimeLifecycle; label: string }> = [
+  { value: 'smart', label: '智能：短暂空闲保留（默认）' },
   { value: 'save', label: '跑完释放（最省 CU）' },
   { value: 'retain', label: '跑完保留热机（连抽免冷启动）' },
-  { value: 'smart', label: '智能短暂保留（约 2 分钟）' },
   { value: 'batch', label: '批次排队复用' },
 ];
 

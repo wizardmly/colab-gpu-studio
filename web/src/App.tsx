@@ -254,8 +254,8 @@ export default function App() {
   const userSelectedRuntime = useRef(false);
   const [requestedRuntime, setMaxRuntime] = useState<number | null>(null);
   const [batchCount,setBatchCount] = useState(1);
-  const [batchMode,setBatchMode] = useState<'save'|'smart'|'batch'|'retain'>('save');
-  const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>({ accountId: '', instanceId: '', lifecycle: 'save', retainIdleMinutes: 15, queueMode: 'queue' });
+  const [batchMode,setBatchMode] = useState<'save'|'smart'|'batch'|'retain'>('smart');
+  const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>({ accountId: '', instanceId: '', lifecycle: 'smart', retainIdleMinutes: 15, queueMode: 'queue' });
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [instances, setInstances] = useState<GpuInstance[]>([]);
   const [resourceError, setResourceError] = useState('');
@@ -859,7 +859,7 @@ export default function App() {
   function continueInstance(instance: GpuInstance) {
     const id = instanceIdOf(instance);
     if (!id) return;
-    changeRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: 'save', retainIdleMinutes: runtimeChoice.retainIdleMinutes });
+    changeRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: runtimeChoice.lifecycle, retainIdleMinutes: runtimeChoice.retainIdleMinutes });
     selectRuntime(instance.provider === 'mock' ? 'mock' : 'colab');
     setTab('创作');
   }

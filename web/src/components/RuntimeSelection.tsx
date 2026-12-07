@@ -31,9 +31,9 @@ export interface RuntimeSelectionProps {
 }
 
 const lifecycleLabels: Record<RuntimeLifecycle, string> = {
+  smart: '智能：短暂空闲保留',
   save: '节省：任务结束后释放',
   batch: '批次：兼容任务复用',
-  smart: '智能：短暂空闲保留',
   retain: '保留：继续使用此机器',
 };
 

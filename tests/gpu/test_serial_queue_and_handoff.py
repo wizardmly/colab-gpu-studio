@@ -864,3 +864,153 @@ def test_colab_allocation_no_runtimes_auto_retries_with_backoff_then_succeeds_or
     assert repo2.get("jobs", job3["id"], OWNER["id"])["state"] == "waiting_for_capacity"
     cancelled = scheduler2.cancel(OWNER["id"], job3["id"])
     assert cancelled["state"] == "cancelled"
+
+
+def test_policy_failure_retry_controls_none_alloc_and_all_runtime_retries():
+    import uuid
+
+    from app.gpu.colab import ColabAllocationError
+    from pydantic import ValidationError
+
+    # Legacy wire compatibility: omitting failure_retry emits no new fields.
+    assert "failure_retry" not in Policy().model_dump()
+    assert "failure_retry_max" not in normalize_policy(Policy())
+
+    # Validation bounds & normalization.
+    p_none = normalize_policy(Policy(provider="colab", failure_retry="none"))
+    assert p_none["failure_retry"] == "none"
+    assert p_none["failure_retry_max"] == 0
+    with pytest.raises(ValidationError):
+        Policy(provider="colab", failure_retry="alloc", failure_retry_max=0)
+    with pytest.raises(ValidationError):
+        Policy(provider="colab", failure_retry="all", failure_retry_max=21)
+
+    acct_id = str(uuid.uuid4())
+    h100_spec = {"key": {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}, "eligible": True}
+
+    def _make_job(repo: Repository, key: str, failure_retry: str, failure_retry_max: int) -> dict:
+        policy = normalize_policy(
+            Policy(
+                provider="colab",
+                lifecycle="save",
+                account_id=acct_id,
+                gpu_selection="specific",
+                requested_spec={"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"},
+                failure_retry=failure_retry,
+                failure_retry_max=failure_retry_max,
+            )
+        )
+        snapshot = {"manifest": {"compute_spec": L4_SPEC["key"]}}
+        return repo.create_job(
+            OWNER["id"],
+            {
+                "project_id": "project-1",
+                "model_id": "minimax-h3-ref2v",
+                "workflow_key": "minimax-h3-ref2v",
+                "workflow_version": "1.0.0",
+                "provider": "colab",
+                "requested_account_id": acct_id,
+                "max_runtime_minutes": 30,
+                "budget_units": 3.0,
+                "estimated_units": 1.0,
+                "snapshot": snapshot,
+                "execution_policy": policy,
+            },
+            key,
+            admitted={"snapshot": snapshot},
+        )[0]
+
+    # 1. failure_retry="none" disables auto-retry even when server config has capacity_retries=5.
+    class AlwaysNoRuntimes(MultiSpecProvider):
+        def __init__(self):
+            super().__init__(specs=[h100_spec])
+            self.attempts = 0
+
+        def create(self, spec, request_id, job_id, runtime_id):
+            self.attempts += 1
+            raise ColabAllocationError(9, "NO_RUNTIMES")
+
+        def inspect(self, handle):
+            return {"deleted": True, "allocation_failed": True}
+
+    repo1 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo1, acct_id, provider="colab")
+    now1 = [7000.0]
+    prov1 = AlwaysNoRuntimes()
+    cfg = GpuConfig(
+        enabled=True,
+        real_enabled=True,
+        unit_rate=0.1,
+        daily_units=100.0,
+        monthly_units=500.0,
+        max_job_units=50.0,
+        max_runtime_minutes=60,
+        capacity_retries=5,
+        capacity_retry_base_seconds=5.0,
+        capacity_retry_max_seconds=20.0,
+    )
+    sched1 = Scheduler(
+        repo1, config=cfg, provider_factory=lambda j: prov1,
+        executor_factory=lambda j: MockGPUExecutor(polls_before_complete=1), clock=lambda: now1[0],
+    )
+    job_none = _make_job(repo1, "retry-none", "none", 0)
+    for _ in range(15):
+        now1[0] += 1.0
+        sched1.tick()
+        if repo1.get("jobs", job_none["id"], OWNER["id"])["state"] == "failed":
+            break
+    assert repo1.get("jobs", job_none["id"], OWNER["id"])["state"] == "failed"
+    assert prov1.attempts == 1
+
+    # 2. failure_retry="alloc" does NOT auto-retry runtime start errors, while failure_retry="all" DOES.
+    repo2 = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo2, acct_id, provider="colab")
+    now2 = [8000.0]
+    prov2 = MultiSpecProvider(specs=[h100_spec])
+
+    class FlakyStartExecutor(MockGPUExecutor):
+        def __init__(self, fail_first: int = 1):
+            super().__init__(polls_before_complete=1)
+            self.fail_first = fail_first
+            self.attempts = 0
+
+        def start(self, handle, job, execution_id):
+            self.attempts += 1
+            if self.attempts <= self.fail_first:
+                raise RuntimeError("transient comfy start failure")
+            return super().start(handle, job, execution_id)
+
+    exec_alloc = FlakyStartExecutor(fail_first=1)
+    sched2 = Scheduler(
+        repo2, config=cfg, provider_factory=lambda j: prov2,
+        executor_factory=lambda j: exec_alloc, clock=lambda: now2[0],
+    )
+    job_alloc = _make_job(repo2, "retry-alloc-only", "alloc", 3)
+    for _ in range(20):
+        now2[0] += 1.0
+        sched2.tick()
+        if repo2.get("jobs", job_alloc["id"], OWNER["id"])["state"] == "failed":
+            break
+    assert repo2.get("jobs", job_alloc["id"], OWNER["id"])["state"] == "failed"
+    assert repo2.get("jobs", job_alloc["id"], OWNER["id"])["error_code"] == "gpu_start_failed"
+    assert exec_alloc.attempts == 1
+
+    # Submit with failure_retry="all", max=2 -> retries runtime failure once and completes!
+    exec_all = FlakyStartExecutor(fail_first=1)
+    sched3 = Scheduler(
+        repo2, config=cfg, provider_factory=lambda j: prov2,
+        executor_factory=lambda j: exec_all, clock=lambda: now2[0],
+    )
+    job_all = _make_job(repo2, "retry-all", "all", 2)
+    saw_runtime_retry = False
+    for _ in range(40):
+        now2[0] += 5.0
+        sched3.tick()
+        cur = repo2.get("jobs", job_all["id"], OWNER["id"])
+        if cur.get("queue_state") == "runtime_retry":
+            saw_runtime_retry = True
+        if cur["state"] == "completed":
+            break
+    assert saw_runtime_retry is True
+    assert repo2.get("jobs", job_all["id"], OWNER["id"])["state"] == "completed"
+    assert exec_all.attempts == 2

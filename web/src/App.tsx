@@ -255,7 +255,15 @@ export default function App() {
   const [requestedRuntime, setMaxRuntime] = useState<number | null>(null);
   const [batchCount,setBatchCount] = useState(1);
   const [batchMode,setBatchMode] = useState<'save'|'smart'|'batch'|'retain'>('smart');
-  const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>({ accountId: '', instanceId: '', lifecycle: 'smart', retainIdleMinutes: 15, queueMode: 'queue' });
+  const [runtimeChoice, setRuntimeChoice] = useState<RuntimeChoice>({
+    accountId: '',
+    instanceId: '',
+    lifecycle: 'smart',
+    retainIdleMinutes: 15,
+    queueMode: 'queue',
+    failureRetry: 'alloc',
+    failureRetryMax: 5,
+  });
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [instances, setInstances] = useState<GpuInstance[]>([]);
   const [resourceError, setResourceError] = useState('');
@@ -686,6 +694,12 @@ export default function App() {
           gpu_selection: effectiveGpuSelection,
           ...(effectiveRequestedSpec ? { requested_spec: effectiveRequestedSpec } : {}),
           queue_mode: decision.queueMode,
+          ...(runtime === 'colab' ? {
+            failure_retry: runtimeChoice.failureRetry || 'alloc',
+            failure_retry_max: (runtimeChoice.failureRetry || 'alloc') === 'none'
+              ? 0
+              : Math.max(1, Math.min(20, Number(runtimeChoice.failureRetryMax ?? 5) || 5)),
+          } : {}),
           account_id: decision.accountId,
           instance_id: decision.instanceId,
           lifecycle: runtimeChoice.lifecycle,
@@ -851,7 +865,7 @@ export default function App() {
   function openInstanceWorkbench(instance: GpuInstance) {
     const id = instanceIdOf(instance);
     if (!id) return;
-    changeRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: runtimeChoice.lifecycle, retainIdleMinutes: runtimeChoice.retainIdleMinutes });
+    changeRuntimeChoice({ ...runtimeChoice, accountId: instance.account_id || null, instanceId: id });
     selectRuntime(instance.provider === 'mock' ? 'mock' : 'colab');
     openSettings('resources');
   }
@@ -859,7 +873,7 @@ export default function App() {
   function continueInstance(instance: GpuInstance) {
     const id = instanceIdOf(instance);
     if (!id) return;
-    changeRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: runtimeChoice.lifecycle, retainIdleMinutes: runtimeChoice.retainIdleMinutes });
+    changeRuntimeChoice({ ...runtimeChoice, accountId: instance.account_id || null, instanceId: id });
     selectRuntime(instance.provider === 'mock' ? 'mock' : 'colab');
     setTab('创作');
   }

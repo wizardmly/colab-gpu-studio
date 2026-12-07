@@ -28,6 +28,8 @@ _NEW_POLICY_FIELDS = {
     "gpu_selection",
     "requested_spec",
     "queue_mode",
+    "failure_retry",
+    "failure_retry_max",
 }
 
 
@@ -57,6 +59,8 @@ class Policy(BaseModel):
     gpu_selection: Literal["workflow", "auto", "specific"] = "workflow"
     requested_spec: dict | None = None
     queue_mode: Literal["queue", "new_instance"] = "queue"
+    failure_retry: Literal["none", "alloc", "all"] = "alloc"
+    failure_retry_max: int = Field(default=5, ge=0, le=20)
 
     @field_validator("requested_spec")
     @classmethod
@@ -112,6 +116,13 @@ class Policy(BaseModel):
         if self.gpu_selection != "specific":
             self.requested_spec = None
 
+        if "failure_retry_max" in self.model_fields_set and self.failure_retry_max == 0 and "failure_retry" not in self.model_fields_set:
+            self.failure_retry = "none"
+        if self.failure_retry == "none":
+            self.failure_retry_max = 0
+        elif "failure_retry" in self.model_fields_set and self.failure_retry_max == 0:
+            raise ValueError("开启自动重试时，最大重试次数至少为 1")
+
         if "lifecycle" in self.model_fields_set and self.lifecycle is not None:
             legacy_fields = self.model_fields_set & {"shutdown_after_job", "idle_grace_minutes"}
             if legacy_fields and self.lifecycle != _legacy_lifecycle(self):
@@ -128,6 +139,9 @@ class Policy(BaseModel):
             data["requested_spec"] = dict(self.requested_spec)
         else:
             data.pop("requested_spec", None)
+        if "failure_retry" in self.model_fields_set or "failure_retry_max" in self.model_fields_set:
+            data["failure_retry"] = self.failure_retry
+            data["failure_retry_max"] = self.failure_retry_max
         # Pydantic materializes legacy defaults during model_dump().  When a
         # v0.2 lifecycle was the only lifecycle input, those defaults were not
         # part of the request and must not become explicit on a second parse.
@@ -152,6 +166,9 @@ def normalize_policy(policy: Policy | dict) -> dict:
         data["requested_spec"] = dict(parsed.requested_spec)
     else:
         data.pop("requested_spec", None)
+    if "failure_retry" in parsed.model_fields_set or "failure_retry_max" in parsed.model_fields_set:
+        data["failure_retry"] = parsed.failure_retry
+        data["failure_retry_max"] = parsed.failure_retry_max
     data.update(
         allocation=allocation,
         account_id=parsed.account_id,

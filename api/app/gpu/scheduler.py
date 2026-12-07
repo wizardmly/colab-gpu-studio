@@ -1746,21 +1746,48 @@ class Scheduler:
 
     _RETRYABLE_ALLOC_ERRORS = frozenset({
         "gpu_capacity_unavailable",
+        "gpu_allocation_failed",
         "gpu_create_failed",
         "gpu_runtime_inspect_failed",
+        "gpu_runtime_missing",
     })
+    _RETRYABLE_RUNTIME_ERRORS = frozenset({
+        "gpu_start_failed",
+        "gpu_poll_failed",
+        "gpu_execution_failed",
+        "gpu_upload_failed",
+        "gpu_execution_prepare_failed",
+    })
+
+    def _job_retry_policy(self, job: dict) -> tuple[str, int]:
+        policy = job.get("execution_policy") or {}
+        mode = policy.get("failure_retry")
+        raw_max = policy.get("failure_retry_max")
+        if mode is None and raw_max is None:
+            return "alloc", max(0, int(getattr(self.config, "capacity_retries", 0) or 0))
+        if mode == "none" or (raw_max is not None and int(raw_max) <= 0):
+            return "none", 0
+        resolved_mode = mode if mode in {"alloc", "all"} else "alloc"
+        default_max = max(1, int(getattr(self.config, "capacity_retries", 0) or 5))
+        resolved_max = default_max if raw_max is None else max(1, min(20, int(raw_max)))
+        return resolved_mode, resolved_max
 
     def _try_allocation_retry(self, job: dict, state: str) -> dict | None:
         if state != "failed" or self._provider_name(job) != "colab" or job.get("cancel_requested"):
             return None
-        max_retries = int(getattr(self.config, "capacity_retries", 0) or 0)
-        if max_retries <= 0:
+        retry_mode, max_retries = self._job_retry_policy(job)
+        if retry_mode == "none" or max_retries <= 0:
             return None
         snapshot = job.get("snapshot") or {}
         if snapshot.get("system_smoke") is True or snapshot.get("workflow_smoke") is True:
             return None
         error_code = job.get("error_code")
-        if error_code not in self._RETRYABLE_ALLOC_ERRORS:
+        allowed_errors = (
+            self._RETRYABLE_ALLOC_ERRORS | self._RETRYABLE_RUNTIME_ERRORS
+            if retry_mode == "all"
+            else self._RETRYABLE_ALLOC_ERRORS
+        )
+        if error_code not in allowed_errors:
             return None
         current_retries = int(job.get("alloc_retry_count") or 0)
         if current_retries >= max_retries:
@@ -1775,7 +1802,13 @@ class Scheduler:
         retry_at = self.clock() + delay
         gpu_label = "CPU" if (job.get("prep") or snapshot.get("prep")) else self._job_gpu_label(job)
         delay_text = f"{int(round(delay))} 秒" if delay >= 1 else "稍候"
-        reason = "暂时无空闲算力" if error_code == "gpu_capacity_unavailable" else "申请过程异常"
+        is_runtime_err = error_code in self._RETRYABLE_RUNTIME_ERRORS
+        if error_code == "gpu_capacity_unavailable":
+            reason = "暂时无空闲算力"
+        elif is_runtime_err:
+            reason = "运行异常"
+        else:
+            reason = "申请过程异常"
         note = f"{gpu_label} {reason}，{delay_text}后自动第 {next_retry}/{max_retries} 次重试"
         return requeue(
             job["id"],
@@ -1783,6 +1816,7 @@ class Scheduler:
             retry_count=next_retry,
             retry_at=retry_at,
             queue_gpu=gpu_label,
+            queue_state="runtime_retry" if is_runtime_err else "allocation_retry",
             message=note,
             reset_exhausted=self._spec_fallback_enabled(job),
         )
@@ -1797,7 +1831,7 @@ class Scheduler:
         if (
             state == "failed"
             and int(job.get("alloc_retry_count") or 0) > 0
-            and job.get("error_code") in self._RETRYABLE_ALLOC_ERRORS
+            and job.get("error_code") in (self._RETRYABLE_ALLOC_ERRORS | self._RETRYABLE_RUNTIME_ERRORS)
         ):
             existing_msg = str(patch.get("error_message") or job.get("error_message") or "")
             retry_count = int(job["alloc_retry_count"])

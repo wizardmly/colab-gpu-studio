@@ -5,6 +5,7 @@ export type GpuLifecycle = 'save' | 'batch' | 'smart' | 'retain';
 export type RetentionMode = 'save' | 'retain' | 'smart';
 export type QueueMode = 'queue' | 'new_instance';
 export type GpuSelectionMode = 'workflow' | 'auto' | 'specific';
+export type FailureRetryMode = 'none' | 'alloc' | 'all';
 
 export interface GpuSpecKey {
   variant: 'VARIANT_GPU';
@@ -20,6 +21,8 @@ export interface GpuExecutionPolicyV020 {
   gpu_selection?: GpuSelectionMode;
   requested_spec?: GpuSpecKey | null;
   queue_mode?: QueueMode;
+  failure_retry?: FailureRetryMode;
+  failure_retry_max?: number;
   account_id?: string | null;
   instance_id?: string | null;
   lifecycle?: GpuLifecycle;

@@ -757,6 +757,11 @@ test('specific GPU selection builds options from live or preset specs and render
 
   assert.match(html, /value="specific"[^>]*>指定 GPU<\/option>/);
   assert.match(html, /id="runtime-gpu-spec"/);
+  assert.match(html, /id="runtime-failure-retry"/);
+  assert.match(html, /id="runtime-failure-retry-max"/);
+  assert.match(html, /仅申请失败自动重试（默认，如无空闲算力）/);
+  assert.match(html, /申请或运行异常都自动重试/);
+  assert.match(html, /不自动重试（失败后手动处理）/);
   assert.match(html, /G4 · 标准内存（RTX PRO 6000 · 96GB 显存） · 有申请资格/);
   assert.match(html, /指定 G4 · 标准内存/);
   assert.match(html, /按 G4 排队接力/);
@@ -765,8 +770,12 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(barSource, /id="topbar-runtime-gpu-spec"/);
   assert.match(barSource, /value="specific">指定 GPU<\/option>/);
   assert.match(barSource, /智能：短暂空闲保留（默认）/);
+  assert.match(barSource, /id="topbar-runtime-failure-retry"/);
+  assert.match(barSource, /id="topbar-runtime-failure-retry-max"/);
   const appSource = readFileSync('src/App.tsx', 'utf8');
   assert.match(appSource, /requested_spec:\s*effectiveRequestedSpec/);
+  assert.match(appSource, /failure_retry:/);
+  assert.match(appSource, /failure_retry_max:/);
   assert.match(appSource, /lifecycle:\s*'smart',\s*retainIdleMinutes:\s*15/);
   assert.match(appSource, /useState<'save'\|'smart'\|'batch'\|'retain'>\('smart'\)/);
   assert.match(appSource, /if \(job\?\.state === 'completed'\)[\s\S]*retryGpuJob\(id, key\)[\s\S]*else[\s\S]*retryGpuAttempt\(id, key\)/);
@@ -779,6 +788,10 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.equal(
     jobStateLabel('waiting_for_capacity', { queue_state: 'allocation_retry', queue_gpu: 'H100' }),
     '重试申请 H100',
+  );
+  assert.equal(
+    jobStateLabel('waiting_for_capacity', { queue_state: 'runtime_retry', queue_gpu: 'H100' }),
+    '自动重试 H100',
   );
   const retryingHtml = renderToStaticMarkup(React.createElement(TasksPanel, {
     jobs: [{

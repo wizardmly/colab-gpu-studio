@@ -1398,6 +1398,7 @@ class Repository:
         retry_at: float,
         queue_gpu: str,
         message: str,
+        queue_state: str = "allocation_retry",
         reset_exhausted: bool = False,
     ):
         """Atomically requeue a cleaned capacity/create-failed Colab job after a cooldown backoff."""
@@ -1441,7 +1442,7 @@ class Repository:
                 state="waiting_for_capacity",
                 alloc_retry_count=retry_count,
                 alloc_retry_at=retry_at,
-                queue_state="allocation_retry",
+                queue_state=queue_state,
                 queue_gpu=queue_gpu,
                 queue_message=message,
                 attempt_history=history,

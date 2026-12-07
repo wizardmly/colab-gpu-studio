@@ -14,7 +14,7 @@ import {
   shortGpuName,
 } from '../lib/colab-studio';
 import { buildGpuSpecOptions, gpuSpecKeyId } from '../lib/colab-check';
-import type { GpuSelectionMode } from '../lib/v020-types';
+import type { FailureRetryMode, GpuSelectionMode } from '../lib/v020-types';
 import { formatInstanceTime } from '../lib/instance-time';
 import { instanceIdentity, instanceQueueable, instanceReusable } from '../lib/instance-submission';
 import { cuNumber, keyId, readableState } from '../lib/ui-helpers';
@@ -91,6 +91,8 @@ export function ColabRuntimeBar({
 
   const summary = describeColabRuntime({ runtime, settings, accounts, instances, runtimeChoice });
   const gpuSelection: GpuSelectionMode = runtimeChoice.gpuSelection || 'workflow';
+  const failureRetry: FailureRetryMode = runtimeChoice.failureRetry || 'alloc';
+  const failureRetryMax = Math.max(1, Math.min(20, Number(runtimeChoice.failureRetryMax ?? 5) || 5));
   const gpuSpecOptions = buildGpuSpecOptions(specs, runtimeChoice.requestedSpec);
   const selectedGpuSpec = runtimeChoice.requestedSpec || gpuSpecOptions[0]?.key || null;
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
@@ -440,6 +442,43 @@ export function ColabRuntimeBar({
                     </label>
                   )}
                 </>
+              )}
+
+              <label className="field">
+                <span>失败时自动重试</span>
+                <select
+                  id="topbar-runtime-failure-retry"
+                  value={failureRetry}
+                  onChange={(event) => {
+                    const next = event.target.value as FailureRetryMode;
+                    updateChoice({
+                      failureRetry: next,
+                      failureRetryMax: next === 'none' ? 0 : Math.max(1, Math.min(20, Number(runtimeChoice.failureRetryMax ?? 5) || 5)),
+                    });
+                  }}
+                >
+                  <option value="alloc">仅申请失败自动重试（默认）</option>
+                  <option value="all">申请或运行异常都自动重试</option>
+                  <option value="none">不自动重试</option>
+                </select>
+              </label>
+
+              {failureRetry !== 'none' && (
+                <label className="field">
+                  <span>最多自动重试次数（1–20）</span>
+                  <input
+                    id="topbar-runtime-failure-retry-max"
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={1}
+                    value={failureRetryMax}
+                    onChange={(event) => updateChoice({
+                      failureRetry,
+                      failureRetryMax: Math.max(1, Math.min(20, Number(event.target.value) || 1)),
+                    })}
+                  />
+                </label>
               )}
 
               <label className="field">

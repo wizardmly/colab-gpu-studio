@@ -1,7 +1,7 @@
 import type { ComputeSpec, Provider } from '../lib/gpu-api';
 import { buildGpuSpecOptions, gpuSpecKeyId } from '../lib/colab-check';
 import { instanceIdentity, instanceMachineLabel, instanceQueueable, instanceReusable } from '../lib/instance-submission';
-import type { GpuSelectionMode, GpuSpecKey } from '../lib/v020-types';
+import type { FailureRetryMode, GpuSelectionMode, GpuSpecKey } from '../lib/v020-types';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
 import { formatInstanceTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
@@ -17,6 +17,8 @@ export interface RuntimeSelectionValue {
   gpuSelection?: GpuSelectionMode;
   requestedSpec?: GpuSpecKey | null;
   queueMode?: 'queue' | 'new_instance';
+  failureRetry?: FailureRetryMode;
+  failureRetryMax?: number;
 }
 
 export interface RuntimeSelectionProps {
@@ -67,6 +69,8 @@ export function RuntimeSelection({
 }: RuntimeSelectionProps) {
   const queueMode = value.queueMode === 'new_instance' ? 'new_instance' : 'queue';
   const gpuSelection: GpuSelectionMode = value.gpuSelection || 'workflow';
+  const failureRetry: FailureRetryMode = value.failureRetry || 'alloc';
+  const failureRetryMax = Math.max(1, Math.min(20, Number(value.failureRetryMax ?? 5) || 5));
   const gpuSpecOptions = buildGpuSpecOptions(specs, value.requestedSpec);
   const selectedGpuSpec = value.requestedSpec || gpuSpecOptions[0]?.key || null;
   const hasLiveGpuSpecs = gpuSpecOptions.some((opt) => opt.source === 'live');
@@ -231,6 +235,54 @@ export function RuntimeSelection({
           </label>
           <p className={styles.cuHint}>保留期间仍会累计站内估算 CU；官方实际扣费来源未知，不显示为 0，也不承诺 Colab 永久在线。硬截止仍由服务端控制。</p>
         </div>}
+        {provider === 'colab' && (
+          <>
+            <div className={styles.selectionRow}>
+              <label htmlFor="runtime-failure-retry">失败时自动重试
+                <select
+                  id="runtime-failure-retry"
+                  value={failureRetry}
+                  onChange={(event) => {
+                    const next = event.target.value as FailureRetryMode;
+                    update({
+                      failureRetry: next,
+                      failureRetryMax: next === 'none' ? 0 : Math.max(1, Math.min(20, Number(value.failureRetryMax ?? 5) || 5)),
+                    });
+                  }}
+                >
+                  <option value="alloc">仅申请失败自动重试（默认，如无空闲算力）</option>
+                  <option value="all">申请或运行异常都自动重试</option>
+                  <option value="none">不自动重试（失败后手动处理）</option>
+                </select>
+              </label>
+              <p className={styles.selectionHint}>
+                {failureRetry === 'none'
+                  ? '申请或执行失败时立即停在失败状态，需手动点击重试。'
+                  : failureRetry === 'all'
+                    ? '除了申请无空闲算力，运行中断或执行异常也会在释放旧机后自动原地退避重试（不重试参数、预算或超时错误）。'
+                    : '遇到 Colab 无空闲 GPU（NO_RUNTIMES）或创建异常时，按 15s → 30s → 60s 退避原地重试，不新建重复任务。'}
+              </p>
+            </div>
+            {failureRetry !== 'none' && (
+              <div className={styles.selectionRow}>
+                <label htmlFor="runtime-failure-retry-max">最多自动重试次数
+                  <input
+                    id="runtime-failure-retry-max"
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={1}
+                    value={failureRetryMax}
+                    onChange={(event) => update({
+                      failureRetry,
+                      failureRetryMax: Math.max(1, Math.min(20, Number(event.target.value) || 1)),
+                    })}
+                  />
+                </label>
+              </div>
+            )}
+          </>
+        )}
         {provider === 'mock' && <p className={styles.selectionHint}>Mock 只用于离线验收，不会启动真实 GPU 或消耗 CU。</p>}
       </div>
     </section>

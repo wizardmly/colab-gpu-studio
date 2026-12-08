@@ -92,7 +92,7 @@ export function CreatePanel({
   runtimeChoice, accounts, instances, specs = [], loadingCheck = false, onCheckGpu, onRuntimeChoiceChange,
   loading, error, onSubmit, onApplyPreset, onSavePreset,
   onOpenJobDetail, onCancelJob, onRetryJob,
-  onOpenGallery, onOpenJobs, onOpenSettings, onOpenWorkflows, onQuickEnableAccount,
+  onOpenGallery, onOpenAssets, onOpenJobs, onOpenSettings, onOpenWorkflows, onQuickEnableAccount,
 }: {
   projectId: string;
   models: GpuModel[];
@@ -145,6 +145,7 @@ export function CreatePanel({
   onRetryJob?: (id: string) => void;
   onRetainJob?: (job: GpuJob) => void;
   onOpenGallery?: () => void;
+  onOpenAssets?: () => void;
   onOpenJobs?: () => void;
   onOpenSettings?: () => void;
   onOpenWorkflows?: () => void;
@@ -580,6 +581,7 @@ export function CreatePanel({
                   onPatchParams={patch}
                   onUpload={onUpload}
                   onInsertPromptTag={insertPromptTag}
+                  onManageAssets={onOpenAssets}
                 />
               </div>
             )}
@@ -591,6 +593,7 @@ export function CreatePanel({
                   selected={selectedAssets}
                   onChange={setSelectedAssets}
                   onUpload={async (file) => { await onUpload(file); }}
+                  onManageAssets={onOpenAssets}
                 />
               </div>
             )}

@@ -269,8 +269,8 @@
 .cardHead h2 svg { color: var(--text-2); }
 .cardAside { display: flex; align-items: center; gap: 8px; }
 
-.pageTitle { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.pageTitle h2, .pageHead h2, .subHead h2 { display: flex; align-items: center; gap: 8px; font-size: 1.15rem; font-weight: 650; }
+.pageTitle { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.pageTitle h2, .pageHead h2, .subHead h2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 1.15rem; font-weight: 650; }
 .pageTitle h2 .pill { margin-left: 4px; font-weight: 400; }
 .pageHead { display: grid; gap: 4px; }
 .subHead { display: flex; align-items: center; gap: 8px; }
@@ -413,8 +413,12 @@
 
 .viewerHead { flex-wrap: wrap; }
 .viewerHead h2 { overflow-wrap: anywhere; font-size: 0.95rem; }
+.viewerMeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 0.78rem; color: var(--muted); }
+.viewerRenameForm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.viewerRenameForm input { flex: 1 1 200px; min-width: 0; }
 .viewerHeadActions, .viewerActions { display: flex; flex-wrap: wrap; gap: 8px; }
 .viewerImage, .viewerVideo { width: 100%; max-height: 62dvh; object-fit: contain; border-radius: var(--r-md); background: #000; display: block; }
+.viewerAudio { width: 100%; }
 
 /* 工作流选择面板 */
 .pickList { display: grid; gap: 8px; }
@@ -475,7 +479,36 @@
 .cardActions .jobMainAction { flex: 1; }
 .jobMachine { padding-inline-start: 0; text-align: left; overflow-wrap: anywhere; }
 
-/* ───── 作品 ───── */
+/* ───── 作品与素材 ───── */
+.pageTitleActions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sourceTabs {
+  display: inline-flex; flex-wrap: wrap; gap: 6px; padding: 4px;
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); width: fit-content; max-width: 100%;
+}
+.sourceTab {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 4px 12px;
+  border: 1px solid transparent; border-radius: var(--r-sm); background: transparent;
+  color: var(--text-2); font-size: 0.84rem; font-weight: 500;
+}
+.sourceTab:hover { color: var(--text); }
+.sourceTab small {
+  padding: 0 6px; border-radius: var(--r-full); background: var(--card-2);
+  color: var(--muted); font-size: 0.72rem; font-variant-numeric: tabular-nums;
+}
+.sourceTab[data-active="true"] {
+  background: var(--primary); color: var(--on-primary); font-weight: 600;
+}
+.sourceTab[data-active="true"] small {
+  background: rgba(128, 128, 128, 0.25); color: var(--on-primary);
+}
+.galleryDropActive {
+  outline: 2px dashed var(--text); outline-offset: 6px; border-radius: var(--r-lg);
+}
+.selectionSummary {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: var(--r-md);
+  background: var(--card); font-size: 0.82rem; color: var(--text-2);
+}
 .galleryGrid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
 .tile { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--card); }
 .tile[data-selected="true"] { border-color: var(--text); box-shadow: 0 0 0 1px var(--text); }
@@ -489,21 +522,27 @@
 .tileCheck[data-on="true"] { background: #fff; border-color: #fff; }
 .tileHud { position: absolute; left: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 6px; background: rgba(0, 0, 0, 0.62); color: #fff; font-size: 0.66rem; pointer-events: none; font-variant-numeric: tabular-nums; }
 .tileMeta { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 8px 8px 8px 10px; }
-.tileMeta > div { display: grid; min-width: 0; line-height: 1.3; }
+.tileMeta > div:first-child { display: grid; min-width: 0; line-height: 1.3; }
 .tileMeta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.82rem; font-weight: 600; }
-.tileMeta small { font-size: 0.7rem; }
+.tileMeta small { font-size: 0.7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tileMetaActions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
 .starBtn { display: grid; place-items: center; width: 30px; height: 30px; flex: none; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); }
+.starBtn:hover { background: var(--card-2); color: var(--text); }
 .starBtn[data-on="true"] { color: var(--text); }
 .floatBar {
   position: fixed; z-index: 35; left: 50%; transform: translateX(-50%);
-  bottom: calc(var(--nav-h) + var(--safe-b) + 12px); width: min(calc(100% - 32px), 420px);
+  bottom: calc(var(--nav-h) + var(--safe-b) + 12px); width: min(calc(100% - 32px), 480px);
   display: flex; align-items: center; justify-content: space-around; padding: 4px;
   border: 1px solid var(--line-strong); border-radius: var(--r-lg); background: var(--card-3); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
 }
-.floatBar button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: 1; min-height: 44px; border: 0; border-radius: 12px; background: transparent; font-size: 0.86rem; }
+.floatBar button, .floatBarLink {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: 1; min-height: 44px;
+  padding: 0 8px; border: 0; border-radius: 12px; background: transparent; font-size: 0.84rem;
+  color: inherit; text-decoration: none; white-space: nowrap;
+}
 .floatBar button:disabled { opacity: 0.35; }
 .floatBar button[data-danger="true"] { color: var(--danger); }
-.floatBar i { width: 1px; height: 22px; background: var(--line-strong); }
+.floatBar i { width: 1px; height: 22px; background: var(--line-strong); flex: none; }
 
 /* ───── 算力 / 设置 ───── */
 .triple { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg); }

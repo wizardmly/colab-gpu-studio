@@ -46,7 +46,7 @@ from .oauth_config_routes import router as oauth_config_router
 from .presenters import public_asset, public_job
 from .review_routes import router as review_router
 from .security import sign_session
-from .storage import asset_path, delete_asset_file, save_asset
+from .storage import asset_path, delete_asset_file, sanitize_asset_filename, save_asset
 
 
 def usage(st, owner):
@@ -725,12 +725,49 @@ def thumbnail(asset_id: str, user=Depends(current_user), st=Depends(get_store)):
 def favorite_asset(
     asset_id: str, body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)
 ):
-    own(st, "assets", asset_id, user)
-    if not isinstance(body.get("favorite"), bool):
+    asset = own(st, "assets", asset_id, user)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体无效")
+    patch: dict = {}
+    if "favorite" in body:
+        if not isinstance(body.get("favorite"), bool):
+            raise APIError("VALIDATION_ERROR", "favorite必须为布尔值")
+        patch["favorite"] = body["favorite"]
+    if "filename" in body:
+        if not isinstance(body.get("filename"), str):
+            raise APIError("VALIDATION_ERROR", "filename必须为字符串")
+        try:
+            patch["filename"] = sanitize_asset_filename(
+                body["filename"], str(asset.get("filename") or ""), str(asset.get("mime") or "")
+            )
+        except ValueError as exc:
+            raise APIError("VALIDATION_ERROR", str(exc)) from exc
+    if not patch:
         raise APIError("VALIDATION_ERROR", "favorite必须为布尔值")
-    return ok(
-        public_asset(st.update("assets", asset_id, {"favorite": body["favorite"]}, user["id"])), request
-    )
+    return ok(public_asset(st.update("assets", asset_id, patch, user["id"])), request)
+
+
+@app.post("/api/assets/batch-delete")
+def batch_delete_assets(
+    body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)
+):
+    raw_ids = body.get("asset_ids") if isinstance(body, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 200:
+        raise APIError("VALIDATION_ERROR", "请提供 1 到 200 个待删除素材 ID")
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for item in raw_ids:
+        if not isinstance(item, str) or not item.strip():
+            raise APIError("VALIDATION_ERROR", "素材 ID 无效")
+        aid = item.strip()
+        if aid not in seen:
+            seen.add(aid)
+            unique_ids.append(aid)
+    assets = [own(st, "assets", aid, user) for aid in unique_ids]
+    for asset in assets:
+        delete_asset_file(asset)
+        st.delete("assets", asset["id"], user["id"])
+    return ok({"deleted_ids": unique_ids, "deleted_count": len(unique_ids)}, request)
 
 
 @app.delete("/api/assets/{asset_id}")

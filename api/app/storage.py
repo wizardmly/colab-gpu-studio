@@ -84,6 +84,31 @@ def save_asset(store, owner_id, project_id, content, filename, source_job_id=Non
     return store.create("assets", owner_id, row, project_id=project_id)
 
 
+def sanitize_asset_filename(raw_name: str, current_filename: str, mime: str) -> str:
+    """Normalize a user-provided display filename while preserving the asset's media type."""
+    if not isinstance(raw_name, str):
+        raise ValueError("文件名必须为字符串")
+    cleaned = re.sub(r"[^\w.()\-\u4e00-\u9fff ]+", "_", Path(raw_name.strip()).name).strip(" .")[:140]
+    if not cleaned:
+        raise ValueError("文件名不能为空")
+    orig_ext = Path(current_filename or "").suffix.lower()
+    if not orig_ext:
+        orig_ext = (mimetypes.guess_extension(mime) or "").lower()
+        if orig_ext == ".jpe":
+            orig_ext = ".jpg"
+    guessed = mimetypes.guess_type(cleaned)[0]
+    if guessed == mime:
+        return cleaned
+    if guessed is None:
+        if orig_ext:
+            stem = cleaned[: max(1, 140 - len(orig_ext))].rstrip(" .")
+            if not stem:
+                raise ValueError("文件名不能为空")
+            return f"{stem}{orig_ext}"
+        return cleaned
+    raise ValueError("文件扩展名需与原素材类型一致")
+
+
 def read_asset(asset):
     return asset_path(asset).read_bytes()
 

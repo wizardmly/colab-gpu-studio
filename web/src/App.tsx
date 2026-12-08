@@ -1,15 +1,15 @@
 import { SettingsPanel, type SettingsSection } from './pages/SettingsPage';
-import { GalleryPanel } from './pages/GalleryPage';
+import { formatBytes, GalleryPanel, type GallerySource } from './pages/GalleryPage';
 import { TasksPanel } from './pages/JobsPage';
 import { CreatePanel, type RuntimeChoice } from './pages/CreatePage';
 import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { Sparkles, Zap, Image as ImageIcon, Settings as SettingsIcon, Folder, ChevronDown, X, Plus, Check, Maximize2, Star, Download, Trash2, RotateCcw, Triangle, LogOut } from 'lucide-react';
+import { Sparkles, Zap, Image as ImageIcon, Settings as SettingsIcon, Folder, ChevronDown, X, Plus, Check, Maximize2, Star, Download, Trash2, RotateCcw, Triangle, LogOut, Pencil } from 'lucide-react';
 import {
-  apiMessage, assetUrl, cancelGpuJob, createGpuJob, createGpuBatch, createProject, deleteAsset,
+  apiMessage, assetUrl, batchDeleteAssets, cancelGpuJob, createGpuJob, createGpuBatch, createProject, deleteAsset,
   apiFetch,
   getGpuComputeSpecs, getGpuGallery, getGpuInstance, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
   getGpuPresets, getGpuSettings, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects, getReferenceAssets, importGpuWorkflow,
-  isLoggedIn, login, prepareWorkflowCache, publishGpuWorkflow, retryGpuJob, retryGpuAttempt, stopGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
+  isLoggedIn, login, prepareWorkflowCache, publishGpuWorkflow, renameAsset, retryGpuJob, retryGpuAttempt, stopGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, setGpuJobArchived, stopInstance, ApiError, type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
   type GpuManifest, type GpuModel, type GpuSettings, type GpuUsage, type GpuWorkflow, type Project, type Provider,
 } from './lib/gpu-api';
@@ -227,9 +227,14 @@ export default function App() {
   const [loggedIn, setLoggedIn] = useState(isLoggedIn());
   const [tab, setTab] = useState<Tab>(oauthReturnRef.current.justConnected ? '设置' : '创作');
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
+  const [gallerySource, setGallerySource] = useState<GallerySource>('generated');
   function openSettings(section: SettingsSection = 'accounts') {
     setSettingsSection(section);
     setTab('设置');
+  }
+  function openGallery(source: GallerySource = 'generated') {
+    setGallerySource(source);
+    setTab('作品');
   }
   const [oauthJustConnected, setOauthJustConnected] = useState(oauthReturnRef.current.justConnected);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -283,6 +288,9 @@ export default function App() {
   const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailError, setDetailError] = useState('');
   const [viewer, setViewer] = useState<GalleryAsset | null>(null);
+  const [viewerRenaming, setViewerRenaming] = useState(false);
+  const [viewerRenameDraft, setViewerRenameDraft] = useState('');
+  const [confirmViewerDelete, setConfirmViewerDelete] = useState(false);
   const [againJob, setAgainJob] = useState<GpuJob | null>(null);
   const [loginRefresh, setLoginRefresh] = useState(0);
   const [refreshingJobs, setRefreshingJobs] = useState(false);
@@ -352,6 +360,19 @@ export default function App() {
     () => mergeProjectReferenceAssets(referenceImages, gallery, projectId),
     [referenceImages, gallery, projectId],
   );
+
+  const uploadedAssets = useMemo(
+    () => referenceImages
+      .filter((asset) => !asset.source_job_id && !asset.gpu_job_id && (!asset.project_id || asset.project_id === projectId))
+      .sort((a, b) => String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''))),
+    [referenceImages, projectId],
+  );
+
+  useEffect(() => {
+    setViewerRenaming(false);
+    setViewerRenameDraft(viewer?.filename || '');
+    setConfirmViewerDelete(false);
+  }, [viewer?.id]);
 
   const hasUsableColab = useMemo(
     () => resolveDefaultProvider(settings, accounts, null) === 'colab',
@@ -629,7 +650,8 @@ export default function App() {
     }
   }
 
-  async function handleUpload(file: File): Promise<GalleryAsset | null> {
+  async function handleUpload(file: File, options: { autoSelect?: boolean } = {}): Promise<GalleryAsset | null> {
+    const { autoSelect = true } = options;
     const uploadProjectId = projectId;
     if (!uploadProjectId) return null;
     setUploadProgress((curr) => ({ ...curr, [file.name]: 0 }));
@@ -639,7 +661,7 @@ export default function App() {
       });
       if (currentProjectId.current !== uploadProjectId || asset.project_id !== uploadProjectId) return null;
       setReferenceImages((curr) => [asset, ...curr.filter((item) => item.id !== asset.id)]);
-      setSelectedAssets((curr) => [...new Set([...curr, asset.id])]);
+      if (autoSelect) setSelectedAssets((curr) => [...new Set([...curr, asset.id])]);
       return asset;
     } catch (cause) {
       if (currentProjectId.current === uploadProjectId) setError(`上传 ${file.name}：${apiMessage(cause)}`);
@@ -792,23 +814,85 @@ export default function App() {
     }
   }
 
+  function syncUpdatedAsset(next: GalleryAsset) {
+    setGallery((curr) => curr.map((i) => i.id === next.id ? next : i));
+    setReferenceImages((curr) => curr.map((i) => i.id === next.id ? next : i));
+    setViewer((curr) => curr?.id === next.id ? next : curr);
+  }
+
+  function cleanupDeletedAssetIds(ids: Set<string>) {
+    if (!ids.size) return;
+    setGallery((curr) => curr.filter((i) => !ids.has(i.id)));
+    setReferenceImages((curr) => curr.filter((i) => !ids.has(i.id)));
+    setSelectedAssets((curr) => curr.filter((id) => !ids.has(id)));
+    setViewer((curr) => curr && ids.has(curr.id) ? null : curr);
+    setParams((curr) => {
+      const refKeys = Object.keys(curr)
+        .filter((key) => /^ref_\d+$/i.test(key))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      const refKeySet = new Set(refKeys);
+      let changed = false;
+      const next: Record<string, unknown> = { ...curr };
+      if (refKeys.length > 0 && refKeys.some((key) => typeof curr[key] === 'string' && ids.has(String(curr[key])))) {
+        changed = true;
+        const surviving = refKeys
+          .map((key) => curr[key])
+          .filter((value) => value !== undefined && value !== null && value !== '' && !(typeof value === 'string' && ids.has(value)));
+        refKeys.forEach((key, idx) => {
+          next[key] = surviving[idx] ?? '';
+        });
+      }
+      for (const [key, value] of Object.entries(curr)) {
+        if (refKeySet.has(key)) continue;
+        if (typeof value === 'string' && ids.has(value)) {
+          changed = true;
+          next[key] = '';
+        }
+      }
+      return changed ? next : curr;
+    });
+  }
+
   async function favorite(asset: GalleryAsset) {
     try {
       const next = await updateAsset(asset.id, !asset.favorite);
-      setGallery((curr) => curr.map((i) => i.id === next.id ? next : i));
+      syncUpdatedAsset(next);
     } catch (cause) {
       setError(apiMessage(cause));
     }
   }
 
+  async function rename(asset: GalleryAsset, filename: string): Promise<boolean> {
+    setError('');
+    try {
+      const next = await renameAsset(asset.id, filename);
+      syncUpdatedAsset(next);
+      return true;
+    } catch (cause) {
+      setError(`重命名失败：${apiMessage(cause)}`);
+      return false;
+    }
+  }
+
   async function remove(asset: GalleryAsset) {
+    setError('');
     try {
       await deleteAsset(asset.id);
-      setGallery((curr) => curr.filter((i) => i.id !== asset.id));
-      setReferenceImages((curr) => curr.filter((i) => i.id !== asset.id));
-      setViewer(null);
+      cleanupDeletedAssetIds(new Set([asset.id]));
     } catch (cause) {
       setError(`删除失败：${apiMessage(cause)}`);
+    }
+  }
+
+  async function removeBatch(assets: GalleryAsset[]) {
+    const ids = assets.map((item) => item.id).filter(Boolean);
+    if (!ids.length) return;
+    setError('');
+    try {
+      const res = await batchDeleteAssets(ids);
+      cleanupDeletedAssetIds(new Set(res?.deleted_ids?.length ? res.deleted_ids : ids));
+    } catch (cause) {
+      setError(`批量删除失败：${apiMessage(cause)}`);
     }
   }
 
@@ -1222,7 +1306,8 @@ export default function App() {
             onCancelJob={(id) => void action('cancel', async () => { await cancelGpuJob(id); await refreshJobs(); })}
             onRetryJob={retryJobById}
             onRetainJob={(job) => void retainJob(job)}
-            onOpenGallery={() => setTab('作品')}
+            onOpenGallery={() => openGallery('generated')}
+            onOpenAssets={() => openGallery('uploaded')}
             onOpenJobs={() => setTab('任务')}
             onOpenSettings={() => openSettings('accounts')}
             onOpenWorkflows={() => openSettings('workflows')}
@@ -1250,8 +1335,16 @@ export default function App() {
         {tab === '作品' && (
           <GalleryPanel
             gallery={gallery}
+            uploadedAssets={uploadedAssets}
+            source={gallerySource}
+            onSourceChange={setGallerySource}
+            error={error}
+            uploadProgress={uploadProgress}
+            onUpload={(file) => handleUpload(file, { autoSelect: false })}
             onFavorite={(asset) => void favorite(asset)}
-            onDelete={(asset) => void remove(asset)}
+            onRename={rename}
+            onDelete={remove}
+            onBatchDelete={removeBatch}
             onOpen={setViewer}
             onReuse={(asset) => void reuseAsset(asset)}
             onGoCreate={() => setTab('创作')}
@@ -1397,7 +1490,7 @@ export default function App() {
         </div>
       )}
 
-      {/* 作品查看 */}
+      {/* 作品 / 素材查看 */}
       {viewer && (
         <div className={styles.dialogBackdrop} role="presentation" onClick={() => setViewer(null)}>
           <section className={`${styles.dialog} ${styles.viewerDialog}`} role="dialog" aria-modal="true" aria-label="查看作品" onClick={(e) => e.stopPropagation()}>
@@ -1418,10 +1511,45 @@ export default function App() {
                 }}>关闭</button>
               </div>
             </div>
+            <div className={styles.viewerMeta}>
+              <span className="pill">{viewer.source_job_id || viewer.gpu_job_id ? '生成作品' : '上传素材'}</span>
+              {Number((viewer.metadata as Record<string, unknown> | undefined)?.width ?? viewer.width) > 0
+                && Number((viewer.metadata as Record<string, unknown> | undefined)?.height ?? viewer.height) > 0 && (
+                <span>
+                  {Number((viewer.metadata as Record<string, unknown> | undefined)?.width ?? viewer.width)} × {Number((viewer.metadata as Record<string, unknown> | undefined)?.height ?? viewer.height)}
+                </span>
+              )}
+              {formatBytes(viewer.size) && <span>{formatBytes(viewer.size)}</span>}
+              {viewer.created_at && <span>{formatInstanceTime(viewer.created_at)}</span>}
+            </div>
+            {viewerRenaming && (
+              <form
+                className={styles.viewerRenameForm}
+                onSubmit={async (event) => {
+                  event.preventDefault();
+                  const trimmed = viewerRenameDraft.trim();
+                  if (!trimmed) return;
+                  if (await rename(viewer, trimmed)) setViewerRenaming(false);
+                }}
+              >
+                <input
+                  autoFocus
+                  maxLength={140}
+                  aria-label="新文件名"
+                  value={viewerRenameDraft}
+                  onChange={(event) => setViewerRenameDraft(event.target.value)}
+                  placeholder="输入新的文件名"
+                />
+                <button className="button small" type="submit" disabled={!viewerRenameDraft.trim()}>保存名称</button>
+                <button className="button secondary small" type="button" onClick={() => setViewerRenaming(false)}>取消</button>
+              </form>
+            )}
             {viewer.mime.startsWith('video/') ? (
               <video className={styles.viewerVideo} src={assetUrl(viewer)} controls autoPlay playsInline />
             ) : viewer.mime.startsWith('image/') ? (
               <img className={styles.viewerImage} src={assetUrl(viewer)} alt="" />
+            ) : viewer.mime.startsWith('audio/') ? (
+              <audio className={styles.viewerAudio} src={assetUrl(viewer)} controls />
             ) : (
               <p className="muted">这是诊断文件，不能直接预览，请下载查看。</p>
             )}
@@ -1429,14 +1557,36 @@ export default function App() {
               <button className="button secondary small" type="button" onClick={() => void favorite(viewer)}>
                 <Star size={14} strokeWidth={1.6} aria-hidden />{viewer.favorite ? '取消收藏' : '收藏'}
               </button>
-              <button className="button secondary small" type="button" onClick={() => void reuseAsset(viewer)}>
-                <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
+              <button
+                className="button secondary small"
+                type="button"
+                onClick={() => {
+                  setViewerRenameDraft(viewer.filename || '');
+                  setViewerRenaming((v) => !v);
+                }}
+              >
+                <Pencil size={14} strokeWidth={1.6} aria-hidden />重命名
               </button>
+              {(viewer.source_job_id || viewer.gpu_job_id) && (
+                <button className="button secondary small" type="button" onClick={() => void reuseAsset(viewer)}>
+                  <RotateCcw size={14} strokeWidth={1.6} aria-hidden />用同样参数再来一次
+                </button>
+              )}
               <a className="button secondary small" href={assetUrl(viewer)} download={viewer.filename || viewer.id} target="_blank" rel="noreferrer">
                 <Download size={14} strokeWidth={1.6} aria-hidden />下载
               </a>
-              <button className="button danger small" type="button" onClick={() => void remove(viewer)}>
-                <Trash2 size={14} strokeWidth={1.6} aria-hidden />删除
+              <button
+                className="button danger small"
+                type="button"
+                onClick={() => {
+                  if (!confirmViewerDelete) {
+                    setConfirmViewerDelete(true);
+                    return;
+                  }
+                  void remove(viewer);
+                }}
+              >
+                <Trash2 size={14} strokeWidth={1.6} aria-hidden />{confirmViewerDelete ? '再点确认删除' : '删除'}
               </button>
             </div>
           </section>

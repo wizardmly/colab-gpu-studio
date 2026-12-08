@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react';
-import { Check, ImagePlus, Images, RefreshCw, Upload, X } from 'lucide-react';
+import { Check, FolderOpen, ImagePlus, Images, RefreshCw, Upload, X } from 'lucide-react';
 import { assetUrl, type GalleryAsset, type GpuParameter } from '../lib/gpu-api';
 import { fillAssetSlots, removeAndCompactAssetSlot } from '../lib/colab-studio';
 import { friendlyLabel } from '../lib/labels';
@@ -44,6 +44,7 @@ export function VisualAssetSlots({
   onPatchParams,
   onUpload,
   onInsertPromptTag,
+  onManageAssets,
 }: {
   entries: AssetSlotEntry[];
   values: Record<string, unknown>;
@@ -52,6 +53,7 @@ export function VisualAssetSlots({
   onPatchParams: (patch: Record<string, unknown>) => void;
   onUpload: (file: File) => Promise<GalleryAsset | null>;
   onInsertPromptTag?: (tag: string) => void;
+  onManageAssets?: () => void;
 }) {
   const [picker, setPicker] = useState<PickerState>(null);
   const [sourceFilter, setSourceFilter] = useState<'all' | 'generated' | 'uploaded'>('all');
@@ -153,6 +155,15 @@ export function VisualAssetSlots({
               </b>
             </span>
             <div className={styles.assetGroupHeadActions}>
+              {onManageAssets && (
+                <button
+                  type="button"
+                  className={styles.linkButton}
+                  onClick={onManageAssets}
+                >
+                  管理素材
+                </button>
+              )}
               {filledRefs.length > 0 && (
                 <button
                   type="button"
@@ -388,6 +399,18 @@ export function VisualAssetSlots({
                   : '选择替换图片'}
               </h2>
               <div className={styles.assetGroupHeadActions}>
+                {onManageAssets && (
+                  <button
+                    type="button"
+                    className="button secondary small"
+                    onClick={() => {
+                      setPicker(null);
+                      onManageAssets();
+                    }}
+                  >
+                    <FolderOpen size={13} aria-hidden />管理素材
+                  </button>
+                )}
                 <button
                   type="button"
                   className="button secondary small"

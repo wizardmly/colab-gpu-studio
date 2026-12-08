@@ -1,4 +1,4 @@
-import { Upload, Check } from 'lucide-react';
+import { Upload, Check, FolderOpen } from 'lucide-react';
 import type { GalleryAsset, GpuManifest } from '../lib/gpu-api';
 import styles from '../gpu.module.css';
 
@@ -14,9 +14,9 @@ export function supportsReferences(manifest: GpuManifest | null): boolean {
   return params.some((p) => ['image', 'video', 'file', 'audio'].includes(String(p.type)) || p.widget === 'file');
 }
 
-export function ReferencePicker({ manifest, assets, selected, onChange, onUpload }: {
+export function ReferencePicker({ manifest, assets, selected, onChange, onUpload, onManageAssets }: {
   manifest: GpuManifest | null; assets: GalleryAsset[]; selected: string[];
-  onChange: (ids: string[]) => void; onUpload: (file: File) => Promise<void>;
+  onChange: (ids: string[]) => void; onUpload: (file: File) => Promise<void>; onManageAssets?: () => void;
 }) {
   if (!manifest || !supportsReferences(manifest)) return null;
   const available = referenceAssets(assets);
@@ -25,12 +25,19 @@ export function ReferencePicker({ manifest, assets, selected, onChange, onUpload
     <div role="group" aria-label="参考素材" className={styles.refBox}>
       <div className={styles.refHead}>
         <span className="muted small">点选要用的图片或视频</span>
-        <label className="button secondary small">
-          <Upload size={14} strokeWidth={1.6} aria-hidden />上传
-          <input hidden type="file" accept="image/*,video/*,audio/*" onChange={async (event) => {
-            const file = event.target.files?.[0]; event.target.value = ''; if (file) await onUpload(file);
-          }} />
-        </label>
+        <div className={styles.assetGroupHeadActions}>
+          {onManageAssets && (
+            <button type="button" className="button secondary small" onClick={onManageAssets}>
+              <FolderOpen size={14} strokeWidth={1.6} aria-hidden />管理素材
+            </button>
+          )}
+          <label className="button secondary small">
+            <Upload size={14} strokeWidth={1.6} aria-hidden />上传
+            <input hidden type="file" accept="image/*,video/*,audio/*" onChange={async (event) => {
+              const file = event.target.files?.[0]; event.target.value = ''; if (file) await onUpload(file);
+            }} />
+          </label>
+        </div>
       </div>
       {available.length ? (
         <div className={styles.refGrid}>

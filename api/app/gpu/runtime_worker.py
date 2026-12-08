@@ -11,13 +11,16 @@ import base64
 import contextlib
 import csv
 import hashlib
+import http.client
 import importlib.metadata
+import importlib.util
 import io
 import json
 import os
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import sysconfig
@@ -26,12 +29,12 @@ import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 COMFY_REPO = "https://github.com/comfyanonymous/ComfyUI"
@@ -45,11 +48,17 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 UPLOAD_CHUNK = 64 * 1024 * 1024  # must be a multiple of 256 KiB
 DRIVE_CHUNK_THRESHOLD = 64 * 1024 * 1024
 DRIVE_RANGE_CHUNK_SIZE = 64 * 1024 * 1024
-DRIVE_RANGE_WORKERS = 6
+DRIVE_RANGE_WORKERS = 8
+DRIVE_HASH_RAM_BUDGET = 256 * 1024 * 1024
 DRIVE_FETCH_RETRIES = 4
 DRIVE_UPLOAD_RETRIES = 5
 PREP_MAX_WORKERS = 3
 PREP_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+COMFY_HIGHVRAM_THRESHOLD_MIB = 60000
+_FAST_ATTN_GPU_HINTS = (
+    "A100", "H100", "H200", "B100", "B200", "L4", "L40", "G4",
+    "RTX PRO", "RTX 30", "RTX 40", "RTX 50", "A10", "A40", "A6000",
+)
 DRIVE_RETRYABLE_CODES = frozenset({429, 500, 502, 503, 504})
 _RANGE_END_RE = re.compile(r"bytes\s*=\s*\d+-(\d+)", re.IGNORECASE)
 _SYSTEM_GPU_PREFIXES = (
@@ -89,12 +98,69 @@ class WorkerError(RuntimeError):
     pass
 
 
-class _StopRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+class _KeepAliveResponse:
+    """File-like HTTP response wrapper that recycles clean Keep-Alive connections."""
 
+    def __init__(
+        self,
+        conn: http.client.HTTPSConnection,
+        resp: http.client.HTTPResponse,
+        cache: "DriveCache",
+        key: tuple[str, int],
+    ):
+        self._conn = conn
+        self._resp = resp
+        self._cache = cache
+        self._key = key
+        self.status = resp.status
+        self.headers = resp.headers
+        self._eof = False
 
-_NO_REDIRECT = build_opener(_StopRedirect)
+    def read(self, amt: int | None = None) -> bytes:
+        data = self._resp.read(amt) if amt is not None else self._resp.read()
+        if not data or self._resp.isclosed():
+            self._eof = True
+        return data
+
+    def close(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        if not self._eof and not self._resp.isclosed():
+            length = getattr(self._resp, "length", None)
+            if length is not None and 0 <= length <= 65536:
+                try:
+                    self._resp.read(65536)
+                    if self._resp.isclosed():
+                        self._eof = True
+                except Exception:
+                    pass
+        can_reuse = (
+            (self._eof or self._resp.isclosed())
+            and not self._resp.will_close
+            and str(self._resp.headers.get("Connection", "")).lower() != "close"
+        )
+        if can_reuse:
+            self._cache._put_conn(self._key, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        else:
+            self.close()
 
 
 def _safe_error(exc: BaseException) -> str:
@@ -1141,27 +1207,125 @@ class DriveCache:
         self._token = token
         self.folder_id = folder_id
         self._folders: dict[tuple[str, str], str] = {}
+        self._local = threading.local()
+        self._ssl_ctx = ssl.create_default_context()
+
+    def _get_conn(self, key: tuple[str, int], timeout: float) -> tuple[http.client.HTTPSConnection, bool]:
+        pool = getattr(self._local, "conns", None)
+        if pool is not None:
+            conn = pool.pop(key, None)
+            if conn is not None:
+                if conn.sock is not None:
+                    conn.timeout = timeout
+                    if hasattr(conn.sock, "settimeout"):
+                        conn.sock.settimeout(timeout)
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        host, port = key
+        return http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx), False
+
+    def _put_conn(self, key: tuple[str, int], conn: http.client.HTTPSConnection) -> None:
+        if conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        pool = getattr(self._local, "conns", None)
+        if pool is None:
+            pool = {}
+            self._local.conns = pool
+        old = pool.get(key)
+        if old is not None and old is not conn:
+            try:
+                old.close()
+            except Exception:
+                pass
+        pool[key] = conn
+
+    def _finish_control_response(
+        self, conn: http.client.HTTPSConnection, resp: http.client.HTTPResponse, key: tuple[str, int]
+    ) -> None:
+        try:
+            length = getattr(resp, "length", None)
+            if length is None or length <= 65536:
+                resp.read(65536)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        if (
+            resp.isclosed()
+            and not resp.will_close
+            and str(resp.headers.get("Connection", "")).lower() != "close"
+        ):
+            self._put_conn(key, conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _open(
         self, method: str, url: str, *, body: bytes | None = None, headers: dict | None = None, timeout=120
     ):
-        merged = {"Authorization": "Bearer " + self._token}
-        merged.update(headers or {})
         for _ in range(4):
-            host = urlsplit(url).hostname or ""
-            if urlsplit(url).scheme != "https" or not (
+            parsed = urlsplit(url)
+            host = parsed.hostname or ""
+            if parsed.scheme != "https" or not (
                 host == "www.googleapis.com" or host.endswith(".googleusercontent.com")
             ):
                 raise WorkerError("drive cache refuses a non-Google URL")
-            try:
-                return _NO_REDIRECT.open(
-                    Request(url, data=body, method=method, headers=merged), timeout=timeout
-                )
-            except HTTPError as exc:
-                location = exc.headers.get("Location") if exc.code in {301, 302, 303, 307} else None
-                if not location:
+            target_path = parsed.path or "/"
+            if parsed.query:
+                target_path = f"{target_path}?{parsed.query}"
+            conn_key = (host, parsed.port or 443)
+            req_headers = {"Authorization": "Bearer " + self._token, "Connection": "keep-alive"}
+            req_headers.update(headers or {})
+            conn = None
+            resp = None
+            for net_try in range(2):
+                conn, reused = self._get_conn(conn_key, timeout)
+                try:
+                    conn.request(method, target_path, body=body, headers=req_headers)
+                    resp = conn.getresponse()
+                    break
+                except (
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine,
+                    http.client.CannotSendRequest,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ):
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if not reused or net_try == 1:
+                        raise
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                     raise
+            assert conn is not None and resp is not None
+            if resp.status in {301, 302, 303, 307}:
+                location = resp.getheader("Location")
+                self._finish_control_response(conn, resp, conn_key)
+                if not location:
+                    raise HTTPError(url, resp.status, resp.reason, resp.headers, None)
                 url = location  # Drive may hand media downloads to a googleusercontent host
+                continue
+            if resp.status >= 300:
+                self._finish_control_response(conn, resp, conn_key)
+                raise HTTPError(url, resp.status, resp.reason, resp.headers, None)
+            return _KeepAliveResponse(conn, resp, self, conn_key)
         raise WorkerError("drive cache redirected too many times")
 
     def _json(self, method: str, url: str, body: dict | None = None) -> dict:
@@ -1254,14 +1418,29 @@ class DriveCache:
             time.sleep(min(8, 2**attempt))
         raise WorkerError("drive request retries exhausted")
 
-    def _fetch_single_stream(self, url: str, temporary: Path, expected_size: int | None, name: str) -> int:
+    def _fetch_single_stream(
+        self,
+        url: str,
+        temporary: Path,
+        expected_size: int | None,
+        name: str,
+        *,
+        expected_md5: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> tuple[int, str | None, str | None]:
         for attempt in range(DRIVE_FETCH_RETRIES):
             written = 0
             last_report = time.monotonic()
+            md5 = hashlib.md5(usedforsecurity=False) if expected_md5 else None
+            sha = hashlib.sha256() if expected_sha256 is not None else None
             try:
                 with self._open("GET", url, timeout=300) as response, temporary.open("wb") as out:
                     for block in iter(lambda: response.read(8 * 1024 * 1024), b""):
                         out.write(block)
+                        if md5 is not None:
+                            md5.update(block)
+                        if sha is not None:
+                            sha.update(block)
                         written += len(block)
                         if time.monotonic() - last_report >= 10:
                             size_text = str(expected_size) if expected_size else "未知"
@@ -1269,7 +1448,7 @@ class DriveCache:
                             last_report = time.monotonic()
                 if expected_size and written != expected_size:
                     raise OSError(f"short read {written}/{expected_size}")
-                return written
+                return written, (md5.hexdigest() if md5 else None), (sha.hexdigest() if sha else None)
             except HTTPError as exc:
                 if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
                     raise
@@ -1279,11 +1458,22 @@ class DriveCache:
             time.sleep(min(8, 2**attempt))
         raise WorkerError("drive single-stream fetch failed")
 
-    def _fetch_parallel_ranges(self, url: str, temporary: Path, total_size: int, name: str) -> int:
+    def _fetch_parallel_ranges(
+        self,
+        url: str,
+        temporary: Path,
+        total_size: int,
+        name: str,
+        *,
+        expected_md5: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> tuple[int, str | None, str | None]:
         chunk_size = DRIVE_RANGE_CHUNK_SIZE
         first_end = min(chunk_size - 1, total_size - 1)
         expected_first = first_end + 1
         started = time.monotonic()
+        md5 = hashlib.md5(usedforsecurity=False) if expected_md5 else None
+        sha = hashlib.sha256() if expected_sha256 is not None else None
         with self._open_with_retry("GET", url, headers={"Range": f"bytes=0-{first_end}"}, timeout=180) as first_resp:
             status = getattr(first_resp, "status", 200)
             if status != 206:
@@ -1293,11 +1483,15 @@ class DriveCache:
                 with temporary.open("wb") as out:
                     for block in iter(lambda: first_resp.read(8 * 1024 * 1024), b""):
                         out.write(block)
+                        if md5 is not None:
+                            md5.update(block)
+                        if sha is not None:
+                            sha.update(block)
                         written += len(block)
                         if time.monotonic() - last_report >= 10:
                             _log(f"Drive 内网恢复 {name}，{written}/{total_size} 字节")
                             last_report = time.monotonic()
-                return written
+                return written, (md5.hexdigest() if md5 else None), (sha.hexdigest() if sha else None)
             first_chunks: list[bytes] = []
             first_len = 0
             for block in iter(lambda: first_resp.read(4 * 1024 * 1024), b""):
@@ -1318,14 +1512,23 @@ class DriveCache:
 
         progress_lock = threading.Lock()
         write_lock = threading.Lock()
+        ram_lock = threading.Lock()
         state = {"written": first_len, "last_report": time.monotonic()}
+        ram_used = [0]
+        need_hash = md5 is not None or sha is not None
         use_pwrite = hasattr(os, "pwrite")
+        use_pread = hasattr(os, "pread")
 
         with temporary.open("wb+") as out:
             out.truncate(total_size)
             out.seek(0)
             for part in first_chunks:
                 out.write(part)
+                if md5 is not None:
+                    md5.update(part)
+                if sha is not None:
+                    sha.update(part)
+            first_chunks.clear()
             out.flush()
             fd = out.fileno()
 
@@ -1343,77 +1546,154 @@ class DriveCache:
                         out.seek(offset)
                         out.write(data)
 
-            def download_range(span: tuple[int, int]) -> int:
+            def read_at(offset: int, length: int) -> bytes:
+                if use_pread:
+                    chunks: list[bytes] = []
+                    rem = length
+                    pos = offset
+                    while rem > 0:
+                        blk = os.pread(fd, rem, pos)
+                        if not blk:
+                            break
+                        chunks.append(blk)
+                        pos += len(blk)
+                        rem -= len(blk)
+                    return b"".join(chunks)
+                with write_lock:
+                    out.seek(offset)
+                    return out.read(length)
+
+            def download_range(idx: int, span: tuple[int, int]) -> tuple[int, tuple[int, int], list[bytes] | None]:
                 start, end = span
                 expected = end - start + 1
-                for attempt in range(DRIVE_FETCH_RETRIES):
-                    chunk_written = 0
-                    try:
-                        with self._open(
-                            "GET", url, headers={"Range": f"bytes={start}-{end}"}, timeout=180
-                        ) as response:
-                            if getattr(response, "status", 200) != 206:
-                                raise OSError(f"expected 206 for range {start}-{end}")
-                            for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
-                                write_at(start + chunk_written, block)
-                                chunk_written += len(block)
-                                with progress_lock:
-                                    state["written"] += len(block)
-                                    now = time.monotonic()
-                                    if now - state["last_report"] >= 10:
-                                        elapsed = max(0.1, now - started)
-                                        speed = state["written"] / (1024 * 1024) / elapsed
-                                        _log(
-                                            f"Drive 内网恢复 {name}，{state['written']}/{total_size} 字节"
-                                            f"（{speed:.0f} MB/s）"
-                                        )
-                                        state["last_report"] = now
-                        if chunk_written != expected:
-                            raise OSError(f"short range read {chunk_written}/{expected}")
-                        return chunk_written
-                    except HTTPError as exc:
-                        if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
-                            raise
-                    except (URLError, OSError, TimeoutError):
-                        if attempt + 1 >= DRIVE_FETCH_RETRIES:
-                            raise
-                    with progress_lock:
-                        state["written"] = max(first_len, state["written"] - chunk_written)
-                    time.sleep(min(8, 2**attempt))
-                raise WorkerError(f"drive range {start}-{end} retries exhausted")
+                reserved = 0
+                if need_hash:
+                    with ram_lock:
+                        if ram_used[0] + expected <= DRIVE_HASH_RAM_BUDGET:
+                            ram_used[0] += expected
+                            reserved = expected
+                try:
+                    for attempt in range(DRIVE_FETCH_RETRIES):
+                        chunk_written = 0
+                        buf: list[bytes] | None = [] if reserved else None
+                        try:
+                            with self._open(
+                                "GET", url, headers={"Range": f"bytes={start}-{end}"}, timeout=180
+                            ) as response:
+                                if getattr(response, "status", 200) != 206:
+                                    raise OSError(f"expected 206 for range {start}-{end}")
+                                for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
+                                    write_at(start + chunk_written, block)
+                                    if buf is not None:
+                                        buf.append(block)
+                                    chunk_written += len(block)
+                                    with progress_lock:
+                                        state["written"] += len(block)
+                                        now = time.monotonic()
+                                        if now - state["last_report"] >= 10:
+                                            elapsed = max(0.1, now - started)
+                                            speed = state["written"] / (1024 * 1024) / elapsed
+                                            _log(
+                                                f"Drive 内网恢复 {name}，{state['written']}/{total_size} 字节"
+                                                f"（{speed:.0f} MB/s）"
+                                            )
+                                            state["last_report"] = now
+                            if chunk_written != expected:
+                                raise OSError(f"short range read {chunk_written}/{expected}")
+                            return idx, span, buf
+                        except HTTPError as exc:
+                            if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
+                                raise
+                        except (URLError, OSError, TimeoutError):
+                            if attempt + 1 >= DRIVE_FETCH_RETRIES:
+                                raise
+                        with progress_lock:
+                            state["written"] = max(first_len, state["written"] - chunk_written)
+                        time.sleep(min(8, 2**attempt))
+                    raise WorkerError(f"drive range {start}-{end} retries exhausted")
+                except BaseException:
+                    if reserved:
+                        with ram_lock:
+                            ram_used[0] = max(0, ram_used[0] - reserved)
+                    raise
 
+            completed: dict[int, tuple[tuple[int, int], list[bytes] | None]] = {}
+            next_hash_idx = 0
+            done_bytes = 0
             if ranges:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    done_bytes = sum(pool.map(download_range, ranges))
-            else:
-                done_bytes = 0
+                    futures = [pool.submit(download_range, idx, span) for idx, span in enumerate(ranges)]
+                    try:
+                        for fut in as_completed(futures):
+                            idx, span, buf = fut.result()
+                            completed[idx] = (span, buf)
+                            done_bytes += span[1] - span[0] + 1
+                            while next_hash_idx in completed:
+                                c_span, c_buf = completed.pop(next_hash_idx)
+                                c_start, c_end = c_span
+                                c_len = c_end - c_start + 1
+                                if need_hash:
+                                    if c_buf is not None:
+                                        for part in c_buf:
+                                            if md5 is not None:
+                                                md5.update(part)
+                                            if sha is not None:
+                                                sha.update(part)
+                                        with ram_lock:
+                                            ram_used[0] = max(0, ram_used[0] - c_len)
+                                    else:
+                                        pos = c_start
+                                        rem = c_len
+                                        while rem > 0:
+                                            piece = read_at(pos, min(8 * 1024 * 1024, rem))
+                                            if not piece:
+                                                raise OSError(f"short read hashing range {c_start}-{c_end}")
+                                            if md5 is not None:
+                                                md5.update(piece)
+                                            if sha is not None:
+                                                sha.update(piece)
+                                            pos += len(piece)
+                                            rem -= len(piece)
+                                next_hash_idx += 1
+                    except BaseException:
+                        for fut in futures:
+                            fut.cancel()
+                        raise
             out.flush()
-        return first_len + done_bytes
+        return first_len + done_bytes, (md5.hexdigest() if md5 else None), (sha.hexdigest() if sha else None)
 
     def fetch(self, entry: dict, destination: Path, *, sha256: str | None = None) -> None:
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         temporary = destination.with_name(destination.name + ".part")
         total_size = int(entry.get("size") or 0) or None
+        expected_md5 = entry.get("md5Checksum")
         started = time.monotonic()
         url = f"{DRIVE_API}/files/{quote(entry['id'])}?alt=media"
         try:
             if total_size is not None and total_size > DRIVE_CHUNK_THRESHOLD:
-                written = self._fetch_parallel_ranges(url, temporary, total_size, destination.name)
+                written, actual_md5, actual_sha256 = self._fetch_parallel_ranges(
+                    url, temporary, total_size, destination.name,
+                    expected_md5=expected_md5, expected_sha256=sha256,
+                )
             else:
                 _log(f"从 Drive 内网恢复 {destination.name}，共 {entry.get('size', '未知')} 字节")
-                written = self._fetch_single_stream(url, temporary, total_size, destination.name)
-            verified_bytes = _verify_file_hashes(
-                temporary, total_size, entry.get("md5Checksum"), sha256
-            )
+                written, actual_md5, actual_sha256 = self._fetch_single_stream(
+                    url, temporary, total_size, destination.name,
+                    expected_md5=expected_md5, expected_sha256=sha256,
+                )
             if total_size is not None and written != total_size:
                 raise WorkerError("drive cached file failed size/md5 check")
+            if expected_md5 and actual_md5 != expected_md5:
+                raise WorkerError("drive cached file failed size/md5 check")
+            if sha256 is not None and actual_sha256 != sha256:
+                raise WorkerError("env cache sha256 mismatch")
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
         elapsed = max(0.05, time.monotonic() - started)
-        speed_mbs = (verified_bytes / (1024 * 1024)) / elapsed
+        speed_mbs = (written / (1024 * 1024)) / elapsed
         _log(
-            f"Drive 内网恢复完成 {destination.name}，{verified_bytes / (1024 * 1024):.1f} MB，"
+            f"Drive 内网恢复完成 {destination.name}，{written / (1024 * 1024):.1f} MB，"
             f"耗时 {elapsed:.1f}s（{speed_mbs:.0f} MB/s）"
         )
 
@@ -1754,9 +2034,14 @@ def _restore_weights(
         return [r for r in ordered_results if r is not None]
 
     outer_workers = 2 if cache is not None else 4
+    indexed = sorted(enumerate(checked), key=lambda pair: int(pair[1].get("size") or 0), reverse=True)
+    ordered_results: list[dict | None] = [None] * len(checked)
     with tempfile.TemporaryDirectory(prefix="ai-studio-weight-") as scratch:
         with ThreadPoolExecutor(max_workers=outer_workers) as pool:
-            return list(pool.map(lambda item: restore(item, Path(scratch)), checked))
+            futures = [(idx, pool.submit(restore, item, Path(scratch))) for idx, item in indexed]
+            for idx, fut in futures:
+                ordered_results[idx] = fut.result()
+    return [r for r in ordered_results if r is not None]
 
 
 def _http_json(url: str, method: str = "GET", body: dict | None = None, timeout: float = 30) -> dict:
@@ -1818,9 +2103,90 @@ def _stream_output(response, target: Path, limit: int) -> int:
         partial.unlink(missing_ok=True)
 
 
+_LEGACY_GPU_RE = re.compile(r"\b(T4|V100|P100|K80|P4|M60)\b")
+
+
+def _gpu_supports_fast_attention(gpu_diagnostics: dict | None) -> bool:
+    """Return True only when the runtime GPU supports Ampere+ fast attention kernels cleanly."""
+    devices = (gpu_diagnostics or {}).get("devices") or []
+    names = [str(d.get("name") or "").upper() for d in devices if isinstance(d, dict)]
+    for name in names:
+        if any(hint in name for hint in _FAST_ATTN_GPU_HINTS):
+            return True
+    if names and any(_LEGACY_GPU_RE.search(name) for name in names):
+        return False
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_available():
+                major, _minor = torch_mod.cuda.get_device_capability(0)
+                return major >= 8
+        except Exception:
+            return False
+    return False
+
+
+def _detect_comfy_flags(comfy: Path, gpu_diagnostics: dict | None = None) -> list[str]:
+    """Choose safe acceleration CLI flags matching GPU VRAM/arch and ComfyUI cli_args support."""
+    cli_args = comfy / "comfy" / "cli_args.py"
+    if not cli_args.is_file():
+        return []
+    try:
+        cli_text = cli_args.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+
+    def supports(flag: str) -> bool:
+        return f'"{flag}"' in cli_text or f"'{flag}'" in cli_text
+
+    devices = (gpu_diagnostics or {}).get("devices") or []
+    vram_mib = max((int(d.get("memory_mib") or 0) for d in devices if isinstance(d, dict)), default=0)
+    flags: list[str] = []
+    if vram_mib >= COMFY_HIGHVRAM_THRESHOLD_MIB and supports("--highvram"):
+        flags.append("--highvram")
+    if _gpu_supports_fast_attention(gpu_diagnostics):
+        if supports("--use-sage-attention") and importlib.util.find_spec("sageattention") is not None:
+            flags.append("--use-sage-attention")
+        elif supports("--use-ck-attention") and importlib.util.find_spec("comfy_kitchen") is not None:
+            flags.append("--use-ck-attention")
+    return flags
+
+
+def _bump_dir_mtimes(root_dir: Path) -> None:
+    """Advance directory mtimes so prestarted ComfyUI folder_paths caches notice new files."""
+    if not root_dir.is_dir():
+        return
+    now_ns = time.time_ns()
+    for dirpath, _dirnames, _filenames in os.walk(root_dir):
+        try:
+            st = os.stat(dirpath)
+            target_mtime = max(now_ns, st.st_mtime_ns + 1_000_000)
+            os.utime(dirpath, ns=(st.st_atime_ns, target_mtime))
+        except OSError:
+            pass
+
+
+def _stop_prestarted(prestarted: dict[str, Any] | None) -> None:
+    if not prestarted:
+        return
+    proc = prestarted.get("process")
+    log_handle = prestarted.get("log")
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    if log_handle is not None:
+        try:
+            log_handle.close()
+        except Exception:
+            pass
+
+
 def _restore_comfy(
     root: Path, payload: dict, manifest: dict, commit: str, nodes: list[dict], timeout: float, stages: _Stages,
-) -> tuple[dict, list[dict]]:
+) -> tuple[dict, list[dict], dict[str, Any] | None]:
     comfy = root / "ComfyUI"
     pool_dir = root.parent / ".model-cache"
     model_cache = _drive_cache(payload)
@@ -1829,21 +2195,63 @@ def _restore_comfy(
         stages.start("restore_env")
         env = _restore_env(root, commit, timeout, env_cache, build=False, custom_nodes=nodes)
         stages.start("restore_weights")
-        return env, _restore_weights(comfy, manifest, timeout, None, prep=False, pool_dir=pool_dir)
+        return env, _restore_weights(comfy, manifest, timeout, None, prep=False, pool_dir=pool_dir), None
 
     stages.start("restore_runtime")
+    gpu_diagnostics = payload.get("_gpu_diagnostics")
+    weights_done = threading.Event()
+    prestarted: dict[str, Any] = {}
+
+    def env_and_prestart() -> dict:
+        env = _restore_env(root, commit, timeout, env_cache, build=False, custom_nodes=nodes)
+        if not weights_done.is_set() and (comfy / "main.py").is_file():
+            try:
+                (comfy / "models").mkdir(mode=0o700, parents=True, exist_ok=True)
+                extra_flags = _detect_comfy_flags(comfy, gpu_diagnostics)
+                if extra_flags:
+                    _log(f"启用 ComfyUI GPU 加速参数：{' '.join(extra_flags)}")
+                _log("环境已就绪，后台并行预启动 ComfyUI（同时继续恢复模型权重）")
+                log_handle = (root / "comfy.log").open("ab", buffering=0)
+                try:
+                    proc = subprocess.Popen(
+                        [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188", *extra_flags],
+                        cwd=comfy,
+                        stdout=log_handle,
+                        stderr=subprocess.STDOUT,
+                        shell=False,
+                        start_new_session=True,
+                    )
+                    prestarted.update(process=proc, log=log_handle, extra_flags=extra_flags)
+                except Exception:
+                    log_handle.close()
+                    raise
+            except Exception as exc:  # noqa: BLE001 - fall back cleanly to foreground comfy_start
+                _log(f"后台预启动 ComfyUI 跳过，稍后正常启动：{_safe_error(exc)[:160]}")
+        return env
+
     # The environment can replace ComfyUI. Keep downloads outside it until both are ready.
     with tempfile.TemporaryDirectory(prefix=".weights-", dir=root) as staging:
         staged = Path(staging)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            env_ready = pool.submit(_restore_env, root, commit, timeout, env_cache, build=False, custom_nodes=nodes)
-            weights = _restore_weights(
-                staged, manifest, timeout, model_cache, prep=False, wait_for_env=env_ready.result, pool_dir=pool_dir,
-            )
-            env = env_ready.result()
-        # Both directories are on the same filesystem. Install the files without copying them again.
-        shutil.copytree(staged / "models", comfy / "models", dirs_exist_ok=True, copy_function=os.replace)
-    return env, weights
+            env_ready = pool.submit(env_and_prestart)
+            try:
+                weights = _restore_weights(
+                    staged, manifest, timeout, model_cache, prep=False, wait_for_env=env_ready.result, pool_dir=pool_dir,
+                )
+                weights_done.set()
+                env = env_ready.result()
+                # Both directories are on the same filesystem. Install the files without copying them again.
+                shutil.copytree(staged / "models", comfy / "models", dirs_exist_ok=True, copy_function=os.replace)
+                _bump_dir_mtimes(comfy / "models")
+            except BaseException:
+                weights_done.set()
+                try:
+                    env_ready.result()
+                except BaseException:
+                    pass
+                _stop_prestarted(prestarted)
+                raise
+    return env, weights, (prestarted or None)
 
 
 def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _Stages) -> list[dict]:
@@ -1870,6 +2278,7 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
         manifest = {**manifest, "weight_files": selected}
     # Use the full lock for a warm tree so other modes can reuse shared files safely.
     fingerprint = _warm_fingerprint(commit, nodes, checked)
+    prestarted: dict[str, Any] | None = None
     if _warm_take(root, fingerprint, nodes, selected, allow_missing=h3):
         env = {"source": "warm"}
         weights, missing = [], []
@@ -1888,25 +2297,46 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
         else:
             stages.start("warm_reuse")
     else:
-        env, weights = _restore_comfy(root, payload, manifest, commit, nodes, timeout, stages)
+        env, weights, prestarted = _restore_comfy(root, payload, manifest, commit, nodes, timeout, stages)
     try:
-        if user_loras:
-            stages.start("restore_loras")
-            _restore_user_loras(comfy, user_loras, _drive_cache(payload))
-        _write_input_files(comfy, payload.get("snapshot") or {})
-        stages.start("comfy_start")
-        log_path = root / "comfy.log"
-        log = log_path.open("ab", buffering=0)
-        process = None
         try:
-            process = subprocess.Popen(
-                [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188"],
+            if user_loras:
+                stages.start("restore_loras")
+                _restore_user_loras(comfy, user_loras, _drive_cache(payload))
+            _write_input_files(comfy, payload.get("snapshot") or {})
+            if prestarted:
+                _bump_dir_mtimes(comfy / "models")
+                _bump_dir_mtimes(comfy / "input")
+        except BaseException:
+            _stop_prestarted(prestarted)
+            raise
+        stages.start("comfy_start")
+
+        def _spawn_comfy(flags: list[str], log_handle) -> subprocess.Popen:
+            return subprocess.Popen(
+                [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188", *flags],
                 cwd=comfy,
-                stdout=log,
+                stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 shell=False,
                 start_new_session=True,
             )
+
+        process = None
+        if prestarted is not None:
+            process = prestarted["process"]
+            log = prestarted["log"]
+            extra_flags = list(prestarted.get("extra_flags") or [])
+            prestarted = None
+        else:
+            log_path = root / "comfy.log"
+            log = log_path.open("ab", buffering=0)
+            extra_flags = _detect_comfy_flags(comfy, payload.get("_gpu_diagnostics"))
+            if extra_flags:
+                _log(f"启用 ComfyUI GPU 加速参数：{' '.join(extra_flags)}")
+        try:
+            if process is None:
+                process = _spawn_comfy(extra_flags, log)
             deadline = time.time() + min(float(payload.get("max_runtime_minutes", 10)) * 60, 600 * 60)
             api = "http://127.0.0.1:8188"
             while time.time() < deadline:
@@ -1915,6 +2345,11 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
                     break
                 except WorkerError:
                     if process.poll() is not None:
+                        if extra_flags:
+                            _log("加速参数启动 ComfyUI 失败，自动回退标准参数重试")
+                            extra_flags = []
+                            process = _spawn_comfy([], log)
+                            continue
                         raise WorkerError("Comfy worker exited during startup")
                     time.sleep(1)
             else:
@@ -2043,6 +2478,7 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
     try:
         _status(root, "running")
         snapshot, manifest, graph = _snapshot(payload)
+        diagnostics = None
         if snapshot.get("prep") is not True:
             diagnostics = _probe_gpu()
             if diagnostics:
@@ -2054,7 +2490,18 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
         elif snapshot.get("prep") is True:
             outputs = _run_prep(root, payload, manifest, stages)
         else:
-            local_payload = {**payload, '_local_artifact_limit': min(artifact_store.max_size, 2*1024**3)} if artifact_store is not None else {k:v for k,v in payload.items() if k!='_local_artifact_limit'}
+            local_payload = (
+                {
+                    **payload,
+                    "_gpu_diagnostics": diagnostics,
+                    "_local_artifact_limit": min(artifact_store.max_size, 2 * 1024**3),
+                }
+                if artifact_store is not None
+                else {
+                    **{k: v for k, v in payload.items() if k != "_local_artifact_limit"},
+                    "_gpu_diagnostics": diagnostics,
+                }
+            )
             outputs = _run_comfy(root, local_payload, manifest, graph, stages)
         if artifact_store is not None:
             artifacts = []

@@ -950,11 +950,20 @@ def _pack_env(comfy: Path, site: Path, before: dict[str, int], key: str, out: Pa
     return {"site_entries_added": len(added), "site_entries_removed": len(removed)}
 
 
-def _unpack_env(archive: Path, root: Path, site: Path) -> None:
+def _unpack_env(
+    archive: Path,
+    root: Path,
+    site: Path,
+    *,
+    env_pool_dir: Path | None = None,
+    env_key: str | None = None,
+) -> None:
     stage = root / ".env-stage"
     shutil.rmtree(stage, ignore_errors=True)
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(stage, filter="data")
+    if env_pool_dir is not None and env_key:
+        _env_pool_save(env_pool_dir, env_key, stage)
     removed = json.loads((stage / "env.json").read_text())["removed"]
     for name in removed:
         if not _is_system_gpu_entry(name):
@@ -968,6 +977,8 @@ def _unpack_env(archive: Path, root: Path, site: Path) -> None:
             shutil.move(str(entry), str(site / entry.name))
     shutil.move(str(stage / "ComfyUI"), str(root / "ComfyUI"))
     shutil.rmtree(stage, ignore_errors=True)
+    if env_pool_dir is not None and env_key:
+        _env_pool_set_active(env_pool_dir, env_key)
 
 
 def _remove(path: Path) -> None:
@@ -978,6 +989,188 @@ def _remove(path: Path) -> None:
 
 
 WARM_VERSION = 1
+WARM_POOL_MAX_ENTRIES = 3
+ENV_POOL_MAX_ENTRIES = 3
+ENV_POOL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
+_ENV_POOL_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+_WARM_LEFTOVERS = ("input", "output", "temp", "models/loras/user")
+
+
+def _link_or_copy_tree(src: Path, dst: Path) -> None:
+    """Clone a directory tree cleanly via hardlinks (with copy fallback across devices)."""
+    if dst.exists() or dst.is_symlink():
+        _remove(dst)
+    dst.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        rel = Path(dirpath).relative_to(src)
+        target_dir = dst / rel
+        target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for dname in dirnames:
+            s_sub = Path(dirpath) / dname
+            d_sub = target_dir / dname
+            if s_sub.is_symlink():
+                os.symlink(os.readlink(s_sub), d_sub)
+            else:
+                d_sub.mkdir(mode=0o700, exist_ok=True)
+        for fname in filenames:
+            s_file = Path(dirpath) / fname
+            d_file = target_dir / fname
+            if s_file.is_symlink():
+                os.symlink(os.readlink(s_file), d_file)
+            else:
+                _link_or_copy(s_file, d_file)
+
+
+def _env_pool_active_key(env_pool: Path) -> str | None:
+    try:
+        state = json.loads((env_pool / "active.json").read_text("utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    key = state.get("key") if isinstance(state, dict) else None
+    return key if isinstance(key, str) and _ENV_POOL_KEY_RE.fullmatch(key) else None
+
+
+def _env_pool_set_active(env_pool: Path, key: str) -> None:
+    if not _ENV_POOL_KEY_RE.fullmatch(key):
+        return
+    try:
+        env_pool.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _atomic_json(env_pool / "active.json", {"key": key, "updated_at": time.time()})
+    except OSError:
+        pass
+
+
+def _env_pool_has(env_pool: Path, key: str) -> bool:
+    if not isinstance(key, str) or not _ENV_POOL_KEY_RE.fullmatch(key):
+        return False
+    entry = env_pool / key
+    return (entry / "ready.ok").is_file() and (entry / "ComfyUI").is_dir() and (entry / "env.json").is_file()
+
+
+def _env_pool_touch(env_dir: Path, key: str) -> None:
+    try:
+        _atomic_json(env_dir / "ready.ok", {"key": key, "used_at": time.time()})
+    except OSError:
+        pass
+
+
+def _env_pool_evict(env_pool: Path, keep_key: str | None = None) -> None:
+    if not env_pool.is_dir():
+        return
+    entries: list[tuple[float, str, Path]] = []
+    for sub in env_pool.iterdir():
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        marker = sub / "ready.ok"
+        if not marker.is_file():
+            continue
+        try:
+            used_at = float(json.loads(marker.read_text("utf-8")).get("used_at", 0))
+        except (OSError, ValueError, TypeError):
+            try:
+                used_at = marker.stat().st_mtime
+            except OSError:
+                used_at = 0.0
+        entries.append((used_at, sub.name, sub))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    keep_present = any(name == keep_key for _u, name, _p in entries)
+    other_limit = max(0, ENV_POOL_MAX_ENTRIES - (1 if keep_present else 0))
+    other_kept = 0
+    for _used_at, name, path in entries:
+        if name == keep_key:
+            continue
+        if other_kept < other_limit:
+            other_kept += 1
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _env_pool_save(env_pool: Path, key: str, stage: Path) -> bool:
+    if not isinstance(key, str) or not _ENV_POOL_KEY_RE.fullmatch(key):
+        return False
+    probe_root = env_pool if env_pool.exists() else env_pool.parent
+    try:
+        if probe_root.exists() and shutil.disk_usage(probe_root).free < ENV_POOL_MIN_FREE_BYTES:
+            return False
+    except OSError:
+        pass
+    tmp = env_pool / f".tmp-{key}-{uuid.uuid4().hex[:8]}"
+    try:
+        env_pool.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not (stage / "ComfyUI").is_dir() or not (stage / "env.json").is_file():
+            return False
+        _link_or_copy_tree(stage / "ComfyUI", tmp / "ComfyUI")
+        if (stage / "site").is_dir():
+            _link_or_copy_tree(stage / "site", tmp / "site")
+        shutil.copy2(stage / "env.json", tmp / "env.json")
+        _atomic_json(tmp / "ready.ok", {"key": key, "used_at": time.time()})
+        dest = env_pool / key
+        if dest.exists() or dest.is_symlink():
+            _remove(dest)
+        os.replace(tmp, dest)
+        _env_pool_evict(env_pool, keep_key=key)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _apply_env_site_dir(env_dir: Path, site: Path) -> None:
+    meta = json.loads((env_dir / "env.json").read_text("utf-8"))
+    for name in meta.get("removed") or []:
+        if not _is_system_gpu_entry(name):
+            _remove(site / name)
+    staged_site = env_dir / "site"
+    if staged_site.is_dir():
+        for entry in staged_site.iterdir():
+            if _is_system_gpu_entry(entry.name):
+                continue
+            dst = site / entry.name
+            if entry.is_dir() and not entry.is_symlink():
+                _link_or_copy_tree(entry, dst)
+            elif entry.is_symlink():
+                _remove(dst)
+                os.symlink(os.readlink(entry), dst)
+            else:
+                _link_or_copy(entry, dst)
+
+
+def _activate_env_site(env_pool: Path, key: str, site: Path) -> bool:
+    if not _env_pool_has(env_pool, key):
+        return False
+    env_dir = env_pool / key
+    if _env_pool_active_key(env_pool) == key:
+        _env_pool_touch(env_dir, key)
+        return True
+    try:
+        _apply_env_site_dir(env_dir, site)
+    except (OSError, ValueError):
+        return False
+    _env_pool_set_active(env_pool, key)
+    _env_pool_touch(env_dir, key)
+    _log(f"切换本机多工作流 Python 依赖环境 {key}")
+    return True
+
+
+def _env_pool_restore(
+    env_pool: Path, key: str, root: Path, site: Path, commit: str, custom_nodes: list[dict]
+) -> bool:
+    if not _env_pool_has(env_pool, key):
+        return False
+    comfy = root / "ComfyUI"
+    try:
+        _link_or_copy_tree(env_pool / key / "ComfyUI", comfy)
+        if not _activate_env_site(env_pool, key, site):
+            shutil.rmtree(comfy, ignore_errors=True)
+            return False
+        _verify_checkout(comfy, commit)
+        _verify_custom_nodes(comfy, custom_nodes)
+        return True
+    except Exception:  # noqa: BLE001 - broken local pool entry falls back to Drive/install
+        shutil.rmtree(comfy, ignore_errors=True)
+        return False
 
 
 def _warm_fingerprint(commit: str, custom_nodes: list[dict], weights: list[dict]) -> str:
@@ -994,54 +1187,145 @@ def _warm_fingerprint(commit: str, custom_nodes: list[dict], weights: list[dict]
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
+def _warm_pool_evict(warm_pool: Path, keep_fp: str | None = None) -> None:
+    if not warm_pool.is_dir():
+        return
+    entries: list[tuple[float, str, Path]] = []
+    for sub in warm_pool.iterdir():
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        marker = sub / "state.json"
+        if not marker.is_file():
+            shutil.rmtree(sub, ignore_errors=True)
+            continue
+        try:
+            saved_at = float(json.loads(marker.read_text("utf-8")).get("saved_at", 0))
+        except (OSError, ValueError, TypeError):
+            try:
+                saved_at = marker.stat().st_mtime
+            except OSError:
+                saved_at = 0.0
+        entries.append((saved_at, sub.name, sub))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    keep_present = any(fp == keep_fp for _t, fp, _p in entries)
+    other_limit = max(0, WARM_POOL_MAX_ENTRIES - (1 if keep_present else 0))
+    other_kept = 0
+    for _saved_at, fp, path in entries:
+        if fp == keep_fp:
+            continue
+        if other_kept < other_limit:
+            other_kept += 1
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _warm_take(
-    root: Path, fingerprint: str, custom_nodes: list[dict], weights: list[dict], *, allow_missing: bool = False,
+    root: Path,
+    fingerprint: str,
+    custom_nodes: list[dict],
+    weights: list[dict],
+    *,
+    allow_missing: bool = False,
+    meta_out: dict | None = None,
 ) -> bool:
-    """Move the previous job's restored ComfyUI tree into this job's root when it is the same environment.
+    """Move a matching ComfyUI tree from `.warm` or `.warm-pool` and activate its Python env.
 
     The marker is dropped while the tree is in use, so a job that dies mid-run can never leave a
     marker that points at a tree that has moved or half changed.
     """
-    warm = root.parent / ".warm"
-    marker = warm / "state.json"
-    try:
-        state = json.loads(marker.read_text("utf-8"))
-    except (OSError, ValueError):
-        return False
-    tree = warm / "ComfyUI"
-    if not isinstance(state, dict) or state.get("fingerprint") != fingerprint or not tree.is_dir():
-        return False
-    models = tree / "models"
-    for item in weights:
-        path = models / item["target"]
-        if allow_missing and not path.exists():
-            continue  # another variant on this runtime may not have downloaded this file yet
-        if not path.is_file() or (item.get("size") and path.stat().st_size != item["size"]):
+    env_pool = root.parent / ".env-pool"
+
+    def try_take_slot(slot: Path) -> bool:
+        marker = slot / "state.json"
+        try:
+            state = json.loads(marker.read_text("utf-8"))
+        except (OSError, ValueError):
             return False
-    for node in custom_nodes:
-        if not (tree / "custom_nodes" / node["dir"]).is_dir():
+        tree = slot / "ComfyUI"
+        if not isinstance(state, dict) or state.get("fingerprint") != fingerprint or not tree.is_dir():
             return False
-    marker.unlink(missing_ok=True)
-    shutil.rmtree(root / "ComfyUI", ignore_errors=True)
-    tree.rename(root / "ComfyUI")
-    # Per-job leftovers: reference images, previous outputs and the owner's own LoRAs.
-    for leftover in ("input", "output", "temp", "models/loras/user"):
-        shutil.rmtree(root / "ComfyUI" / leftover, ignore_errors=True)
-    return True
+        models = tree / "models"
+        for item in weights:
+            path = models / item["target"]
+            if allow_missing and not path.exists():
+                continue  # another variant on this runtime may not have downloaded this file yet
+            if not path.is_file() or (item.get("size") and path.stat().st_size != item["size"]):
+                return False
+        for node in custom_nodes:
+            if not (tree / "custom_nodes" / node["dir"]).is_dir():
+                return False
+        slot_env_key = state.get("env_key")
+        if isinstance(slot_env_key, str) and slot_env_key:
+            active_key = _env_pool_active_key(env_pool)
+            if active_key != slot_env_key and not _activate_env_site(env_pool, slot_env_key, _site_dir()):
+                return False
+        marker.unlink(missing_ok=True)
+        shutil.rmtree(root / "ComfyUI", ignore_errors=True)
+        tree.rename(root / "ComfyUI")
+        # Per-job leftovers: reference images, previous outputs and the owner's own LoRAs.
+        for leftover in _WARM_LEFTOVERS:
+            shutil.rmtree(root / "ComfyUI" / leftover, ignore_errors=True)
+        if slot.parent.name == ".warm-pool":
+            shutil.rmtree(slot, ignore_errors=True)
+        if meta_out is not None and isinstance(slot_env_key, str) and slot_env_key:
+            meta_out["env_key"] = slot_env_key
+        return True
+
+    if try_take_slot(root.parent / ".warm"):
+        return True
+    if SHA256.fullmatch(fingerprint):
+        return try_take_slot(root.parent / ".warm-pool" / fingerprint)
+    return False
 
 
-def _warm_put(root: Path, fingerprint: str) -> None:
-    """Park the restored tree where the next job on this runtime can pick it up."""
+def _warm_put(root: Path, fingerprint: str, *, env_key: str | None = None) -> None:
+    """Park the restored tree into `.warm`, archiving any displaced workflow into `.warm-pool`."""
     tree = root / "ComfyUI"
     if not tree.is_dir():
         return
+    for leftover in _WARM_LEFTOVERS:
+        shutil.rmtree(tree / leftover, ignore_errors=True)
     warm = root.parent / ".warm"
+    warm_pool = root.parent / ".warm-pool"
     try:
         warm.mkdir(mode=0o700, exist_ok=True)
-        (warm / "state.json").unlink(missing_ok=True)
-        shutil.rmtree(warm / "ComfyUI", ignore_errors=True)
-        tree.rename(warm / "ComfyUI")
-        _atomic_json(warm / "state.json", {"fingerprint": fingerprint, "saved_at": time.time()})
+        # Drop any duplicate copy of the incoming fingerprint in the pool before re-parking.
+        if SHA256.fullmatch(fingerprint) and (warm_pool / fingerprint).exists():
+            shutil.rmtree(warm_pool / fingerprint, ignore_errors=True)
+        old_marker = warm / "state.json"
+        old_tree = warm / "ComfyUI"
+        if old_marker.is_file() and old_tree.is_dir():
+            try:
+                old_state = json.loads(old_marker.read_text("utf-8"))
+            except (OSError, ValueError, TypeError):
+                old_state = None
+            old_fp = old_state.get("fingerprint") if isinstance(old_state, dict) else None
+            if (
+                isinstance(old_fp, str)
+                and SHA256.fullmatch(old_fp)
+                and old_fp != fingerprint
+                and WARM_POOL_MAX_ENTRIES > 0
+            ):
+                archive_slot = warm_pool / old_fp
+                try:
+                    warm_pool.mkdir(mode=0o700, exist_ok=True)
+                    shutil.rmtree(archive_slot, ignore_errors=True)
+                    archive_slot.mkdir(mode=0o700, exist_ok=True)
+                    old_tree.rename(archive_slot / "ComfyUI")
+                    archived_state = dict(old_state)
+                    archived_state.setdefault("saved_at", time.time())
+                    _atomic_json(archive_slot / "state.json", archived_state)
+                    old_marker.unlink(missing_ok=True)
+                    _warm_pool_evict(warm_pool, keep_fp=old_fp)
+                except OSError:
+                    shutil.rmtree(archive_slot, ignore_errors=True)
+        old_marker.unlink(missing_ok=True)
+        shutil.rmtree(old_tree, ignore_errors=True)
+        tree.rename(old_tree)
+        state: dict[str, Any] = {"fingerprint": fingerprint, "saved_at": time.time()}
+        if isinstance(env_key, str) and _ENV_POOL_KEY_RE.fullmatch(env_key):
+            state["env_key"] = env_key
+        _atomic_json(old_marker, state)
     except OSError:  # the next job simply restores from the cache again
         shutil.rmtree(warm / "ComfyUI", ignore_errors=True)
 
@@ -1049,7 +1333,7 @@ def _warm_put(root: Path, fingerprint: str) -> None:
 def _restore_env(
     root: Path, commit: str, timeout: float, cache: "DriveCache | None", build: bool, custom_nodes: list[dict] | None = None
 ) -> dict:
-    """ComfyUI + pip deps: from the Drive env cache when possible, otherwise installed fresh.
+    """ComfyUI + pip deps: from local env pool or Drive cache when possible, otherwise installed fresh.
 
     ``build`` (CPU prep jobs only) packs a fresh install and uploads it; GPU jobs never upload,
     so the GPU is never kept alive for cache work.
@@ -1059,23 +1343,41 @@ def _restore_env(
     started = time.time()
     record: dict[str, Any] = {}
     key = target = None
+    env_pool = root.parent / ".env-pool"
     if cache is not None:
         try:
             req_hash = _requirements_hash(commit, timeout)
             key = _env_key(commit, timeout, custom_nodes, req_hash=req_hash)
             target = f"env/{key}.tar.gz"
             record["key"] = key
+            if not build and _env_pool_restore(env_pool, key, root, site, commit, custom_nodes or []):
+                _log(f"命中本机多工作流环境池 {key}（免 Drive 下载与解压）")
+                record.update(source="local_env_pool", seconds=round(time.time() - started, 1))
+                return record
             entry = cache.lookup(target, None, None)
+            used_key = key
             if not entry:
                 legacy_key = _legacy_env_key(commit, timeout, custom_nodes, req_hash=req_hash)
+                if not build and _env_pool_restore(env_pool, legacy_key, root, site, commit, custom_nodes or []):
+                    _log(f"命中本机多工作流环境池 {legacy_key}（免 Drive 下载与解压）")
+                    record["key"] = legacy_key
+                    record.update(source="local_env_pool", seconds=round(time.time() - started, 1))
+                    return record
                 entry = cache.lookup(f"env/{legacy_key}.tar.gz", None, None)
                 if entry:
+                    used_key = legacy_key
                     record["key"] = legacy_key
             if entry:
                 _log("从 Drive 内网恢复环境缓存")
                 archive = root / "env.tar.gz"
                 cache.fetch(entry, archive, sha256=entry["appProperties"]["sha256"])
-                _unpack_env(archive, root, site)
+                _unpack_env(
+                    archive,
+                    root,
+                    site,
+                    env_pool_dir=(None if build else env_pool),
+                    env_key=(None if build else used_key),
+                )
                 _log("环境缓存解包完成，正在校验")
                 archive.unlink(missing_ok=True)
                 _verify_checkout(comfy, commit)
@@ -2279,8 +2581,9 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
     # Use the full lock for a warm tree so other modes can reuse shared files safely.
     fingerprint = _warm_fingerprint(commit, nodes, checked)
     prestarted: dict[str, Any] | None = None
-    if _warm_take(root, fingerprint, nodes, selected, allow_missing=h3):
-        env = {"source": "warm"}
+    warm_meta: dict[str, Any] = {}
+    if _warm_take(root, fingerprint, nodes, selected, allow_missing=h3, meta_out=warm_meta):
+        env = {"source": "warm", **({"key": warm_meta["env_key"]} if warm_meta.get("env_key") else {})}
         weights, missing = [], []
         for item in selected:
             if (comfy / "models" / item["target"]).is_file():
@@ -2426,7 +2729,8 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
                     process.kill()
             log.close()
     finally:
-        _warm_put(root, fingerprint)  # restore succeeded above, so the tree is reusable even if this job failed later
+        active_env_key = env.get("key") if isinstance(env, dict) else None
+        _warm_put(root, fingerprint, env_key=active_env_key)  # restore succeeded above, so the tree is reusable even if this job failed later
 
 
 def _run_prep(root: Path, payload: dict, manifest: dict, stages: _Stages) -> list[dict]:

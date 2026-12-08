@@ -597,6 +597,13 @@ class Scheduler:
                     float(idle_seconds) / 60.0,
                     f"scheduler-smart:{job['id']}",
                 )
+        live = self._get("jobs", job["id"], job.get("owner_id"))
+        if (
+            live is None
+            or live.get("state") not in self._CLEANUP_STATES
+            or live.get("attempt_id") != job.get("attempt_id")
+        ):
+            return live or job, instance if isinstance(instance, dict) else self._service_instance_for_job(job)
         job = self._merge_instance(job, instance)
         job = self._update(
             "jobs", job["id"], {"instance_completion_recorded": True}, job.get("owner_id")
@@ -654,8 +661,12 @@ class Scheduler:
             raise SchedulerError(f"instance deletion confirmation failed: {self._safe_error(exc)}") from exc
         # Watchdog orphan cleanup has no job row to mirror; the ledger still
         # closes against the instance service and the lease can be finalized.
-        if self._get("jobs", job["id"], job.get("owner_id")) is None:
+        live = self._get("jobs", job["id"], job.get("owner_id"))
+        if live is None:
             return job
+        # Never resurrect a deleted instance onto a job that was already requeued or rebound.
+        if live.get("instance_id") != job.get("instance_id"):
+            return live
         return self._merge_instance(job, instance)
 
     def _close_unstarted_instance(self, job: dict, lease: dict) -> dict:
@@ -676,6 +687,9 @@ class Scheduler:
         ):
             return job
         instance = self._instance_call("mark_deleted", job.get("owner_id"), job["instance_id"], confirmed=True)
+        live = self._get("jobs", job["id"], job.get("owner_id"))
+        if live is None or live.get("instance_id") != job.get("instance_id"):
+            return live or job
         return self._merge_instance(job, instance)
 
     def _factory(self, factory: Callable, job: dict):
@@ -759,7 +773,9 @@ class Scheduler:
             message = _PREP_TEXT.get(message, message.replace("GPU", "CPU"))
         return self.store.transition_job(
             job["id"], job.get("owner_id"), state, message, patch, self.clock(),
-            expected_state=job.get("state"), expected_execution_id=job.get("execution_id"),
+            expected_state=job.get("state"),
+            expected_execution_id=job.get("execution_id"),
+            expected_attempt_id=job.get("attempt_id"),
         )
 
     def _provider_name(self, job: dict) -> str:
@@ -1761,6 +1777,11 @@ class Scheduler:
             "simulated_units": float(job.get("simulated_units") or 0),
         }
         self.store.record_usage_once(job["owner_id"], payload)
+        live = self._get("jobs", job["id"], job.get("owner_id"))
+        if live is None or live.get("attempt_id") != job.get("attempt_id"):
+            return
+        if job.get("state") in self._CLEANUP_STATES and live.get("state") not in self._CLEANUP_STATES | TERMINAL_STATES:
+            return
         self._update(
             "jobs",
             job["id"],
@@ -1801,7 +1822,14 @@ class Scheduler:
         next_spec = candidates[0]
         next_accel = str((next_spec.get("key") or {}).get("accelerator") or "GPU").upper()
         note = f"{failed_accel} 申请失败，按机器列表切换至 {next_accel} 重试"
-        return requeue(job["id"], job["owner_id"], exhausted, next_spec, note)
+        return requeue(
+            job["id"],
+            job["owner_id"],
+            exhausted,
+            next_spec,
+            note,
+            expected_attempt_id=job.get("attempt_id"),
+        )
 
     _RETRYABLE_ALLOC_ERRORS = frozenset({
         "gpu_capacity_unavailable",
@@ -1894,15 +1922,38 @@ class Scheduler:
             message=note,
             reset_exhausted=self._spec_fallback_enabled(job),
             avoid_instance_id=job.get("instance_id") if error_code == "gpu_instance_conflict" else None,
+            expected_attempt_id=job.get("attempt_id"),
         )
 
+    _CLEANUP_STATES = frozenset({"cleaning_up", "cleanup_pending"})
+
+    def _cleanup_still_current(self, job: dict, attempt_id: Any) -> dict | None:
+        """Return the fresh job row only if it is still cleaning up the same attempt."""
+        live = self._get("jobs", job["id"], job.get("owner_id"))
+        if not live or live.get("state") not in self._CLEANUP_STATES:
+            return None
+        if live.get("attempt_id") != attempt_id:
+            return None
+        return live
+
     def _finish_cleanup(self, job: dict, state: str, message: str, **patch) -> dict:
+        attempt_id = patch.pop("_cleanup_attempt_id", job.get("attempt_id"))
+        live = self._cleanup_still_current(job, attempt_id)
+        if live is None:
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
+        job = live
         retried = self._try_spec_fallback(job, state)
         if retried is not None:
             return retried
         alloc_retried = self._try_allocation_retry(job, state)
         if alloc_retried is not None:
             return alloc_retried
+        # Re-read right before final terminal transition so a sibling worker/watchdog
+        # that already requeued or finalized this cleanup can never be overwritten.
+        live = self._cleanup_still_current(job, attempt_id)
+        if live is None:
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
+        job = live
         if (
             state == "failed"
             and int(job.get("alloc_retry_count") or 0) > 0
@@ -2080,8 +2131,17 @@ class Scheduler:
         return self._get("jobs", job["id"], owner_id)
 
     def _cleanup(self, job: dict) -> dict:
+        attempt_id = job.get("attempt_id")
+        live = self._cleanup_still_current(job, attempt_id)
+        if live is None:
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
+        job = live
         lease = self._lease(job)
         job = self._trusted_plugin_cleanup(job, lease)
+        live = self._cleanup_still_current(job, attempt_id)
+        if live is None:
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
+        job = live
         handed_off = self._try_queue_handoff(job, lease)
         if handed_off is not None:
             return handed_off
@@ -2105,13 +2165,20 @@ class Scheduler:
             try:
                 job, instance = self._complete_instance(job, final_state == "completed")
             except SchedulerError as exc:
+                live = self._cleanup_still_current(job, attempt_id)
+                if live is None:
+                    return self._get("jobs", job["id"], job.get("owner_id")) or job
                 return self._set_state(
-                    job,
+                    live,
                     "cleanup_pending",
                     "GPU instance completion is pending",
-                    error_code=job.get("error_code") or "gpu_instance_completion_pending",
-                    error_message=job.get("error_message") or str(exc),
+                    error_code=live.get("error_code") or "gpu_instance_completion_pending",
+                    error_message=live.get("error_message") or str(exc),
                 )
+            live = self._cleanup_still_current(job, attempt_id)
+            if live is None:
+                return self._get("jobs", job["id"], job.get("owner_id")) or job
+            job = live
             if isinstance(instance, dict) and instance.get("state") == "retained_idle":
                 if lease:
                     lease_patch = {"state": "idle", "current_job_id": None, "last_seen": self.clock()}
@@ -2132,6 +2199,7 @@ class Scheduler:
                     final_state,
                     "GPU cleanup completed; instance retained",
                     runtime_deleted=False,
+                    _cleanup_attempt_id=attempt_id,
                 )
         policy=job.get('execution_policy') or {}
         if (lease and job.get('batch_id') and final_state=='completed'
@@ -2149,17 +2217,28 @@ class Scheduler:
                     self._update('executions',job['execution_id'],{'state':'completed','finished_at':self.clock()},job['owner_id'])
                 return self._set_state(job,'completed','Mock outputs verified; idle lease retained')
         if not lease:
-            return self._finish_cleanup(job, final_state, "GPU cleanup completed")
+            return self._finish_cleanup(
+                job, final_state, "GPU cleanup completed", _cleanup_attempt_id=attempt_id
+            )
         if lease.get("state") == "deleted":
             job = self._close_unstarted_instance(job, lease)
+            live = self._cleanup_still_current(job, attempt_id)
+            if live is None:
+                return self._get("jobs", job["id"], job.get("owner_id")) or job
+            job = live
             self._record_usage(job, lease, self.clock())
-            return self._finish_cleanup(job, final_state, "GPU cleanup completed")
+            return self._finish_cleanup(
+                job, final_state, "GPU cleanup completed", _cleanup_attempt_id=attempt_id
+            )
         next_epoch = float(lease.get("cleanup_next_epoch") or 0)
         if self.clock() < next_epoch:
             return job
         provider = self._provider(job)
         handle = self._lease_handle(lease) or self._intent_handle(job, lease)
         if handle is None:
+            live = self._cleanup_still_current(job, attempt_id)
+            if live is None:
+                return self._get("jobs", job["id"], job.get("owner_id")) or job
             self._update(
                 "leases",
                 lease["id"],
@@ -2170,7 +2249,7 @@ class Scheduler:
                 },
                 job.get("owner_id"),
             )
-            return self._set_state(job, "failed", "GPU cleanup was refused", error_code="gpu_cleanup_refused")
+            return self._set_state(live, "failed", "GPU cleanup was refused", error_code="gpu_cleanup_refused")
         try:
             status = provider.inspect(handle)
             confirmed = bool(status.get("deleted"))
@@ -2191,7 +2270,14 @@ class Scheduler:
             except SchedulerError as exc:
                 confirmed = False
                 error = str(exc)
+        live = self._cleanup_still_current(job, attempt_id)
+        if live is None:
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
+        job = live
         if not confirmed:
+            live_lease = self._get("leases", lease["id"], job.get("owner_id"))
+            if live_lease and live_lease.get("state") == "deleted":
+                return self._get("jobs", job["id"], job.get("owner_id")) or job
             delay = min(
                 self.config.cleanup_retry_max_seconds,
                 self.config.cleanup_retry_base_seconds * (2 ** max(0, attempts - 1)),
@@ -2225,7 +2311,9 @@ class Scheduler:
             job.get("owner_id"),
         )
         self._record_usage(job, lease, self.clock())
-        return self._finish_cleanup(job, final_state, "GPU cleanup completed")
+        return self._finish_cleanup(
+            job, final_state, "GPU cleanup completed", _cleanup_attempt_id=attempt_id
+        )
 
     def _advance(self, job: dict) -> dict:
         state = job.get("state")
@@ -2732,6 +2820,7 @@ class Scheduler:
 
     def watchdog(self) -> dict:
         """Independent process entrypoint for timeout, orphan, and cleanup compensation."""
+        claimed_jobs: list[tuple[dict, str]] = []
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
                 return {"acquired": False, "recovered": 0, "reason": "busy"}
@@ -2744,6 +2833,17 @@ class Scheduler:
                 and (x.get("state") in {"cleanup_pending", "cleaning_up"} or self._expired(x))
                 and not (x.get("claim_token") and float(x.get("claim_until") or 0) > now)
             ]
+            # Claim selected jobs before releasing dispatch_lock so worker.tick()
+            # cannot concurrently run _cleanup() on the exact same job.
+            for job in jobs:
+                token = uuid.uuid4().hex
+                claimed = self._update(
+                    "jobs",
+                    job["id"],
+                    {"claim_token": token, "claim_until": now + self.config.claim_ttl_seconds},
+                    job.get("owner_id"),
+                )
+                claimed_jobs.append((claimed, token))
             job_by_id = {x["id"]: x for x in all_jobs}
             all_leases = self._leases_for()
             leases = [
@@ -2759,12 +2859,20 @@ class Scheduler:
                 )
             ]
         recovered = 0
-        for job in jobs:
-            before = job.get("state")
-            self._advance(job)
-            current = self._get("jobs", job["id"], job.get("owner_id"))
-            if current and current.get("state") != before:
-                recovered += 1
+        try:
+            for job, claim in claimed_jobs:
+                try:
+                    before = job.get("state")
+                    self._advance(job)
+                    current = self._get("jobs", job["id"], job.get("owner_id"))
+                    if current and current.get("state") != before:
+                        recovered += 1
+                finally:
+                    self._release_claim(job["id"], claim, job.get("owner_id"))
+        except Exception:
+            for job, claim in claimed_jobs:
+                self._release_claim(job["id"], claim, job.get("owner_id"))
+            raise
         for lease in leases:
             instance = next((row for row in self._service_instances() if self._instance_id(row) == lease.get("instance_id")), None)
             stopping = bool(instance and (instance.get("manual_stop_requested") or instance.get("state") in {"releasing", "cleanup_pending"}))

@@ -1404,6 +1404,7 @@ class Repository:
         queue_state: str = "allocation_retry",
         reset_exhausted: bool = False,
         avoid_instance_id: str | None = None,
+        expected_attempt_id=...,
     ):
         """Atomically requeue a cleaned capacity/create-failed Colab job after a cooldown backoff."""
         retry_key = f"alloc-retry-{retry_count}-{uuid.uuid4().hex[:12]}"
@@ -1414,6 +1415,8 @@ class Repository:
             if not job:
                 raise KeyError(job_id)
             if job.state not in {"cleaning_up", "cleanup_pending", "failed"} or job.data.get("cancel_requested"):
+                return None
+            if expected_attempt_id is not ... and job.data.get("attempt_id") != expected_attempt_id:
                 return None
             leases = session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id == owner_id)).all()
             if any(row.data.get("owner_job_id") == job_id and row.state != "deleted" for row in leases):
@@ -1486,7 +1489,16 @@ class Repository:
             session.flush()
             return self._row(job)
 
-    def requeue_spec_fallback(self, job_id: str, owner_id: str, exhausted_spec_keys: list[str], next_spec: dict, message: str):
+    def requeue_spec_fallback(
+        self,
+        job_id: str,
+        owner_id: str,
+        exhausted_spec_keys: list[str],
+        next_spec: dict,
+        message: str,
+        *,
+        expected_attempt_id=...,
+    ):
         """Atomically requeue a cleaned capacity-failed Colab job onto a fallback GPU spec."""
         retry_key = f"spec-fallback-{len(exhausted_spec_keys)}-{uuid.uuid4().hex[:12]}"
         with self.store.db_lock(), self.store.Session.begin() as session:
@@ -1496,6 +1508,8 @@ class Repository:
             if not job:
                 raise KeyError(job_id)
             if job.state not in {"cleaning_up", "cleanup_pending", "failed"} or job.data.get("cancel_requested"):
+                return None
+            if expected_attempt_id is not ... and job.data.get("attempt_id") != expected_attempt_id:
                 return None
             leases = session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id == owner_id)).all()
             if any(row.data.get("owner_job_id") == job_id and row.state != "deleted" for row in leases):
@@ -1621,7 +1635,18 @@ class Repository:
             session.flush()
             return self._row(job)
 
-    def transition_job(self, job_id, owner_id, state, message, patch, now, expected_state=None, expected_execution_id=...):
+    def transition_job(
+        self,
+        job_id,
+        owner_id,
+        state,
+        message,
+        patch,
+        now,
+        expected_state=None,
+        expected_execution_id=...,
+        expected_attempt_id=...,
+    ):
         """Commit job, execution, batch aggregate and audit event together."""
         terminal={'completed','failed','cancelled'}
         progress=patch.get('progress')
@@ -1634,6 +1659,8 @@ class Repository:
             if expected_state is not None and job.state!=expected_state:
                 return self._row(job)
             if expected_execution_id is not ... and job.data.get('execution_id')!=expected_execution_id:
+                return self._row(job)
+            if expected_attempt_id is not ... and job.data.get('attempt_id')!=expected_attempt_id:
                 return self._row(job)
             if job.state in terminal:
                 return self._row(job)

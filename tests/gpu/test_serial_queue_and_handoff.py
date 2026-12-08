@@ -1364,3 +1364,211 @@ def test_claim_next_job_handles_mixed_timestamps_cooling_cleanup_and_clears_clai
     assert tick["job_id"] == j_retry["id"]
     assert tick["state"] == "validating"
     assert repo.get("jobs", j_clean["id"], OWNER["id"])["state"] == "cleanup_pending"
+
+
+def test_watchdog_claims_cleaning_up_job_to_prevent_worker_double_cleanup():
+    import uuid
+
+    acct_id = str(uuid.uuid4())
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    now = [30000.0]
+    a100_key = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+    observed: dict = {}
+
+    class InspectClaimProvider(MultiSpecProvider):
+        def inspect(self, handle):
+            return {"ready": False, "allocation_failed": True, "allocation_error_code": "NO_RUNTIMES"}
+
+        def delete(self, handle):
+            live = repo.get("jobs", job["id"], OWNER["id"])
+            observed["claim_token_during_watchdog"] = live.get("claim_token")
+            observed["worker_claim_during_watchdog"] = scheduler._claim_next_job()[0]
+            return {"deleted": True}
+
+    provider = InspectClaimProvider(specs=[{"key": a100_key, "eligible": True}])
+    scheduler = _make_scheduler(repo, provider, MockGPUExecutor(polls_before_complete=1), clock_box=now)
+
+    job = repo.create_job(
+        OWNER["id"],
+        {
+            "project_id": "project-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.0.0",
+            "provider": "colab",
+            "requested_account_id": acct_id,
+            "max_runtime_minutes": 30,
+            "budget_units": 3.0,
+            "estimated_units": 1.0,
+            "execution_policy": {
+                "provider": "colab",
+                "account_id": acct_id,
+                "gpu_selection": "specific",
+                "requested_spec": a100_key,
+                "failure_retry": "alloc",
+                "failure_retry_max": -1,
+            },
+        },
+        "watchdog-claim-mutex",
+        admitted={"snapshot": {"manifest": {"compute_spec": a100_key}}},
+    )[0]
+
+    # Advance through validating -> waiting_for_capacity -> allocating -> preparing -> NO_RUNTIMES -> cleaning_up.
+    for _ in range(10):
+        cur = repo.get("jobs", job["id"], OWNER["id"])
+        if cur["state"] == "cleaning_up":
+            break
+        scheduler.tick()
+    assert repo.get("jobs", job["id"], OWNER["id"])["state"] == "cleaning_up"
+
+    # Watchdog must hold a live claim_token while advancing _cleanup so worker._claim_next_job() cannot double-enter.
+    res = scheduler.watchdog()
+    assert res["acquired"] is True
+    assert res["recovered"] == 1
+    assert observed.get("claim_token_during_watchdog") is not None
+    assert observed.get("worker_claim_during_watchdog") is None
+
+    after = repo.get("jobs", job["id"], OWNER["id"])
+    assert after["state"] == "waiting_for_capacity"
+    assert after["alloc_retry_count"] == 1
+    assert after.get("claim_token") is None
+
+
+def test_concurrent_cleanup_never_overwrites_requeued_unlimited_retry():
+    """Reproduce the worker-vs-watchdog 154ms overlap where Process A requeues retry #5
+    while Process B still finishes delete -> _mark_instance_deleted -> _finish_cleanup."""
+    import copy
+    import uuid
+
+    acct_id = str(uuid.uuid4())
+    repo = Repository(Store("sqlite:///:memory:"))
+    _setup_account(repo, acct_id, provider="colab")
+    now = [40000.0]
+    a100_key = {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD"}
+    delete_calls = {"n": 0, "fail_second": False}
+    stale_snapshot: dict = {}
+
+    class OverlappingDeleteProvider(MultiSpecProvider):
+        def inspect(self, handle):
+            return {"ready": False, "allocation_failed": True, "allocation_error_code": "NO_RUNTIMES"}
+
+        def delete(self, handle):
+            delete_calls["n"] += 1
+            if delete_calls["n"] == 1:
+                # Simulate Process A winning cleanup and requeuing retry #5 while Process B is in provider.delete().
+                live_before_requeue = repo.get("jobs", job["id"], OWNER["id"])
+                lease_id = live_before_requeue["lease_id"]
+                scheduler._mark_instance_deleted(copy.deepcopy(live_before_requeue))
+                repo.update(
+                    "leases",
+                    lease_id,
+                    {"state": "deleted", "remote_deleted": True, "remote_delete_source": "cleanup_provider_confirmation"},
+                    OWNER["id"],
+                )
+                expected_retry = int(live_before_requeue.get("alloc_retry_count") or 0) + 1
+                requeued = scheduler._finish_cleanup(
+                    copy.deepcopy(live_before_requeue),
+                    "failed",
+                    "GPU cleanup completed",
+                    _cleanup_attempt_id=live_before_requeue.get("attempt_id"),
+                )
+                assert requeued["state"] == "waiting_for_capacity"
+                assert requeued["alloc_retry_count"] == expected_retry
+                if delete_calls["fail_second"]:
+                    return {"deleted": False}
+            return {"deleted": True}
+
+    provider = OverlappingDeleteProvider(specs=[{"key": a100_key, "eligible": True}])
+    scheduler = _make_scheduler(repo, provider, MockGPUExecutor(polls_before_complete=1), clock_box=now)
+
+    job = repo.create_job(
+        OWNER["id"],
+        {
+            "project_id": "project-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.0.0",
+            "provider": "colab",
+            "requested_account_id": acct_id,
+            "max_runtime_minutes": 30,
+            "budget_units": 3.0,
+            "estimated_units": 1.0,
+            "execution_policy": {
+                "provider": "colab",
+                "account_id": acct_id,
+                "gpu_selection": "specific",
+                "requested_spec": a100_key,
+                "failure_retry": "alloc",
+                "failure_retry_max": -1,
+            },
+        },
+        "concurrent-cleanup-unlimited-retry",
+        admitted={"snapshot": {"manifest": {"compute_spec": a100_key}}},
+    )[0]
+
+    for _ in range(10):
+        cur = repo.get("jobs", job["id"], OWNER["id"])
+        if cur["state"] == "cleaning_up":
+            break
+        scheduler.tick()
+
+    # Fast-forward counter to simulate retry #4 failing and about to enter unlimited retry #5.
+    repo.update(
+        "jobs",
+        job["id"],
+        {"alloc_retry_count": 4, "attempt_id": "alloc-retry-4-prev"},
+        OWNER["id"],
+    )
+    stale_snapshot.update(copy.deepcopy(repo.get("jobs", job["id"], OWNER["id"])))
+    lease_id = stale_snapshot["lease_id"]
+
+    # Process B runs _cleanup() while Process A commits retry #5 mid-delete.
+    result = scheduler._cleanup(copy.deepcopy(stale_snapshot))
+    assert result["state"] == "waiting_for_capacity"
+    assert result["alloc_retry_count"] == 5
+    assert result.get("instance_id") is None
+    assert result.get("error_code") is None
+    assert result.get("stopped_at") is None
+
+    # A stale direct _finish_cleanup or transition_job from the superseded attempt must also be rejected.
+    still = scheduler._finish_cleanup(copy.deepcopy(stale_snapshot), "failed", "GPU cleanup completed")
+    assert still["state"] == "waiting_for_capacity"
+    still2 = repo.transition_job(
+        job["id"],
+        OWNER["id"],
+        "failed",
+        "stale transition",
+        {},
+        now[0],
+        expected_state="waiting_for_capacity",
+        expected_attempt_id="alloc-retry-4-prev",
+    )
+    assert still2["state"] == "waiting_for_capacity"
+
+    # Confirm no spurious "GPU cleanup completed" event was written after retry #5.
+    events = [ev for ev in repo.list("events", OWNER["id"]) if ev.get("job_id") == job["id"]]
+    assert not any(ev.get("message") == "GPU cleanup completed" for ev in events)
+    assert any("第 5 次重试（无限重试，可随时取消）" in str(ev.get("message") or "") for ev in events)
+    assert repo.get("leases", lease_id, OWNER["id"])["state"] == "deleted"
+
+    # Cooldown elapses -> retry #5 wakes cleanly into validating and can keep retrying indefinitely.
+    now[0] = float(result["alloc_retry_at"]) + 1.0
+    tick = scheduler.tick()
+    assert tick["advanced"] is True
+    assert tick["state"] == "validating"
+
+    # Variant 2: Process B receives confirmed=False AFTER Process A already deleted lease & requeued retry #6.
+    for _ in range(10):
+        cur = repo.get("jobs", job["id"], OWNER["id"])
+        if cur["state"] == "cleaning_up":
+            break
+        scheduler.tick()
+    cleaning6 = copy.deepcopy(repo.get("jobs", job["id"], OWNER["id"]))
+    lease6_id = cleaning6["lease_id"]
+    delete_calls["n"] = 0
+    delete_calls["fail_second"] = True
+    res2 = scheduler._cleanup(cleaning6)
+    assert res2["state"] == "waiting_for_capacity"
+    assert res2["alloc_retry_count"] == 6
+    assert repo.get("leases", lease6_id, OWNER["id"])["state"] == "deleted"

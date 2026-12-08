@@ -196,7 +196,7 @@ export function VisualAssetSlots({
                     onClick={() => setPicker({ mode: 'slot', key: entry.key, acceptType: String(entry.param.type || 'image'), isRefGroup: true })}
                   >
                     {asset && asset.mime.startsWith('image/') ? (
-                      <img className={styles.assetThumbImg} src={assetUrl(asset, true)} alt={asset.filename || `参考图 ${slotNum}`} loading="lazy" />
+                      <img className={styles.assetThumbImg} src={assetUrl(asset, true)} alt={asset.filename || `参考图 ${slotNum}`} loading="lazy" decoding="async" />
                     ) : (
                       <span className={styles.refMedia}>已选</span>
                     )}
@@ -505,7 +505,7 @@ export function VisualAssetSlots({
                         >
                           <span className={styles.assetLibraryThumb}>
                             {asset.mime.startsWith('image/') ? (
-                              <img className={styles.assetLibraryImg} src={assetUrl(asset, true)} alt={asset.filename || '图片'} loading="lazy" />
+                              <img className={styles.assetLibraryImg} src={assetUrl(asset, true)} alt={asset.filename || '图片'} loading="lazy" decoding="async" />
                             ) : (
                               <span className={styles.refMedia}>{asset.filename || '素材'}</span>
                             )}

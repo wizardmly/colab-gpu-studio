@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   Sparkles, Image as ImageIcon, Film, Pencil, SlidersHorizontal, Play, Monitor, Cloud,
   Minus, Plus, RotateCcw, Square, Cpu, Bookmark,
@@ -101,7 +101,7 @@ export function CreatePanel({
   settings: GpuSettings | null;
   manifest: GpuManifest | null;
   params: Record<string, unknown>;
-  setParams: (value: Record<string, unknown>) => void;
+  setParams: Dispatch<SetStateAction<Record<string, unknown>>>;
   gallery: GalleryAsset[];
   outputs?: GalleryAsset[];
   jobs?: GpuJob[];
@@ -156,6 +156,15 @@ export function CreatePanel({
   const [presetName, setPresetName] = useState('');
   const [editingRuntime, setEditingRuntime] = useState(false);
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const workflowIdRef = useRef(workflowId);
+  workflowIdRef.current = workflowId;
+
+  const safeUpload = async (file: File): Promise<GalleryAsset | null> => {
+    const originWorkflowId = workflowIdRef.current;
+    const asset = await onUpload(file);
+    if (asset && workflowIdRef.current !== originWorkflowId) return null;
+    return asset;
+  };
 
   /* ───── 工作流分组：同一个 workflow_key 的所有版本归为一族 ───── */
   const families = useMemo(() => {
@@ -223,12 +232,14 @@ export function CreatePanel({
   const excluded = useMemo(() => [promptKey, ...(hasSize ? ['width', 'height'] : [])], [promptKey, hasSize]);
   const split = useMemo(() => splitParams(manifest, excluded), [manifest, excluded]);
   const promptValue = String(params[promptKey] ?? '');
-  const patch = (next: Record<string, unknown>) => setParams({ ...params, ...next });
+  const patch = (next: Record<string, unknown>) => setParams((curr) => ({ ...curr, ...next }));
 
   function insertPromptTag(tag: string) {
-    const existing = String(params[promptKey] ?? '');
-    const separator = existing && !/\s$/.test(existing) ? ' ' : '';
-    patch({ [promptKey]: `${existing}${separator}${tag} ` });
+    setParams((curr) => {
+      const existing = String(curr[promptKey] ?? '');
+      const separator = existing && !/\s$/.test(existing) ? ' ' : '';
+      return { ...curr, [promptKey]: `${existing}${separator}${tag} ` };
+    });
     promptRef.current?.focus();
   }
 
@@ -569,7 +580,7 @@ export function CreatePanel({
               value={promptValue}
               placeholder="描述想要的画面：主体、风格、光线、镜头、动作细节……"
               rows={4}
-              onChange={(e) => setParams({ ...params, [promptKey]: e.target.value })}
+              onChange={(e) => patch({ [promptKey]: e.target.value })}
             />
             {manifest && split.assets.length > 0 && (
               <div className={styles.railSection}>
@@ -579,7 +590,7 @@ export function CreatePanel({
                   assets={gallery}
                   uploadProgress={uploadProgress}
                   onPatchParams={patch}
-                  onUpload={onUpload}
+                  onUpload={safeUpload}
                   onInsertPromptTag={insertPromptTag}
                   onManageAssets={onOpenAssets}
                 />
@@ -657,8 +668,8 @@ export function CreatePanel({
                 values={params}
                 assets={gallery}
                 uploadProgress={uploadProgress}
-                onChange={(k, v) => setParams({ ...params, [k]: v })}
-                onUpload={onUpload}
+                onChange={(k, v) => patch({ [k]: v })}
+                onUpload={safeUpload}
                 excludeKeys={excluded}
               />
             </div>
@@ -686,7 +697,7 @@ export function CreatePanel({
             <div className="foldContent">
               <p className="muted small">一般不用改；不确定时保持默认即可。</p>
               <GpuParamForm section="advanced" manifest={manifest} values={params} assets={gallery} uploadProgress={uploadProgress}
-                onChange={(k, v) => setParams({ ...params, [k]: v })} onUpload={onUpload} excludeKeys={excluded} />
+                onChange={(k, v) => patch({ [k]: v })} onUpload={safeUpload} excludeKeys={excluded} />
             </div>
           </details>
         )}
@@ -808,7 +819,7 @@ export function CreatePanel({
           {error && <p className="status error small" role="alert">{error}</p>}
           <button
             className="button big block"
-            disabled={!workflowId || loading === 'submit' || Boolean(runtimeError) || colabBlocked}
+            disabled={!workflowId || loading === 'submit' || loading === 'schema' || Boolean(runtimeError) || colabBlocked}
             type="button"
             onClick={onSubmit}
           >

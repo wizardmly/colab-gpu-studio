@@ -50,6 +50,38 @@ function fileExtension(filename?: string): string {
   return dot > 0 && dot < filename.length - 1 ? filename.slice(dot) : '';
 }
 
+function LazyVideoTile({ src, ariaLabel }: { src: string; ariaLabel: string }) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  const [inView, setInView] = useState(typeof IntersectionObserver === 'undefined');
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || inView || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '200px' },
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [inView]);
+
+  return (
+    <video
+      ref={ref}
+      src={src}
+      preload={inView ? 'metadata' : 'none'}
+      muted
+      playsInline
+      aria-label={ariaLabel}
+    />
+  );
+}
+
 export function GalleryPanel({
   gallery,
   uploadedAssets = [],
@@ -276,7 +308,7 @@ export function GalleryPanel({
       type="button"
       className={styles.chip}
       data-active={filter === value}
-      onClick={() => setFilter(value)}
+      onClick={() => { setFilter(value); setLimit(24); }}
     >
       {icon}
       {label}
@@ -457,7 +489,7 @@ export function GalleryPanel({
                     }}
                   >
                     {isVideo ? (
-                      <video src={assetUrl(asset)} preload="metadata" muted playsInline aria-label={asset.filename || '视频'} />
+                      <LazyVideoTile src={assetUrl(asset)} ariaLabel={asset.filename || '视频'} />
                     ) : isAudio ? (
                       <span className={styles.tileJson}>
                         <Music size={26} strokeWidth={1.6} aria-hidden />

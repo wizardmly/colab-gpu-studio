@@ -924,3 +924,36 @@ test('WorkflowsPanel renders guided ComfyUI importer wizard and CreatePanel hono
   assert.match(createHtml, /Wan 2\.1 自定义工作流/);
   assert.match(createHtml, /aria-current="page"[^>]*>[\s\S]*视频生成[\s\S]*1 个可用模型/);
 });
+
+test('App resets idempotencyKey safely, CreatePanel uses functional params updater, and GalleryPanel lazy-loads videos', async () => {
+  const appSource = readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSource, /useEffect\(\(\)\s*=>\s*\{\s*idempotencyKey\.current\s*=\s*'';\s*\},\s*\[projectId,\s*workflowId,\s*runtime,\s*batchCount,\s*params,\s*runtimeChoice\]\)/);
+  assert.match(appSource, /if\s*\(code\s*!==\s*'NETWORK_TIMEOUT'\)\s*idempotencyKey\.current\s*=\s*''/);
+  assert.match(appSource, /document\.hidden/);
+  assert.match(appSource, /loading === 'schema'/);
+  assert.match(appSource, /setViewer\(null\);\s*setAgainJob\(job\)/);
+
+  const createSource = readFileSync('src/pages/CreatePage.tsx', 'utf8');
+  assert.match(createSource, /const patch = \(next: Record<string, unknown>\) => setParams\(\(curr\) => \(\{ \.\.\.curr, \.\.\.next \}\)\)/);
+  assert.match(createSource, /workflowIdRef\.current !== originWorkflowId/);
+
+  const gallerySource = readFileSync('src/pages/GalleryPage.tsx', 'utf8');
+  assert.match(gallerySource, /function LazyVideoTile/);
+  assert.match(gallerySource, /IntersectionObserver/);
+  assert.match(gallerySource, /setFilter\(value\);\s*setLimit\(24\)/);
+
+  const React = requireFromWeb('react');
+  const { renderToStaticMarkup } = requireFromWeb('react-dom/server');
+  const { GalleryPanel } = await loadSsrExports(
+    `export { GalleryPanel } from './src/pages/GalleryPage.tsx';`,
+    'gallery-lazy-video-ssr-entry.ts',
+  );
+  const noop = () => {};
+  const html = renderToStaticMarkup(React.createElement(GalleryPanel, {
+    gallery: [{ id: 'vid-1', project_id: 'proj-1', mime: 'video/mp4', filename: 'clip.mp4', source_job_id: 'job-1' }],
+    onFavorite: noop,
+    onDelete: noop,
+    onOpen: noop,
+  }));
+  assert.match(html, /<video[^>]+src="\/api\/assets\/vid-1\/download"[^>]+preload="metadata"/);
+});

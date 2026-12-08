@@ -177,5 +177,9 @@ test('createGpuBatch accepts the v0.2 retain mode and envelopes are unwrapped', 
   assert.deepEqual(result, { ok: true });
   const request = lastRequest();
   assert.equal(header(request, 'Idempotency-Key'), 'batch-1');
-  assert.deepEqual(JSON.parse(request.init.body), { jobs: [], mode: 'retain', idle_seconds: 300 });
+  assert.deepEqual(JSON.parse(request.init.body), { jobs: [], mode: 'retain', idle_seconds: 900 });
+
+  requests.length = 0;
+  await api.createGpuBatch([], 'retain', 2400, 'batch-2');
+  assert.deepEqual(JSON.parse(lastRequest().init.body), { jobs: [], mode: 'retain', idle_seconds: 1800 });
 });

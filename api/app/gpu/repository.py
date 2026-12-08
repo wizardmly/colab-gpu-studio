@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
 import uuid
+import weakref
 from collections.abc import Mapping
 
 from sqlalchemy import String, UniqueConstraint, inspect, select, text, update
@@ -138,7 +140,29 @@ for _kind, _model in _GPU_MODELS.items():
     db_module.MODELS.setdefault("gpu_" + _kind, _model)
 
 
+_SCHEMA_LOCK = threading.Lock()
+_ENSURED_ENGINES: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
+
+
 def ensure_schema(store: Store) -> None:
+    if _ENSURED_ENGINES.get(store.engine):
+        return
+    with _SCHEMA_LOCK:
+        if _ENSURED_ENGINES.get(store.engine):
+            return
+        lock_path = store._sqlite_dispatch_lock_path()
+        if lock_path is not None:
+            from app.filelocks import file_lock
+
+            schema_lock = lock_path.with_name(lock_path.name.replace(".dispatch.lock", ".schema.lock"))
+            with schema_lock.open("a+") as handle, file_lock(handle):
+                _ensure_schema_once(store)
+        else:
+            _ensure_schema_once(store)
+        _ENSURED_ENGINES[store.engine] = True
+
+
+def _ensure_schema_once(store: Store) -> None:
     for attempt in range(6):
         try:
             with store.db_lock():
@@ -362,43 +386,65 @@ class Repository:
 
     def update(self, kind, id, patch, owner_id=None):
         model = self._model(kind)
-        with self.store.db_lock(), self.store.Session.begin() as session:
-            stmt = select(model).where(model.id == id)
-            if owner_id is not None:
-                stmt = stmt.where(model.owner_id == owner_id)
-            row = session.scalar(stmt)
-            if row is None:
-                raise KeyError(id)
-            if kind == "workflows" and row.state == "published" and set(patch) - {"active"}:
-                raise ValueError("已发布workflow版本不可覆写")
-            changes = copy.deepcopy(dict(patch))
-            row.data = {**(row.data or {}), **changes}
-            for field in ("account_id", "instance_id", "current_job_id"):
-                if hasattr(model, field) and field in changes:
-                    setattr(row, field, changes[field])
-            if "state" in changes:
-                row.state = changes["state"]
-            if "project_id" in changes:
-                row.project_id = changes["project_id"]
-            if kind == "workflows":
-                if "workflow_key" in changes:
-                    if not isinstance(changes["workflow_key"], str) or not changes["workflow_key"]:
-                        raise ValueError("workflow_key格式无效")
-                    row.workflow_key = changes["workflow_key"]
-                if "workflow_version" in changes:
-                    value = changes["workflow_version"]
-                    if not (
-                        (isinstance(value, int) and not isinstance(value, bool) and value > 0)
-                        or (isinstance(value, str) and value)
-                    ):
-                        raise ValueError("workflow_version格式无效")
-                    row.workflow_version = str(value)
-            row.version += 1
-            row.updated_at = utcnow()
-            if kind=='jobs' and row.data.get('batch_id'):
-                self._refresh_batch(session,row.data['batch_id'],row.owner_id)
-            session.flush()
-            return self._row(row)
+        changes = copy.deepcopy(dict(patch))
+
+        class _VersionConflict(Exception):
+            pass
+
+        for attempt in range(8):
+            try:
+                with self.store.db_lock(), self.store.Session.begin() as session:
+                    stmt = select(model).where(model.id == id)
+                    if owner_id is not None:
+                        stmt = stmt.where(model.owner_id == owner_id)
+                    row = session.scalar(stmt)
+                    if row is None:
+                        raise KeyError(id)
+                    if kind == "workflows" and row.state == "published" and set(changes) - {"active"}:
+                        raise ValueError("已发布workflow版本不可覆写")
+                    expected_version = row.version
+                    merged_data = {**(row.data or {}), **changes}
+                    values: dict = {
+                        "data": merged_data,
+                        "version": expected_version + 1,
+                        "updated_at": utcnow(),
+                    }
+                    for field in ("account_id", "instance_id", "current_job_id"):
+                        if hasattr(model, field) and field in changes:
+                            values[field] = changes[field]
+                    if "state" in changes:
+                        values["state"] = changes["state"]
+                    if "project_id" in changes:
+                        values["project_id"] = changes["project_id"]
+                    if kind == "workflows":
+                        if "workflow_key" in changes:
+                            if not isinstance(changes["workflow_key"], str) or not changes["workflow_key"]:
+                                raise ValueError("workflow_key格式无效")
+                            values["workflow_key"] = changes["workflow_key"]
+                        if "workflow_version" in changes:
+                            value = changes["workflow_version"]
+                            if not (
+                                (isinstance(value, int) and not isinstance(value, bool) and value > 0)
+                                or (isinstance(value, str) and value)
+                            ):
+                                raise ValueError("workflow_version格式无效")
+                            values["workflow_version"] = str(value)
+                    res = session.execute(
+                        update(model)
+                        .where(model.id == row.id, model.version == expected_version)
+                        .values(**values)
+                    )
+                    if res.rowcount != 1:
+                        raise _VersionConflict
+                    session.expire_all()
+                    if kind == "jobs" and merged_data.get("batch_id"):
+                        self._refresh_batch(session, merged_data["batch_id"], row.owner_id)
+                    fresh = session.scalar(select(model).where(model.id == row.id))
+                    return self._row(fresh)
+            except (_VersionConflict, OperationalError):
+                if attempt == 7:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
 
     def create_job(self, owner_id, body, idempotency_key, *, admitted=None):
         raw = copy.deepcopy(dict(body))
@@ -1422,9 +1468,14 @@ class Repository:
             if any(row.data.get("owner_job_id") == job_id and row.state != "deleted" for row in leases):
                 return None
             data = copy.deepcopy(job.data)
-            account_id = job.account_id or data.get("account_id")
-            if account_id is not None:
-                data["account_id"] = account_id
+            policy = data.get("execution_policy")
+            # Preserve an explicit user-pinned account, but clear any auto-selected
+            # account so subsequent retries can fail over across the owner's pool.
+            explicit_account = data.get("requested_account_id") or (
+                policy.get("account_id") if isinstance(policy, Mapping) else None
+            )
+            account_id = explicit_account or None
+            data["account_id"] = account_id
             keys = data.get("attempt_retry_keys") or []
             history = data.get("attempt_history") or []
             history.append(

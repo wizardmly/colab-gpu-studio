@@ -86,6 +86,8 @@ MODELS.update(
 def _sqlite_wal(connection, _record) -> None:
     """WAL 让读不挡写，多个后台循环并发时少很多锁冲突。"""
     connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("PRAGMA busy_timeout=30000")
 
 
 class Store:

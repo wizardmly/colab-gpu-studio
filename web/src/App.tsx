@@ -450,9 +450,16 @@ export default function App() {
   }, [loggedIn, loginRefresh]);
 
   useEffect(() => {
+    idempotencyKey.current = '';
+  }, [projectId, workflowId, runtime, batchCount, params, runtimeChoice]);
+
+  useEffect(() => {
     if (!loggedIn) return;
     let alive = true;
+    let inFlight = false;
     const refreshResources = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const [accountResult, instanceResult] = await Promise.all([
           apiFetch<unknown>('/api/gpu/accounts'),
@@ -466,12 +473,26 @@ export default function App() {
         setResourceError('');
       } catch (cause) {
         if (alive) setResourceError(`账号/实例：${apiMessage(cause)}`);
+      } finally {
+        inFlight = false;
       }
     };
     resourceRefresh.current = () => void refreshResources();
     void refreshResources();
-    const timer = window.setInterval(() => void refreshResources(), 5000);
-    return () => { alive = false; resourceRefresh.current = null; window.clearInterval(timer); };
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refreshResources();
+    }, 5000);
+    const onVisibility = () => {
+      if (!document.hidden) void refreshResources();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      alive = false;
+      resourceRefresh.current = null;
+      window.clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [loggedIn]);
 
   useEffect(() => {
@@ -522,7 +543,10 @@ export default function App() {
   useEffect(() => {
     if (!projectId || !loggedIn) return;
     let alive = true;
+    let inFlight = false;
     const refresh = async () => {
+      if (inFlight) return;
+      inFlight = true;
       const seq = ++jobSequence.current;
       setRefreshingJobs(true);
       try {
@@ -533,14 +557,23 @@ export default function App() {
       } catch (cause) {
         if (alive && seq === jobSequence.current) setJobError(apiMessage(cause));
       } finally {
+        inFlight = false;
         if (alive && seq === jobSequence.current) setRefreshingJobs(false);
       }
     };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 4000);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void refresh();
+    }, 4000);
+    const onVisibility = () => {
+      if (!document.hidden) void refresh();
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
     return () => {
       alive = false;
       window.clearInterval(timer);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
       ++jobSequence.current;
     };
   }, [projectId, loggedIn]);
@@ -676,7 +709,7 @@ export default function App() {
   }
 
   async function submitJob() {
-    if (submitting.current || !projectId || !modelId || !workflowId || !activeWorkflow) return;
+    if (submitting.current || loading === 'schema' || !projectId || !modelId || !workflowId || !activeWorkflow) return;
     if (runtimeError) {
       setError(runtimeError);
       return;
@@ -754,6 +787,7 @@ export default function App() {
       resourceRefresh.current?.();
     } catch (cause) {
       const code = cause instanceof ApiError ? cause.code : '';
+      if (code !== 'NETWORK_TIMEOUT') idempotencyKey.current = '';
       if (code === 'INSTANCE_UNAVAILABLE' || code === 'INSTANCE_NOT_FOUND') {
         const decision = resolveInstanceSubmission(runtimeChoice, instances);
         setRuntimeChoice({ ...runtimeChoice, accountId: decision.accountId || runtimeChoice.accountId, instanceId: null });
@@ -808,7 +842,9 @@ export default function App() {
       return;
     }
     try {
-      setAgainJob(await getGpuJob(sourceJobId));
+      const job = await getGpuJob(sourceJobId);
+      setViewer(null);
+      setAgainJob(job);
     } catch (cause) {
       setError(`再次生成：${apiMessage(cause)}`);
     }
@@ -1328,7 +1364,7 @@ export default function App() {
             onCancelRetain={(job) => void cancelRetainJob(job)}
             onArchive={archiveJob}
             onRelease={releaseJobInstance}
-            onInstance={(job) => { const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || '')); if (instance) { const id = instanceIdOf(instance); setRuntimeChoice({ accountId: instance.account_id || null, instanceId: id, lifecycle: runtimeChoice.lifecycle, retainIdleMinutes: runtimeChoice.retainIdleMinutes }); openSettings('resources'); } }}
+            onInstance={(job) => { const instance = instances.find((item) => instanceIdOf(item) === String(job.instance_id || '')); if (instance) { const id = instanceIdOf(instance); setRuntimeChoice((curr) => ({ ...curr, accountId: instance.account_id || null, instanceId: id, lifecycle: curr.lifecycle, retainIdleMinutes: curr.retainIdleMinutes })); openSettings('resources'); } }}
           />
         )}
 

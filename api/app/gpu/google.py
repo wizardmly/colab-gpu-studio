@@ -395,67 +395,80 @@ class GoogleService:
             result["message"] = "Google权限不足，请重新授权"
         return result
 
-    def access_token(self, purpose: str) -> str:
+    def access_token(self, purpose: str, *, min_ttl_seconds: int = 60) -> str:
         if purpose not in _PURPOSES:
             raise ValueError("Google OAuth purpose无效")
-        credential = self._credential(purpose, account_id=self.account_id)
-        if not credential:
-            service = "Colab" if purpose == "colab" else "Drive"
-            raise GoogleOAuthError(f"当前 Google 账号缺少 {service} 授权，请检查任务绑定的账号")
-        if not self._scope_sufficient(purpose, credential.get("scope")):
-            raise GoogleOAuthError("Google OAuth权限不足，请重新授权")
-        try:
-            access = decrypt_secret(credential["encrypted_access_token"])
-            refresh = decrypt_secret(credential["encrypted_refresh_token"])
-        except (KeyError, ValueError) as exc:
-            raise GoogleOAuthError("Google OAuth凭证不可用") from exc
-        if float(credential.get("expires_at", 0)) > self.clock() + 60:
-            return access
-        cred_client_id = str(credential.get("client_id", "")).strip()
-        if cred_client_id and credential.get("encrypted_client_secret"):
+        ttl = max(60, int(min_ttl_seconds))
+
+        def load_credential():
+            cred = self._credential(purpose, account_id=self.account_id)
+            if not cred:
+                service = "Colab" if purpose == "colab" else "Drive"
+                raise GoogleOAuthError(f"当前 Google 账号缺少 {service} 授权，请检查任务绑定的账号")
+            if not self._scope_sufficient(purpose, cred.get("scope")):
+                raise GoogleOAuthError("Google OAuth权限不足，请重新授权")
             try:
-                client_id = cred_client_id
-                client_secret = decrypt_secret(credential["encrypted_client_secret"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise GoogleConfigurationError("Google OAuth配置不可用") from exc
-        else:
-            client_id, client_secret, _redirect = self._config()
-        try:
-            response = self.client.post(
-                TOKEN_URL,
-                data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh,
-                    "grant_type": "refresh_token",
+                acc = decrypt_secret(cred["encrypted_access_token"])
+                ref = decrypt_secret(cred["encrypted_refresh_token"])
+            except (KeyError, ValueError) as exc:
+                raise GoogleOAuthError("Google OAuth凭证不可用") from exc
+            return cred, acc, ref
+
+        credential, access, refresh = load_credential()
+        if float(credential.get("expires_at", 0)) > self.clock() + ttl:
+            return access
+        lock_key = f"{self.owner_id}:{purpose}:{credential.get('id') or self.account_id or ''}"
+        with _REFRESH_FALLBACK_GUARD:
+            lock = _REFRESH_FALLBACK_LOCKS.setdefault(lock_key, threading.Lock())
+        with lock:
+            credential, access, refresh = load_credential()
+            if float(credential.get("expires_at", 0)) > self.clock() + ttl:
+                return access
+            cred_client_id = str(credential.get("client_id", "")).strip()
+            if cred_client_id and credential.get("encrypted_client_secret"):
+                try:
+                    client_id = cred_client_id
+                    client_secret = decrypt_secret(credential["encrypted_client_secret"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise GoogleConfigurationError("Google OAuth配置不可用") from exc
+            else:
+                client_id, client_secret, _redirect = self._config()
+            try:
+                response = self.client.post(
+                    TOKEN_URL,
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh,
+                        "grant_type": "refresh_token",
+                    },
+                )
+            except httpx.HTTPError as exc:
+                raise GoogleOAuthError("Google OAuth刷新失败") from exc
+            if response.status_code < 200 or response.status_code >= 300:
+                raise GoogleOAuthError("Google OAuth刷新失败")
+            try:
+                payload = response.json()
+                new_access = payload.get("access_token")
+                expires_in = int(payload.get("expires_in", 3600))
+                if not isinstance(new_access, str) or not new_access:
+                    raise ValueError
+            except (ValueError, TypeError, AttributeError):
+                raise GoogleOAuthError("Google OAuth刷新响应无效")
+            new_refresh = payload.get("refresh_token")
+            self._update(
+                "credentials",
+                credential["id"],
+                {
+                    "encrypted_access_token": encrypt_secret(new_access),
+                    "encrypted_refresh_token": encrypt_secret(new_refresh)
+                    if new_refresh
+                    else credential["encrypted_refresh_token"],
+                    "expires_at": self.clock() + max(0, expires_in - 60),
                 },
+                self.owner_id,
             )
-        except httpx.HTTPError as exc:
-            raise GoogleOAuthError("Google OAuth刷新失败") from exc
-        if response.status_code < 200 or response.status_code >= 300:
-            raise GoogleOAuthError("Google OAuth刷新失败")
-        try:
-            payload = response.json()
-            new_access = payload.get("access_token")
-            expires_in = int(payload.get("expires_in", 3600))
-            if not isinstance(new_access, str) or not new_access:
-                raise ValueError
-        except (ValueError, TypeError, AttributeError):
-            raise GoogleOAuthError("Google OAuth刷新响应无效")
-        new_refresh = payload.get("refresh_token")
-        self._update(
-            "credentials",
-            credential["id"],
-            {
-                "encrypted_access_token": encrypt_secret(new_access),
-                "encrypted_refresh_token": encrypt_secret(new_refresh)
-                if new_refresh
-                else credential["encrypted_refresh_token"],
-                "expires_at": self.clock() + max(0, expires_in - 60),
-            },
-            self.owner_id,
-        )
-        return new_access
+            return new_access
 
     def _credential_client_id(self, row: dict) -> str:
         explicit = str(row.get("client_id") or "").strip()

@@ -275,10 +275,14 @@ class DriveStorage:
         """
         if self._owner_folder_id is None:
             self._owner_folder_id = self._folder(self.owner_id, self._root_folder())
+        try:
+            token = self.google.access_token("drive", min_ttl_seconds=1800)
+        except TypeError:
+            token = self.google.access_token("drive")
         return {
             "folder_id": self._folder("models", self._owner_folder_id),
             "runtime_folder_id": self._folder("runtime-cache", self._owner_folder_id),
-            "access_token": self.google.access_token("drive"),
+            "access_token": token,
         }
 
     def _list_folder_files(self, folder_id: str, *, page_size: int = 200) -> list[dict]:

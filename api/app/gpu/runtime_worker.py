@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 MAX_OUTPUT_BYTES = 100 * 1024 * 1024
@@ -925,6 +925,7 @@ def _pip_install(comfy: Path, timeout: float) -> None:
         cwd=comfy,
         timeout=timeout,
     )
+    importlib.invalidate_caches()
     _log(f"ComfyUI 运行依赖安装完成（{installer}）")
 
 
@@ -964,11 +965,22 @@ def _unpack_env(
         tar.extractall(stage, filter="data")
     if env_pool_dir is not None and env_key:
         _env_pool_save(env_pool_dir, env_key, stage)
+    staged_site = stage / "site"
+    installed_names = (
+        sorted(e.name for e in staged_site.iterdir() if not _is_system_gpu_entry(e.name))
+        if staged_site.is_dir()
+        else []
+    )
+    if env_pool_dir is not None:
+        prev_installed = _env_pool_active_state(env_pool_dir).get("installed") or []
+        next_set = set(installed_names)
+        for old_name in prev_installed:
+            if old_name not in next_set and not _is_system_gpu_entry(old_name):
+                _remove(site / old_name)
     removed = json.loads((stage / "env.json").read_text())["removed"]
     for name in removed:
         if not _is_system_gpu_entry(name):
             _remove(site / name)
-    staged_site = stage / "site"
     if staged_site.is_dir():
         for entry in staged_site.iterdir():
             if _is_system_gpu_entry(entry.name):
@@ -977,8 +989,9 @@ def _unpack_env(
             shutil.move(str(entry), str(site / entry.name))
     shutil.move(str(stage / "ComfyUI"), str(root / "ComfyUI"))
     shutil.rmtree(stage, ignore_errors=True)
+    importlib.invalidate_caches()
     if env_pool_dir is not None and env_key:
-        _env_pool_set_active(env_pool_dir, env_key)
+        _env_pool_set_active(env_pool_dir, env_key, installed=installed_names)
 
 
 def _remove(path: Path) -> None:
@@ -990,14 +1003,16 @@ def _remove(path: Path) -> None:
 
 WARM_VERSION = 1
 WARM_POOL_MAX_ENTRIES = 3
-ENV_POOL_MAX_ENTRIES = 3
+ENV_POOL_MAX_ENTRIES = 4
 ENV_POOL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
+MODEL_CACHE_MAX_BYTES = 70 * 1024 * 1024 * 1024
+MODEL_CACHE_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
 _ENV_POOL_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 _WARM_LEFTOVERS = ("input", "output", "temp", "models/loras/user")
 
 
-def _link_or_copy_tree(src: Path, dst: Path) -> None:
-    """Clone a directory tree cleanly via hardlinks (with copy fallback across devices)."""
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Copy a directory tree with independent inodes so live mutations never corrupt pool snapshots."""
     if dst.exists() or dst.is_symlink():
         _remove(dst)
     dst.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1018,24 +1033,33 @@ def _link_or_copy_tree(src: Path, dst: Path) -> None:
             if s_file.is_symlink():
                 os.symlink(os.readlink(s_file), d_file)
             else:
-                _link_or_copy(s_file, d_file)
+                shutil.copy2(s_file, d_file)
 
 
-def _env_pool_active_key(env_pool: Path) -> str | None:
+def _env_pool_active_state(env_pool: Path) -> dict[str, Any]:
     try:
         state = json.loads((env_pool / "active.json").read_text("utf-8"))
     except (OSError, ValueError, TypeError):
-        return None
-    key = state.get("key") if isinstance(state, dict) else None
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _env_pool_active_key(env_pool: Path) -> str | None:
+    key = _env_pool_active_state(env_pool).get("key")
     return key if isinstance(key, str) and _ENV_POOL_KEY_RE.fullmatch(key) else None
 
 
-def _env_pool_set_active(env_pool: Path, key: str) -> None:
+def _env_pool_set_active(
+    env_pool: Path, key: str, *, installed: list[str] | None = None
+) -> None:
     if not _ENV_POOL_KEY_RE.fullmatch(key):
         return
     try:
         env_pool.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _atomic_json(env_pool / "active.json", {"key": key, "updated_at": time.time()})
+        payload: dict[str, Any] = {"key": key, "updated_at": time.time()}
+        if installed is not None:
+            payload["installed"] = [str(name) for name in installed]
+        _atomic_json(env_pool / "active.json", payload)
     except OSError:
         pass
 
@@ -1100,9 +1124,9 @@ def _env_pool_save(env_pool: Path, key: str, stage: Path) -> bool:
         tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not (stage / "ComfyUI").is_dir() or not (stage / "env.json").is_file():
             return False
-        _link_or_copy_tree(stage / "ComfyUI", tmp / "ComfyUI")
+        _copy_tree(stage / "ComfyUI", tmp / "ComfyUI")
         if (stage / "site").is_dir():
-            _link_or_copy_tree(stage / "site", tmp / "site")
+            _copy_tree(stage / "site", tmp / "site")
         shutil.copy2(stage / "env.json", tmp / "env.json")
         _atomic_json(tmp / "ready.ok", {"key": key, "used_at": time.time()})
         dest = env_pool / key
@@ -1117,38 +1141,54 @@ def _env_pool_save(env_pool: Path, key: str, stage: Path) -> bool:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _apply_env_site_dir(env_dir: Path, site: Path) -> None:
+def _apply_env_site_dir(
+    env_dir: Path, site: Path, *, prev_installed: list[str] | None = None
+) -> list[str]:
+    staged_site = env_dir / "site"
+    next_installed = (
+        sorted(e.name for e in staged_site.iterdir() if not _is_system_gpu_entry(e.name))
+        if staged_site.is_dir()
+        else []
+    )
+    next_set = set(next_installed)
+    for old_name in prev_installed or []:
+        if old_name not in next_set and not _is_system_gpu_entry(old_name):
+            _remove(site / old_name)
     meta = json.loads((env_dir / "env.json").read_text("utf-8"))
     for name in meta.get("removed") or []:
         if not _is_system_gpu_entry(name):
             _remove(site / name)
-    staged_site = env_dir / "site"
     if staged_site.is_dir():
         for entry in staged_site.iterdir():
             if _is_system_gpu_entry(entry.name):
                 continue
             dst = site / entry.name
             if entry.is_dir() and not entry.is_symlink():
-                _link_or_copy_tree(entry, dst)
+                _copy_tree(entry, dst)
             elif entry.is_symlink():
                 _remove(dst)
                 os.symlink(os.readlink(entry), dst)
             else:
-                _link_or_copy(entry, dst)
+                _remove(dst)
+                shutil.copy2(entry, dst)
+    importlib.invalidate_caches()
+    return next_installed
 
 
 def _activate_env_site(env_pool: Path, key: str, site: Path) -> bool:
     if not _env_pool_has(env_pool, key):
         return False
     env_dir = env_pool / key
-    if _env_pool_active_key(env_pool) == key:
+    active_state = _env_pool_active_state(env_pool)
+    if active_state.get("key") == key:
         _env_pool_touch(env_dir, key)
         return True
+    prev_installed = active_state.get("installed") if isinstance(active_state.get("installed"), list) else None
     try:
-        _apply_env_site_dir(env_dir, site)
+        installed_names = _apply_env_site_dir(env_dir, site, prev_installed=prev_installed)
     except (OSError, ValueError):
         return False
-    _env_pool_set_active(env_pool, key)
+    _env_pool_set_active(env_pool, key, installed=installed_names)
     _env_pool_touch(env_dir, key)
     _log(f"切换本机多工作流 Python 依赖环境 {key}")
     return True
@@ -1161,7 +1201,7 @@ def _env_pool_restore(
         return False
     comfy = root / "ComfyUI"
     try:
-        _link_or_copy_tree(env_pool / key / "ComfyUI", comfy)
+        _copy_tree(env_pool / key / "ComfyUI", comfy)
         if not _activate_env_site(env_pool, key, site):
             shutil.rmtree(comfy, ignore_errors=True)
             return False
@@ -1217,6 +1257,7 @@ def _warm_pool_evict(warm_pool: Path, keep_fp: str | None = None) -> None:
             other_kept += 1
             continue
         shutil.rmtree(path, ignore_errors=True)
+    _pool_evict(warm_pool.parent / ".model-cache")
 
 
 def _warm_take(
@@ -1397,7 +1438,14 @@ def _restore_env(
     _verify_checkout(comfy, commit)
     _pip_install(comfy, timeout)
     _install_custom_nodes(comfy, custom_nodes or [], timeout)
+    importlib.invalidate_caches()
     record.update(source="install", seconds=round(time.time() - started, 1))
+    if not build:
+        try:
+            (env_pool / "active.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        record.pop("key", None)
     if build and cache is not None and key:
         try:
             archive = root / "env.tar.gz"
@@ -1422,6 +1470,62 @@ def _link_or_copy(source: Path, destination: Path) -> None:
         shutil.copy2(source, destination)
 
 
+def _pool_evict(pool: Path | None, *, keep_shas: set[str] | None = None) -> None:
+    """Reclaim orphaned weights (and overflow blobs) so .model-cache stays under disk budget."""
+    if pool is None or not pool.is_dir():
+        return
+    keep = {s.lower() for s in (keep_shas or ())}
+    entries: list[tuple[int, float, int, Path, Path]] = []
+    total_bytes = 0
+    for blob in pool.iterdir():
+        name = blob.name
+        if not SHA256.fullmatch(name) or not blob.is_file() or blob.is_symlink():
+            continue
+        marker = pool / f"{name}.ok"
+        try:
+            st = blob.stat()
+        except OSError:
+            continue
+        total_bytes += st.st_size
+        saved_at = st.st_mtime
+        if marker.is_file():
+            try:
+                saved_at = float(json.loads(marker.read_text("utf-8")).get("saved_at", saved_at))
+            except (OSError, ValueError, TypeError):
+                pass
+        entries.append((st.st_nlink, saved_at, st.st_size, blob, marker))
+
+    def free_bytes() -> int:
+        try:
+            return shutil.disk_usage(pool).free
+        except OSError:
+            return MODEL_CACHE_MIN_FREE_BYTES
+
+    def drop(blob: Path, marker: Path, sz: int) -> None:
+        nonlocal total_bytes
+        blob.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        total_bytes = max(0, total_bytes - sz)
+
+    # First pass: reclaim unreferenced orphaned weights (nlink <= 1) whenever over cap or low free space.
+    # Second pass: if still over hard limits, evict oldest entries (even if linked into a warm slot).
+    for unreferenced_only in (True, False):
+        if total_bytes <= MODEL_CACHE_MAX_BYTES and free_bytes() >= MODEL_CACHE_MIN_FREE_BYTES:
+            break
+        candidates = [
+            item
+            for item in entries
+            if item[3].exists()
+            and item[3].name not in keep
+            and (not unreferenced_only or item[0] <= 1)
+        ]
+        candidates.sort(key=lambda item: item[1])
+        for _nlink, _saved_at, sz, blob, marker in candidates:
+            if total_bytes <= MODEL_CACHE_MAX_BYTES and free_bytes() >= MODEL_CACHE_MIN_FREE_BYTES:
+                break
+            drop(blob, marker, sz)
+
+
 def _pool_lookup(pool: Path | None, sha256: str, size: int | None) -> Path | None:
     if pool is None or not isinstance(sha256, str) or not SHA256.fullmatch(sha256):
         return None
@@ -1430,8 +1534,13 @@ def _pool_lookup(pool: Path | None, sha256: str, size: int | None) -> Path | Non
     candidate = pool / digest_name
     if not marker.is_file() or not candidate.is_file() or candidate.is_symlink():
         return None
-    if size is not None and candidate.stat().st_size != size:
+    actual_size = candidate.stat().st_size
+    if size is not None and actual_size != size:
         return None
+    try:
+        _atomic_json(marker, {"sha256": digest_name, "size": actual_size, "saved_at": time.time()})
+    except OSError:
+        pass
     return candidate
 
 
@@ -1455,6 +1564,7 @@ def _pool_store(pool: Path | None, sha256: str, source: Path) -> None:
             _atomic_json(marker, {"sha256": digest_name, "size": candidate.stat().st_size, "saved_at": time.time()})
         finally:
             tmp.unlink(missing_ok=True)
+        _pool_evict(pool, keep_shas={digest_name})
     except OSError:
         pass  # local SSD pool is a best-effort acceleration
 
@@ -1587,7 +1697,10 @@ class DriveCache:
             if parsed.query:
                 target_path = f"{target_path}?{parsed.query}"
             conn_key = (host, parsed.port or 443)
-            req_headers = {"Authorization": "Bearer " + self._token, "Connection": "keep-alive"}
+            req_headers = {"Connection": "keep-alive"}
+            # Never send OAuth Bearer tokens to googleusercontent redirect targets.
+            if host == "www.googleapis.com":
+                req_headers["Authorization"] = "Bearer " + self._token
             req_headers.update(headers or {})
             conn = None
             resp = None
@@ -1603,6 +1716,7 @@ class DriveCache:
                     http.client.CannotSendRequest,
                     BrokenPipeError,
                     ConnectionResetError,
+                    ssl.SSLError,
                 ):
                     try:
                         conn.close()
@@ -1619,10 +1733,14 @@ class DriveCache:
             assert conn is not None and resp is not None
             if resp.status in {301, 302, 303, 307}:
                 location = resp.getheader("Location")
+                status_code = resp.status
                 self._finish_control_response(conn, resp, conn_key)
                 if not location:
                     raise HTTPError(url, resp.status, resp.reason, resp.headers, None)
-                url = location  # Drive may hand media downloads to a googleusercontent host
+                if status_code == 303:
+                    method = "GET"
+                    body = None
+                url = urljoin(url, location)  # Drive may hand media downloads to a googleusercontent host
                 continue
             if resp.status >= 300:
                 self._finish_control_response(conn, resp, conn_key)
@@ -1714,7 +1832,7 @@ class DriveCache:
             except HTTPError as exc:
                 if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= retries:
                     raise
-            except (URLError, OSError, TimeoutError):
+            except (URLError, OSError, TimeoutError, http.client.HTTPException):
                 if attempt + 1 >= retries:
                     raise
             time.sleep(min(8, 2**attempt))
@@ -1754,7 +1872,7 @@ class DriveCache:
             except HTTPError as exc:
                 if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
                     raise
-            except (URLError, OSError, TimeoutError):
+            except (URLError, OSError, TimeoutError, http.client.HTTPException):
                 if attempt + 1 >= DRIVE_FETCH_RETRIES:
                     raise
             time.sleep(min(8, 2**attempt))
@@ -1776,31 +1894,49 @@ class DriveCache:
         started = time.monotonic()
         md5 = hashlib.md5(usedforsecurity=False) if expected_md5 else None
         sha = hashlib.sha256() if expected_sha256 is not None else None
-        with self._open_with_retry("GET", url, headers={"Range": f"bytes=0-{first_end}"}, timeout=180) as first_resp:
-            status = getattr(first_resp, "status", 200)
-            if status != 206:
-                # Server ignored Range header (e.g. small/mock endpoint): consume full 200 stream cleanly.
-                written = 0
-                last_report = time.monotonic()
-                with temporary.open("wb") as out:
-                    for block in iter(lambda: first_resp.read(8 * 1024 * 1024), b""):
-                        out.write(block)
-                        if md5 is not None:
-                            md5.update(block)
-                        if sha is not None:
-                            sha.update(block)
-                        written += len(block)
-                        if time.monotonic() - last_report >= 10:
-                            _log(f"Drive 内网恢复 {name}，{written}/{total_size} 字节")
-                            last_report = time.monotonic()
-                return written, (md5.hexdigest() if md5 else None), (sha.hexdigest() if sha else None)
-            first_chunks: list[bytes] = []
+        first_chunks: list[bytes] = []
+        first_len = 0
+        for probe_attempt in range(DRIVE_FETCH_RETRIES):
+            md5 = hashlib.md5(usedforsecurity=False) if expected_md5 else None
+            sha = hashlib.sha256() if expected_sha256 is not None else None
+            first_chunks = []
             first_len = 0
-            for block in iter(lambda: first_resp.read(4 * 1024 * 1024), b""):
-                first_chunks.append(block)
-                first_len += len(block)
-            if first_len != expected_first:
-                raise WorkerError(f"drive range probe returned {first_len}/{expected_first} bytes")
+            try:
+                with self._open("GET", url, headers={"Range": f"bytes=0-{first_end}"}, timeout=180) as first_resp:
+                    status = getattr(first_resp, "status", 200)
+                    if status != 206:
+                        # Server ignored Range header (e.g. small/mock endpoint): consume full 200 stream cleanly.
+                        written = 0
+                        last_report = time.monotonic()
+                        with temporary.open("wb") as out:
+                            for block in iter(lambda: first_resp.read(8 * 1024 * 1024), b""):
+                                out.write(block)
+                                if md5 is not None:
+                                    md5.update(block)
+                                if sha is not None:
+                                    sha.update(block)
+                                written += len(block)
+                                if time.monotonic() - last_report >= 10:
+                                    _log(f"Drive 内网恢复 {name}，{written}/{total_size} 字节")
+                                    last_report = time.monotonic()
+                        return written, (md5.hexdigest() if md5 else None), (sha.hexdigest() if sha else None)
+                    for block in iter(lambda: first_resp.read(4 * 1024 * 1024), b""):
+                        if first_len + len(block) > expected_first:
+                            raise OSError(f"oversized range probe > {expected_first}")
+                        first_chunks.append(block)
+                        first_len += len(block)
+                if first_len != expected_first:
+                    raise OSError(f"drive range probe returned {first_len}/{expected_first} bytes")
+                break
+            except HTTPError as exc:
+                if exc.code not in DRIVE_RETRYABLE_CODES or probe_attempt + 1 >= DRIVE_FETCH_RETRIES:
+                    raise
+            except (URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+                if probe_attempt + 1 >= DRIVE_FETCH_RETRIES:
+                    if first_len and first_len != expected_first:
+                        raise WorkerError(f"drive range probe returned {first_len}/{expected_first} bytes") from exc
+                    raise
+            time.sleep(min(8, 2**probe_attempt))
 
         ranges = [
             (start, min(start + chunk_size - 1, total_size - 1))
@@ -1885,6 +2021,8 @@ class DriveCache:
                                 if getattr(response, "status", 200) != 206:
                                     raise OSError(f"expected 206 for range {start}-{end}")
                                 for block in iter(lambda: response.read(4 * 1024 * 1024), b""):
+                                    if chunk_written + len(block) > expected:
+                                        raise OSError(f"oversized range read > {expected}")
                                     write_at(start + chunk_written, block)
                                     if buf is not None:
                                         buf.append(block)
@@ -1906,7 +2044,7 @@ class DriveCache:
                         except HTTPError as exc:
                             if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_FETCH_RETRIES:
                                 raise
-                        except (URLError, OSError, TimeoutError):
+                        except (URLError, OSError, TimeoutError, http.client.HTTPException):
                             if attempt + 1 >= DRIVE_FETCH_RETRIES:
                                 raise
                         with progress_lock:
@@ -2070,15 +2208,17 @@ class DriveCache:
                         advanced = True
                         break
                     except HTTPError as exc:
-                        if exc.code == 308:  # chunk accepted, more expected
+                        if exc.code == 308:  # chunk accepted (or 0-byte 308 if Range absent)
                             rng = (exc.headers or {}).get("Range", "") if exc.headers else ""
                             match = _RANGE_END_RE.search(rng)
-                            offset = int(match.group(1)) + 1 if match else end + 1
-                            advanced = True
-                            break
-                        if exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_UPLOAD_RETRIES:
+                            if match:
+                                offset = int(match.group(1)) + 1
+                                advanced = True
+                                break
+                            # 308 with no Range means 0 bytes committed; fall through to backoff & retry.
+                        elif exc.code not in DRIVE_RETRYABLE_CODES or attempt + 1 >= DRIVE_UPLOAD_RETRIES:
                             raise
-                    except (URLError, OSError, TimeoutError):
+                    except (URLError, OSError, TimeoutError, http.client.HTTPException):
                         if attempt + 1 >= DRIVE_UPLOAD_RETRIES:
                             raise
                     time.sleep(min(16, 2 ** (attempt + 1)))
@@ -2093,7 +2233,7 @@ class DriveCache:
                             offset = committed
                             advanced = True
                             break
-                    except (HTTPError, URLError, OSError, TimeoutError):
+                    except (HTTPError, URLError, OSError, TimeoutError, http.client.HTTPException):
                         pass
                 if not advanced:
                     raise WorkerError(f"drive upload stalled at offset {offset}/{size}")
@@ -2468,17 +2608,40 @@ def _bump_dir_mtimes(root_dir: Path) -> None:
             pass
 
 
+def _terminate_process_tree(proc: Any, *, timeout: float = 10.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    pgid = None
+    if os.name == "posix" and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and hasattr(os, "killpg"):
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            pgid = None
+    try:
+        if pgid is not None and pgid > 0:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            if pgid is not None and pgid > 0:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            proc.kill()
+
+
 def _stop_prestarted(prestarted: dict[str, Any] | None) -> None:
     if not prestarted:
         return
-    proc = prestarted.get("process")
+    _terminate_process_tree(prestarted.get("process"), timeout=5.0)
     log_handle = prestarted.get("log")
-    if proc is not None and proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
     if log_handle is not None:
         try:
             log_handle.close()
@@ -2590,18 +2753,20 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
                 weights.append({"target": item["target"], "sha256": item["sha256"], "source": "warm", "seconds": 0.0})
             else:
                 missing.append(item)
-        if missing:
-            _log(f"复用已有环境和 {len(weights)} 个模型文件，补齐 {len(missing)} 个模型文件")
-            stages.start("restore_weights")
-            weights.extend(_restore_weights(
-                comfy, {**manifest, "weight_files": missing}, timeout, _drive_cache(payload), prep=False,
-                pool_dir=root.parent / ".model-cache",
-            ))
-        else:
-            stages.start("warm_reuse")
     else:
+        missing = []
         env, weights, prestarted = _restore_comfy(root, payload, manifest, commit, nodes, timeout, stages)
     try:
+        if env.get("source") == "warm":
+            if missing:
+                _log(f"复用已有环境和 {len(weights)} 个模型文件，补齐 {len(missing)} 个模型文件")
+                stages.start("restore_weights")
+                weights.extend(_restore_weights(
+                    comfy, {**manifest, "weight_files": missing}, timeout, _drive_cache(payload), prep=False,
+                    pool_dir=root.parent / ".model-cache",
+                ))
+            else:
+                stages.start("warm_reuse")
         try:
             if user_loras:
                 stages.start("restore_loras")
@@ -2721,12 +2886,7 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
                 return outputs
             raise WorkerError("Comfy execution timed out")
         finally:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+            _terminate_process_tree(process, timeout=10.0)
             log.close()
     finally:
         active_env_key = env.get("key") if isinstance(env, dict) else None

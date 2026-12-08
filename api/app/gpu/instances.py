@@ -832,6 +832,33 @@ class InstanceService:
                             instance_state=state,
                         )
                     self._set(job_row, j_data, state=job_row.state, session=session)
+            try:
+                has_leases_sync = sa_inspect(session.connection()).has_table(self._model("leases").__tablename__)
+            except (ValueError, Exception):
+                has_leases_sync = False
+            if has_leases_sync:
+                target_lease_id = data.get("lease_id") or getattr(instance, "lease_id", None)
+                for lease_row in self._rows(session, "leases", owner):
+                    if lease_row.state == "deleted":
+                        continue
+                    l_data = self._data(lease_row)
+                    if (
+                        lease_row.id != target_lease_id
+                        and l_data.get("instance_id") != id
+                        and getattr(lease_row, "instance_id", None) != id
+                    ):
+                        continue
+                    if mode in {"retain", "smart"}:
+                        l_data.update(
+                            idle_deadline_at=data.get("idle_deadline_at"),
+                            retention_mode=mode,
+                        )
+                    else:
+                        l_data.update(
+                            idle_deadline_at=None,
+                            retention_mode="save",
+                        )
+                    self._set(lease_row, l_data, state=lease_row.state, session=session)
             result = self.public(self._dict(instance))
             self._finish_operation(operation, result, session)
             self._emit(session, owner, instance.project_id, id, data.get("current_job_id"), state, "retention updated")

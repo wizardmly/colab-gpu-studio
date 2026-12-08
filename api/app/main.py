@@ -13,6 +13,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -142,6 +143,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="Colab GPU Studio", version=__version__, lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 router = APIRouter()
 _login_limits = {}
 
@@ -700,11 +702,34 @@ async def upload_asset(
     )
 
 
+def _asset_cache_headers(etag: str) -> dict[str, str]:
+    return {
+        "Cache-Control": "private, max-age=86400, immutable",
+        "ETag": etag,
+        "Vary": "Cookie, Authorization",
+    }
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    if_none_match = request.headers.get("if-none-match") or ""
+    return any(
+        tag.strip().removeprefix("W/").removeprefix("w/") in {etag, "*"}
+        for tag in if_none_match.split(",")
+        if tag.strip()
+    )
+
+
 @app.get("/api/assets/{asset_id}/download")
 @app.get("/api/assets/{asset_id}/preview")
-def download_asset(asset_id: str, user=Depends(current_user), st=Depends(get_store)):
+def download_asset(asset_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
     asset = own(st, "assets", asset_id, user)
-    return FileResponse(asset_path(asset), media_type=asset["mime"], filename=asset["filename"])
+    etag = f'"{asset.get("sha256") or asset["id"]}"'
+    headers = _asset_cache_headers(etag)
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return FileResponse(
+        asset_path(asset), media_type=asset["mime"], filename=asset["filename"], headers=headers
+    )
 
 
 @app.get("/api/assets/{asset_id}/thumbnail")
@@ -713,17 +738,8 @@ def thumbnail(asset_id: str, request: Request, user=Depends(current_user), st=De
     if not asset["mime"].startswith("image/"):
         raise APIError("THUMBNAIL_UNAVAILABLE", "非图片素材不提供图片缩略图", 404)
     etag = f'"{asset.get("sha256") or asset["id"]}-480"'
-    headers = {
-        "Cache-Control": "private, max-age=86400, immutable",
-        "ETag": etag,
-        "Vary": "Cookie, Authorization",
-    }
-    if_none_match = request.headers.get("if-none-match") or ""
-    if any(
-        tag.strip().removeprefix("W/").removeprefix("w/") in {etag, "*"}
-        for tag in if_none_match.split(",")
-        if tag.strip()
-    ):
+    headers = _asset_cache_headers(etag)
+    if _etag_matches(request, etag):
         return Response(status_code=304, headers=headers)
     return FileResponse(ensure_thumbnail(asset), media_type="image/webp", headers=headers)
 
@@ -998,4 +1014,4 @@ if _static_root.exists():
         target = (_static_root / path).resolve()
         if path and target.is_relative_to(_static_root.resolve()) and target.is_file():
             return FileResponse(target)
-        return FileResponse(_static_root / "index.html")
+        return FileResponse(_static_root / "index.html", headers={"Cache-Control": "no-cache"})

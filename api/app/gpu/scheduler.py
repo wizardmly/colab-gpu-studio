@@ -790,7 +790,7 @@ class Scheduler:
             raise SchedulerError("max runtime must be positive")
         return min(requested, self.config.max_runtime_minutes)
 
-    def _usage_totals(self, owner_id: str) -> tuple[float, float]:
+    def _usage_totals(self, owner_id: str, *, exclude_job_id: str | None = None) -> tuple[float, float]:
         now = self.clock()
         daily = monthly = 0.0
         for row in self._list("usage", owner_id):
@@ -799,6 +799,8 @@ class Scheduler:
             monthly += units if stamp >= now - 31 * 86400 else 0
             daily += units if stamp >= now - 86400 else 0
         for row in self._list("jobs", owner_id):
+            if exclude_job_id and row.get("id") == exclude_job_id:
+                continue
             if row.get("budget_reserved") and row.get("state") not in TERMINAL_STATES:
                 units = float(row["budget_reserved"])
                 daily += units
@@ -825,7 +827,7 @@ class Scheduler:
             return False, "gpu_budget_exceeded", {"error_message": "job unit limit exceeded"}
         if is_mock:
             return True, None, {"simulated_units": units}
-        daily, monthly = self._usage_totals(job["owner_id"])
+        daily, monthly = self._usage_totals(job["owner_id"], exclude_job_id=job.get("id"))
         if daily + units > self.config.daily_units or monthly + units > self.config.monthly_units:
             return False, "gpu_budget_exceeded", {"error_message": "GPU budget exceeded"}
         return True, None, {"budget_reserved": units}
@@ -859,6 +861,12 @@ class Scheduler:
                 error_message=self._safe_error(exc),
             )
         if not ok:
+            if job.get("lease_id") or job.get("instance_id"):
+                return self._begin_failure(
+                    job,
+                    code or "gpu_budget_exceeded",
+                    str(patch.get("error_message") or "GPU budget rejected"),
+                )
             return self._set_state(job, "failed", "GPU budget rejected", error_code=code, **patch)
         patch.update({"max_runtime_minutes": runtime, "validated_epoch": self.clock()})
         return self._set_state(job, "waiting_for_capacity", "GPU job validated", **patch)

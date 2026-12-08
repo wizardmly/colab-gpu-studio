@@ -758,8 +758,8 @@ def real_smoke(
     loras = body.get("loras") or []
     if loras:
         # Smoke runs may only use the curated (pinned, SFW) list, never owner-uploaded files.
+        from .admission import _apply_loras
         from .gpu import loras as lora_registry
-        from .main import _apply_loras
 
         curated_ids = {c["id"] for c in lora_registry.CURATED if row["workflow_key"] in c["workflows"]}
         if not isinstance(loras, list) or len(loras) > 3 or any(

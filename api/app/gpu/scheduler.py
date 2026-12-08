@@ -1300,7 +1300,16 @@ class Scheduler:
         )
 
     def _allocation_failed(self, job: dict, exc: ColabAllocationError) -> dict:
-        unavailable = exc.reason in {"NO_RUNTIMES", "CAPACITY_UNAVAILABLE", "ACCELERATOR_UNAVAILABLE"}
+        if exc.reason in {"DENYLISTED", "QUOTA_EXCEEDED_USAGE_TIME"}:
+            return self._begin_failure(job, "gpu_account_quota_denied", str(exc))
+        unavailable = exc.reason in {
+            "NO_RUNTIMES",
+            "CAPACITY_UNAVAILABLE",
+            "ACCELERATOR_UNAVAILABLE",
+            "QUOTA_DENIED",
+            "QUOTA_DENIED_REQUESTED_VARIANTS",
+            "GCE_QUOTA_EXCEEDED",
+        }
         code = "gpu_capacity_unavailable" if unavailable else "gpu_allocation_failed"
         return self._begin_failure(job, code, str(exc))
 
@@ -2775,6 +2784,80 @@ class Scheduler:
                     recovered += 1
         recovered += self._reconcile_deleted_lease_instances(all_leases)
         return {"acquired": True, "recovered": recovered}
+
+    def keepalive_retained_instances(self, *, interval_seconds: float = 120.0) -> dict:
+        """Keep retained-idle Colab warm VMs alive and detect early upstream reclamation.
+
+        Fail-soft by design: transient keep-alive errors never kill a retained VM.
+        """
+        if self.instance_service is None:
+            return {"checked": 0, "kept_alive": 0, "reclaimed": 0}
+        now = self.clock()
+        checked = kept_alive = reclaimed = 0
+        for instance in self._service_instances():
+            if instance.get("state") != "retained_idle" or instance.get("provider") != "colab":
+                continue
+            if instance.get("manual_stop_requested") or instance.get("runtime_deleted"):
+                continue
+            if instance.get("current_job_id"):
+                continue
+            idle_deadline = instance.get("idle_deadline_at")
+            hard_deadline = instance.get("hard_deadline_at")
+            if idle_deadline is not None and now >= float(idle_deadline):
+                continue
+            if hard_deadline is not None and now >= float(hard_deadline):
+                continue
+            owner_id = instance.get("owner_id")
+            lease_id = instance.get("lease_id")
+            if not owner_id or not lease_id:
+                continue
+            lease = self._get("leases", lease_id, owner_id)
+            if not lease or lease.get("state") != "idle":
+                continue
+            last_ping = float(lease.get("last_keepalive_at") or lease.get("last_active_at") or 0)
+            if interval_seconds > 0 and (now - last_ping) < interval_seconds:
+                continue
+            handle = self._lease_handle(lease)
+            if not handle:
+                continue
+            checked += 1
+            job_stub = {
+                "id": lease.get("owner_job_id") or f"keepalive:{self._instance_id(instance)}",
+                "owner_id": owner_id,
+                "provider": "colab",
+                "account_id": instance.get("account_id") or lease.get("account_id"),
+                "instance_id": self._instance_id(instance),
+            }
+            try:
+                provider = self._provider(job_stub)
+                keep_fn = getattr(provider, "keep_alive", None)
+                if not callable(keep_fn):
+                    continue
+                res = keep_fn(handle)
+            except Exception as exc:  # noqa: BLE001 - keepalive is best-effort
+                logging.getLogger(__name__).warning("retained keepalive skipped: %s", type(exc).__name__)
+                continue
+            if isinstance(res, dict) and res.get("deleted") is True:
+                reclaimed += 1
+                self._update(
+                    "leases",
+                    lease["id"],
+                    {
+                        "state": "deleted",
+                        "last_seen": now,
+                        "remote_deleted": True,
+                        "remote_deleted_at": now,
+                        "remote_delete_source": "keepalive_reclaimed",
+                    },
+                    owner_id,
+                )
+                try:
+                    self._mark_instance_deleted(job_stub)
+                except SchedulerError:
+                    pass
+            elif isinstance(res, dict) and res.get("alive") is True:
+                kept_alive += 1
+        return {"checked": checked, "kept_alive": kept_alive, "reclaimed": reclaimed}
 
     def cancel(self, owner_id: str, job_id: str) -> dict:
         job = self._get("jobs", job_id, owner_id)

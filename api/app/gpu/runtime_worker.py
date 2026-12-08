@@ -527,8 +527,8 @@ def _install_custom_nodes(comfy: Path, items: list[dict], timeout: float) -> Non
             ]
             if safe_lines:
                 _log(f"安装自定义节点依赖 {item['dir']}（{len(safe_lines)} 项）")
-                base = [sys.executable, "-u", "-m", "pip", "install", "--disable-pip-version-check"]
-                _run([*base, *safe_lines], cwd=folder, timeout=timeout, capture=False)
+                installer = _install_python_packages(safe_lines, cwd=folder, timeout=timeout)
+                _log(f"自定义节点依赖安装完成 {item['dir']}（{installer}）")
     _verify_custom_nodes(comfy, items)
 
 
@@ -763,12 +763,103 @@ def _legacy_env_key(
     return key
 
 
+_UV_CMD: list[str] | bool | None = None
+
+
+def _is_uv_entry(name: str) -> bool:
+    norm = name.lower().replace("-", "_")
+    return norm == "uv" or norm.startswith("uv_") or norm.startswith("uv.")
+
+
+def _find_uv_cmd() -> list[str] | None:
+    which = shutil.which("uv")
+    if which:
+        return [which]
+    for candidate in (Path.home() / ".local" / "bin" / "uv", Path("/usr/local/bin/uv")):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return [str(candidate)]
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-m", "uv", "--version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return [sys.executable, "-m", "uv"]
+    except OSError:
+        pass
+    return None
+
+
+def _resolve_uv_cmd(timeout: float) -> list[str] | None:
+    """Locate or bootstrap astral's uv once per VM to accelerate ComfyUI/custom-node installs."""
+    global _UV_CMD
+    if os.environ.get("STUDIO_DISABLE_UV") == "1":
+        return None
+    if _UV_CMD is False:
+        return None
+    if isinstance(_UV_CMD, list):
+        return _UV_CMD
+    found = _find_uv_cmd()
+    if found:
+        _UV_CMD = found
+        return found
+    if os.environ.get("STUDIO_OFFLINE_TEST") == "1":
+        _UV_CMD = False
+        return None
+    try:
+        _log("首次引导安装 uv 以加速依赖解析")
+        _run(
+            [
+                sys.executable,
+                "-u",
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--disable-pip-version-check",
+                "--no-cache-dir",
+                "uv",
+            ],
+            cwd=Path("."),
+            timeout=min(max(30.0, timeout), 90.0),
+            capture=True,
+        )
+        found = _find_uv_cmd()
+    except Exception as exc:  # noqa: BLE001 - uv bootstrap is purely an acceleration
+        _log(f"uv 引导跳过，继续使用 pip：{_safe_error(exc)[:160]}")
+        found = None
+    _UV_CMD = found if found else False
+    return found
+
+
+def _install_python_packages(args: list[str], *, cwd: Path, timeout: float) -> str:
+    """Install Python packages via uv when available, falling back transparently to pip."""
+    uv_cmd = _resolve_uv_cmd(timeout)
+    if uv_cmd:
+        cmd = [*uv_cmd, "pip", "install", "--python", sys.executable, "--no-progress"]
+        if sys.prefix == sys.base_prefix:
+            cmd.extend(["--system", "--break-system-packages"])
+        try:
+            _run([*cmd, *args], cwd=cwd, timeout=timeout, capture=False)
+            return "uv"
+        except Exception as exc:  # noqa: BLE001 - fall back to pip for exotic build requirements
+            _log(f"uv 装包失败，自动回退 pip：{_safe_error(exc)[:160]}")
+    base = [sys.executable, "-u", "-m", "pip", "install", "--disable-pip-version-check"]
+    _run([*base, *args], cwd=cwd, timeout=timeout, capture=False)
+    return "pip"
+
+
 def _pip_install(comfy: Path, timeout: float) -> None:
     _log("安装 ComfyUI 运行依赖")
-    base = [sys.executable, "-u", "-m", "pip", "install", "--disable-pip-version-check"]
-    _run([*base, "-r", str(comfy / "requirements.txt")], cwd=comfy, timeout=timeout, capture=False)
-    _run([*base, "huggingface_hub"], cwd=comfy, timeout=timeout, capture=False)
-    _log("ComfyUI 运行依赖安装完成")
+    installer = _install_python_packages(
+        ["-r", str(comfy / "requirements.txt"), "huggingface_hub"],
+        cwd=comfy,
+        timeout=timeout,
+    )
+    _log(f"ComfyUI 运行依赖安装完成（{installer}）")
 
 
 def _pack_env(comfy: Path, site: Path, before: dict[str, int], key: str, out: Path) -> dict:
@@ -776,11 +867,11 @@ def _pack_env(comfy: Path, site: Path, before: dict[str, int], key: str, out: Pa
     after = _site_state(site)
     added = sorted(
         name for name, mtime in after.items()
-        if before.get(name) != mtime and not _is_system_gpu_entry(name)
+        if before.get(name) != mtime and not _is_system_gpu_entry(name) and not _is_uv_entry(name)
     )
     removed = sorted(
         name for name in before
-        if name not in after and not _is_system_gpu_entry(name)
+        if name not in after and not _is_system_gpu_entry(name) and not _is_uv_entry(name)
     )
     with tarfile.open(out, "w:gz", compresslevel=1) as tar:
         tar.add(comfy, arcname="ComfyUI")
@@ -932,6 +1023,7 @@ def _restore_env(
             shutil.rmtree(comfy, ignore_errors=True)
     else:
         _log("未配置 Drive 环境缓存，开始安装运行环境")
+    _resolve_uv_cmd(min(timeout, 90.0))
     before = _site_state(site)
     _checkout_comfy(comfy, commit, timeout)
     _verify_checkout(comfy, commit)

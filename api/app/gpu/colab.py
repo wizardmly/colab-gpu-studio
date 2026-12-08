@@ -24,6 +24,12 @@ class ColabAllocationError(ColabError):
         # Only the numeric code is shown; Google's own text may carry private data.
         if reason == "NO_RUNTIMES":
             message = "Colab 暂时无法分配运行时（NO_RUNTIMES）；请稍后重试"
+        elif reason in {"QUOTA_DENIED", "QUOTA_DENIED_REQUESTED_VARIANTS", "GCE_QUOTA_EXCEEDED"}:
+            message = f"Colab 当前机型暂无可用配额（{reason}）；请稍后重试或切换机型"
+        elif reason == "QUOTA_EXCEEDED_USAGE_TIME":
+            message = "当前 Google 账号已达到 Colab 使用时长上限（QUOTA_EXCEEDED_USAGE_TIME），请等待恢复或切换账号"
+        elif reason == "DENYLISTED":
+            message = "当前 Google 账号被 Colab 临时限制（DENYLISTED），请暂停重试或更换账号"
         elif reason in {"CAPACITY_UNAVAILABLE", "ACCELERATOR_UNAVAILABLE"}:
             message = f"Colab 无法分配当前运行时（HTTP {code}）"
         else:
@@ -34,7 +40,21 @@ class ColabAllocationError(ColabError):
 _CLI_PUBLIC_CLIENT_ID = "764086051850-6qr4p6gpi6hn506pt8ejuq83di341hur.apps.googleusercontent.com"
 _TUNNEL_BASE_URL = "https://colab.research.google.com"
 _XSSI_PREFIX = ")]}'\n"
-_HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "V5E1", "V6E1"})
+# Accelerators that only exist in high-memory form on Colab (never send shape=hm).
+_HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "G4", "H100", "V5E1", "V6E1"})
+_TUNNEL_OUTCOME_ERRORS: dict[object, tuple[int, str]] = {
+    1: (412, "QUOTA_DENIED"),
+    "QUOTA_DENIED": (412, "QUOTA_DENIED"),
+    "QUOTA_DENIED_REQUESTED_VARIANTS": (412, "QUOTA_DENIED_REQUESTED_VARIANTS"),
+    2: (429, "QUOTA_EXCEEDED_USAGE_TIME"),
+    "QUOTA_EXCEEDED_USAGE_TIME": (429, "QUOTA_EXCEEDED_USAGE_TIME"),
+    3: (503, "GCE_QUOTA_EXCEEDED"),
+    "GCE_QUOTA_EXCEEDED": (503, "GCE_QUOTA_EXCEEDED"),
+    5: (403, "DENYLISTED"),
+    "DENYLISTED": (403, "DENYLISTED"),
+    "NO_RUNTIMES": (503, "NO_RUNTIMES"),
+    "CAPACITY_UNAVAILABLE": (503, "CAPACITY_UNAVAILABLE"),
+}
 
 
 def _uuid_to_web_safe_base64(uuid_val: uuid.UUID) -> str:
@@ -134,6 +154,8 @@ class GoogleColabProvider:
         if path == "/tun/m/assign":
             if response.status_code == 412:
                 raise ColabAllocationError(412, "CAPACITY_UNAVAILABLE")
+            if response.status_code == 503 and method.upper() == "GET":
+                raise ColabAllocationError(503, "CAPACITY_UNAVAILABLE")
             if response.status_code == 400 and (params or {}).get("accelerator"):
                 raise ColabAllocationError(400, "ACCELERATOR_UNAVAILABLE")
         if response.status_code >= 400 and response.status_code != 404:
@@ -312,6 +334,14 @@ class GoogleColabProvider:
         if failure:
             raise ColabAllocationError(failure["allocation_error_code"], failure["allocation_failure_reason"])
 
+    @staticmethod
+    def _tunnel_outcome_error(payload: dict) -> tuple[int, str] | None:
+        outcome = payload.get("outcome")
+        if outcome in (None, 0, 4, "SUCCESS", "UNDEFINED_OUTCOME", "OUTCOME_SUCCESS"):
+            return None
+        key = outcome.strip().upper() if isinstance(outcome, str) else outcome
+        return _TUNNEL_OUTCOME_ERRORS.get(key)
+
     def _create_tunnel(self, lease: dict, key: dict, request_uuid: uuid.UUID, request_id: str, runtime_id: str) -> dict:
         nbh = _uuid_to_web_safe_base64(request_uuid)
         params: dict[str, str] = {"nbh": nbh}
@@ -331,6 +361,9 @@ class GoogleColabProvider:
 
         try:
             first = self._tunnel_json(self._tunnel_request("GET", "/tun/m/assign", params=params))
+            first_err = self._tunnel_outcome_error(first)
+            if first_err is not None:
+                raise ColabAllocationError(*first_err)
             if "endpoint" in first and isinstance(first.get("runtimeProxyInfo"), dict):
                 assigned = first
             else:
@@ -345,6 +378,9 @@ class GoogleColabProvider:
                         headers={"X-Goog-Colab-Token": xsrf},
                     )
                 )
+            assigned_err = self._tunnel_outcome_error(assigned)
+            if assigned_err is not None:
+                raise ColabAllocationError(*assigned_err)
         except ColabAllocationError:
             if int(lease.get("create_attempts") or 0) <= 1:
                 self.store.update("leases", lease["id"], {"operation_done": True}, self.owner_id)
@@ -559,6 +595,52 @@ class GoogleColabProvider:
             return True
         self._request("DELETE", "/v1beta/" + handle["runtime_name"], params={"allowMissing": "true"})
         return self._request("GET", "/v1beta/" + handle["runtime_name"]).status_code == 404
+
+    def keep_alive(self, handle: dict) -> dict:
+        """Send a lightweight liveness ping for a retained warm runtime.
+
+        Uses the official google-colab-cli tunnel keep-alive route
+        ``GET /tun/m/<endpoint>/keep-alive/`` with ``X-Colab-Tunnel: Google`` for
+        CLI-tunnel leases (and refreshes expiring proxy tokens), or a read-only
+        ``inspect`` check for Web-OAuth REST runtimes.
+        """
+        lease = self._owned(handle)
+        now = time.time()
+        if self._is_cli_tunnel(lease):
+            endpoint = lease.get("tunnel_endpoint")
+            if not endpoint:
+                return {"alive": False, "deleted": True, "method": "tunnel_keepalive"}
+            response = self._tunnel_request(
+                "GET",
+                f"/tun/m/{endpoint}/keep-alive/",
+                headers={"X-Colab-Tunnel": "Google"},
+            )
+            if response.status_code == 404:
+                matched = self._sync_tunnel_lease(lease)
+                if matched is None:
+                    return {"alive": False, "deleted": True, "method": "tunnel_keepalive"}
+            exp = float(lease.get("proxy_token_expires_at") or 0)
+            if exp == 0 or exp <= now + 300:
+                matched = self._sync_tunnel_lease(lease)
+                if matched is None:
+                    return {"alive": False, "deleted": True, "method": "tunnel_keepalive"}
+            self.store.update(
+                "leases",
+                lease["id"],
+                {"last_keepalive_at": now, "last_seen": now},
+                self.owner_id,
+            )
+            return {"alive": True, "deleted": False, "method": "tunnel_keepalive"}
+        status = self.inspect(handle)
+        if status.get("deleted"):
+            return {"alive": False, "deleted": True, "method": "rest_inspect"}
+        self.store.update(
+            "leases",
+            lease["id"],
+            {"last_keepalive_at": now, "last_seen": now},
+            self.owner_id,
+        )
+        return {"alive": True, "deleted": False, "method": "rest_inspect"}
 
     def close(self):
         if self._owns_client:

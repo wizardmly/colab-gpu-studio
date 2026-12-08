@@ -34,6 +34,11 @@ def main():
         try:
             scheduler = Scheduler(store)
             result = scheduler.watchdog() if args.mode == "watchdog" else scheduler.tick()
+            if args.mode == "watchdog":
+                try:
+                    scheduler.keepalive_retained_instances()
+                except Exception as exc:  # noqa: BLE001 - best-effort warm keepalive
+                    log.warning("keepalive tick failed: %s", type(exc).__name__)
             if args.mode == "worker" and os.getenv("STUDIO_ATELIER_ENABLED", "0") == "1":
                 from .atelier_routes import auto_export_tick
 

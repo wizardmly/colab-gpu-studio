@@ -35,6 +35,13 @@
       "version": "1.1.1",
       "model_id": "krea2-moss-dual",
       "title": "Krea-2 Turbo + MOSS 电影胶片双采（4 个公开 LoRA）"
+    },
+    {
+      "file": "krea2-moss-dual-t2i-1.3.0.json",
+      "workflow_key": "krea2-moss-dual-t2i",
+      "version": "1.3.0",
+      "model_id": "krea2-moss-dual",
+      "title": "Krea-2 Turbo + MOSS MJ 增强双采（6 公开 LoRA + 条件平衡）"
     }
   ]
 }

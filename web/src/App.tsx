@@ -33,6 +33,7 @@ import { projectOptionLabel } from './lib/project-label';
 import { carriedDraft, mergeWorkflowDraft, readWorkflowDraft, writeWorkflowDraft } from './lib/workflow-draft';
 import { formatInstanceTime } from './lib/instance-time';
 import { JobHistoryDetails } from './components/JobHistoryDetails';
+import { RetryCloudDialog } from './components/RetryCloudDialog';
 import styles from './gpu.module.css';
 
 const tabs = ['创作', '作品', '任务', '设置'] as const;
@@ -321,6 +322,8 @@ function Studio({ initialUser }: { initialUser?: UserProfile }) {
   const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({});
   const [confirm, setConfirm] = useState<'stop' | null>(null);
   const [stopTarget, setStopTarget] = useState<GpuInstance | null>(null);
+  const [retryTarget, setRetryTarget] = useState<GpuJob | null>(null);
+  const [retryError, setRetryError] = useState('');
   const [detail, setDetail] = useState<GpuJob | null>(null);
   const [detailError, setDetailError] = useState('');
   const [viewer, setViewer] = useState<GalleryAsset | null>(null);
@@ -1127,6 +1130,35 @@ function Studio({ initialUser }: { initialUser?: UserProfile }) {
     });
   }
 
+  async function executeRetry(job: GpuJob, executionPolicy?: Record<string, unknown>) {
+    const id = job.id;
+    const key = retryKeys.current[id] || `attempt:${id}:${keyId()}`;
+    retryKeys.current[id] = key;
+    try {
+      if (job.state === 'completed') {
+        await retryGpuJob(id, key, executionPolicy);
+      } else {
+        const retried = await retryGpuAttempt(id, key, executionPolicy);
+        if (retried?.id) {
+          setJobs((current) => current.map((item) => (item.id === retried.id ? { ...item, ...retried } : item)));
+          setDetail((current) => (current?.id === retried.id ? { ...current, ...retried } : current));
+          if (detail?.id === retried.id) {
+            void getGpuJob(retried.id).then((fresh) => {
+              setDetail((current) => (current?.id === fresh.id ? fresh : current));
+            }).catch(() => undefined);
+          }
+        }
+      }
+      delete retryKeys.current[id];
+      await refreshJobs();
+      resourceRefresh.current?.();
+    } catch (cause) {
+      const code = cause instanceof ApiError ? cause.code : '';
+      if (code !== 'NETWORK_TIMEOUT') delete retryKeys.current[id];
+      throw cause;
+    }
+  }
+
   function retryJobById(id: string) {
     const job = jobs.find((item) => item.id === id);
     if (job?.prep) {
@@ -1153,11 +1185,12 @@ function Studio({ initialUser }: { initialUser?: UserProfile }) {
       });
       return;
     }
-    if (job?.workflow_smoke) {
+    if (!job) return;
+    if (job.workflow_smoke) {
       setJobError('工作流冒烟任务请到「设置 › 工作流 + 模型设置 › 一键启用」重新触发。');
       return;
     }
-    if (job?.provider === 'colab' && job.error_code === 'gpu_timeout' && !job.prep && (job.resolved_params || job.params)) {
+    if (job.provider === 'colab' && job.error_code === 'gpu_timeout' && !job.prep && (job.resolved_params || job.params)) {
       const workflow = workflows.find((item) => item.workflow_key === job.workflow_key
         && String(item.workflow_version) === String(job.workflow_version));
       if (!workflow) {
@@ -1172,26 +1205,27 @@ function Studio({ initialUser }: { initialUser?: UserProfile }) {
       setAgainJob(job);
       return;
     }
+    if (job.provider === 'colab') {
+      setRetryError('');
+      setRetryTarget(job);
+      return;
+    }
     void action('retry', async () => {
-      const key = retryKeys.current[id] || `attempt:${id}:${keyId()}`;
-      retryKeys.current[id] = key;
-      if (job?.state === 'completed') {
-        await retryGpuJob(id, key);
-      } else {
-        const retried = await retryGpuAttempt(id, key);
-        if (retried?.id) {
-          setJobs((current) => current.map((item) => (item.id === retried.id ? { ...item, ...retried } : item)));
-          setDetail((current) => (current?.id === retried.id ? { ...current, ...retried } : current));
-          if (detail?.id === retried.id) {
-            void getGpuJob(retried.id).then((fresh) => {
-              setDetail((current) => (current?.id === fresh.id ? fresh : current));
-            }).catch(() => undefined);
-          }
-        }
-      }
-      delete retryKeys.current[id];
-      await refreshJobs();
+      await executeRetry(job);
     });
+  }
+
+  async function confirmRetry(job: GpuJob, executionPolicy: Record<string, unknown>) {
+    setRetryError('');
+    setLoading('retry');
+    try {
+      await executeRetry(job, executionPolicy);
+      setRetryTarget(null);
+    } catch (cause) {
+      setRetryError(apiMessage(cause));
+    } finally {
+      setLoading('');
+    }
   }
 
   async function archiveJob(job: GpuJob, archived: boolean) {
@@ -1530,6 +1564,37 @@ function Studio({ initialUser }: { initialUser?: UserProfile }) {
             </div>
           </section>
         </div>
+      )}
+
+      {/* 修改重试云参数 */}
+      {retryTarget && (
+        <RetryCloudDialog
+          key={retryTarget.id}
+          job={retryTarget}
+          fallbackChoice={runtimeChoice}
+          accounts={accounts}
+          instances={instances}
+          specs={specs}
+          loadingCheck={loading === 'check'}
+          onCheckGpu={() => void checkGpu()}
+          runtimeCap={runtimeCap}
+          busy={loading === 'retry'}
+          error={retryError}
+          onClose={() => {
+            if (loading !== 'retry') {
+              setRetryTarget(null);
+              setRetryError('');
+            }
+          }}
+          onEditInCreate={(target) => {
+            setRetryTarget(null);
+            setRetryError('');
+            selectRuntime('colab');
+            setMaxRuntime(Math.min(target.max_runtime_minutes ?? maxRuntime, runtimeCap));
+            setAgainJob(target);
+          }}
+          onConfirm={(policy) => void confirmRetry(retryTarget, policy)}
+        />
       )}
 
       {/* 确认急停弹窗 */}

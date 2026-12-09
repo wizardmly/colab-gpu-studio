@@ -2,6 +2,21 @@
 
 from .gpu.runtime_logs import public_runtime_logs, runtime_log_text
 
+_PUBLIC_POLICY_KEYS = (
+    "provider",
+    "max_runtime_minutes",
+    "allocation",
+    "account_id",
+    "instance_id",
+    "lifecycle",
+    "retain_idle_minutes",
+    "gpu_selection",
+    "requested_spec",
+    "queue_mode",
+    "failure_retry",
+    "failure_retry_max",
+)
+
 
 def public_asset(asset):
     return {k: v for k, v in asset.items() if k not in {"storage_key", "owner_id"}}
@@ -77,6 +92,10 @@ def public_job(job, *, include_runtime_logs=False):
     if job.get("owner_id") != "owner":
         keys -= {"ccu_before", "ccu_before_at", "ccu_after", "ccu_after_at", "drive_account_id"}
     result = {k: v for k, v in job.items() if k in keys}
+    if isinstance(job.get("execution_policy"), dict):
+        result["execution_policy"] = {
+            k: v for k, v in job["execution_policy"].items() if k in _PUBLIC_POLICY_KEYS
+        }
     if include_runtime_logs:
         result["runtime_logs"] = public_runtime_logs(job.get("runtime_logs"))
         if job.get("poll_last_error"):

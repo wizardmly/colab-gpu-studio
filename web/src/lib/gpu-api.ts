@@ -71,12 +71,28 @@ export interface GpuJob {
   actual_cu?: number | null;
   unit_rate?: number | null;
   account_id?: string | null;
+  requested_account_id?: string | null;
+  requested_instance_id?: string | null;
   account_alias_snapshot?: string | null;
   instance_id?: string | null;
   instance_label?: string | null;
   instance_state?: string | null;
   gpu_reported?: string | null;
   runtime_spec_requested?: { accelerator?: string; variant?: string; shape?: string } | null;
+  execution_policy?: {
+    provider?: Provider;
+    max_runtime_minutes?: number;
+    allocation?: 'auto' | 'existing';
+    gpu_selection?: 'workflow' | 'auto' | 'specific';
+    requested_spec?: { variant?: string; accelerator?: string; shape?: string } | null;
+    queue_mode?: 'queue' | 'new_instance';
+    failure_retry?: 'none' | 'alloc' | 'all';
+    failure_retry_max?: number;
+    account_id?: string | null;
+    instance_id?: string | null;
+    lifecycle?: 'save' | 'batch' | 'smart' | 'retain';
+    retain_idle_minutes?: number | null;
+  } | null;
   retained_until?: string | number | null;
   idle_deadline_at?: string | number | null;
   retention_mode?: string | null;
@@ -541,7 +557,18 @@ export const cancelGpuJob = (id: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${en
 export const setGpuJobArchived = (id: string, archived: boolean) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/archive`, {
   method: 'PATCH', body: JSON.stringify({ archived }),
 });
-export const retryGpuJob = (id: string, idempotencyKey: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/retry`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({}) });
+export const retryGpuJob = (
+  id: string,
+  idempotencyKey: string,
+  executionPolicy?: Record<string, unknown>,
+) => apiFetch<GpuJob>(
+  `/api/gpu/jobs/${encodeURIComponent(id)}/retry`,
+  {
+    method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
+    body: JSON.stringify(executionPolicy ? { execution_policy: executionPolicy } : {}),
+  },
+);
 export const getGpuGallery = (projectId: string) => apiFetch<GalleryAsset[]>(`/api/gpu/gallery?project_id=${encodeURIComponent(projectId)}`);
 export const getGpuUsage = () => apiFetch<GpuUsage>('/api/gpu/usage');
 export const getGpuSettings = () => apiFetch<GpuSettings>('/api/gpu/settings');
@@ -661,4 +688,15 @@ export function createGpuBatch(jobs: GpuJobRequest[], mode: 'save'|'smart'|'batc
   return apiFetch<{id:string}>('/api/gpu/batches', {method:'POST',headers:{'Idempotency-Key':idempotencyKey},body:JSON.stringify({jobs,mode,idle_seconds:Math.min(1800, Math.max(0, idleSeconds))})});
 }
 
-export const retryGpuAttempt = (id: string, key: string) => apiFetch<GpuJob>(`/api/gpu/jobs/${encodeURIComponent(id)}/attempts`, { method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify({}) });
+export const retryGpuAttempt = (
+  id: string,
+  key: string,
+  executionPolicy?: Record<string, unknown>,
+) => apiFetch<GpuJob>(
+  `/api/gpu/jobs/${encodeURIComponent(id)}/attempts`,
+  {
+    method: 'POST',
+    headers: { 'Idempotency-Key': key },
+    body: JSON.stringify(executionPolicy ? { execution_policy: executionPolicy } : {}),
+  },
+);

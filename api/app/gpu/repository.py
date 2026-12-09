@@ -1386,7 +1386,7 @@ class Repository:
         "ccu_after", "ccu_attribution", "ccu_source",
     }
 
-    def retry_attempt(self, job_id, owner_id, key):
+    def retry_attempt(self, job_id, owner_id, key, *, policy_update: dict | None = None):
         """Requeue a cleaned failed/cancelled job in-place; immutable snapshot and executions survive."""
         if not key or len(key) > 200:
             raise ValueError("idempotency key required")
@@ -1424,16 +1424,28 @@ class Repository:
                 "requested_spec", "avoid_instance_ids", "drive_account_id", "prep_job_id", "prep_seconds",
             }:
                 data.pop(k, None)
-            policy = data.get("execution_policy")
-            if isinstance(policy, Mapping) and (
-                "instance_id" in policy or "requested_instance_id" in policy or policy.get("allocation") == "existing"
-            ):
-                data["execution_policy"] = {
-                    **policy,
-                    "instance_id": None,
-                    "requested_instance_id": None,
-                    **({"allocation": "auto"} if policy.get("allocation") == "existing" else {}),
-                }
+            if policy_update is not None:
+                data["execution_policy"] = copy.deepcopy(policy_update["execution_policy"])
+                data["requested_account_id"] = policy_update.get("requested_account_id")
+                data["requested_instance_id"] = policy_update.get("requested_instance_id")
+                if policy_update.get("drive_account_id"):
+                    data["drive_account_id"] = policy_update["drive_account_id"]
+                if policy_update.get("max_runtime_minutes") is not None:
+                    data["max_runtime_minutes"] = int(policy_update["max_runtime_minutes"])
+                for field in ("estimated_units", "unit_rate", "budget_units"):
+                    if field in policy_update:
+                        data[field] = policy_update[field]
+            else:
+                policy = data.get("execution_policy")
+                if isinstance(policy, Mapping) and (
+                    "instance_id" in policy or "requested_instance_id" in policy or policy.get("allocation") == "existing"
+                ):
+                    data["execution_policy"] = {
+                        **policy,
+                        "instance_id": None,
+                        "requested_instance_id": None,
+                        **({"allocation": "auto"} if policy.get("allocation") == "existing" else {}),
+                    }
             data.update(state="queued", attempt_history=history, attempt_retry_keys=[*keys, key], attempt_id=key)
             job.data = data
             job.state = "queued"
@@ -1444,7 +1456,11 @@ class Repository:
             retry_msg = (
                 "Mock retry attempt queued; previous evidence retained"
                 if provider == "mock"
-                else "任务已原地重新入队重试，保留上次失败记录"
+                else (
+                    "已更新云参数并原地重新入队重试，保留上次失败记录"
+                    if policy_update is not None
+                    else "任务已原地重新入队重试，保留上次失败记录"
+                )
             )
             session.add(
                 GpuEventRow(

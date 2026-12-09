@@ -31,6 +31,7 @@ export interface RuntimeSelectionProps {
   loadingCheck?: boolean;
   onCheckGpu?: () => void;
   onChange: (value: RuntimeSelectionValue) => void;
+  idPrefix?: string;
 }
 
 const lifecycleLabels: Record<RuntimeLifecycle, string> = {
@@ -69,7 +70,9 @@ export function RuntimeSelection({
   loadingCheck,
   onCheckGpu,
   onChange,
+  idPrefix = 'runtime',
 }: RuntimeSelectionProps) {
+  const retainId = idPrefix === 'runtime' ? 'retain-idle-minutes' : `${idPrefix}-retain-idle-minutes`;
   const [customRetryLimit, setCustomRetryLimit] = useState(false);
   const queueMode = value.queueMode === 'new_instance' ? 'new_instance' : 'queue';
   const gpuSelection: GpuSelectionMode = value.gpuSelection || 'workflow';
@@ -113,8 +116,8 @@ export function RuntimeSelection({
           <h3>选择账号与机器</h3>
         </div>
         <div className={styles.selectionRow}>
-          <label htmlFor="runtime-account">账号
-            <select id="runtime-account" value={value.accountId || ''} onChange={(event) => changeAccount(event.target.value)} disabled={!hasAccounts}>
+          <label htmlFor={`${idPrefix}-account`}>账号
+            <select id={`${idPrefix}-account`} value={value.accountId || ''} onChange={(event) => changeAccount(event.target.value)} disabled={!hasAccounts}>
               <option value="">自动选择（当前 owner 允许的账号）</option>
               {accounts.map((account) => <option key={account.account_id} value={account.account_id} disabled={!isAccountSelectable(account)}>{account.alias || account.account_id} · {accountStatus(account) === 'connected' ? '可用' : accountStatus(account)}</option>)}
             </select>
@@ -122,9 +125,9 @@ export function RuntimeSelection({
           {accountReason && <span className={styles.selectionHint}>{accountReason}</span>}
         </div>
         <div className={styles.selectionRow}>
-          <label htmlFor="runtime-queue-mode">并发与排队策略
+          <label htmlFor={`${idPrefix}-queue-mode`}>并发与排队策略
             <select
-              id="runtime-queue-mode"
+              id={`${idPrefix}-queue-mode`}
               value={queueMode}
               onChange={(event) => {
                 const next = event.target.value === 'new_instance' ? 'new_instance' : 'queue';
@@ -142,9 +145,9 @@ export function RuntimeSelection({
           </span>
         </div>
         <div className={styles.selectionRow}>
-          <label htmlFor="runtime-instance">机器
+          <label htmlFor={`${idPrefix}-instance`}>机器
             <select
-              id="runtime-instance"
+              id={`${idPrefix}-instance`}
               value={queueMode === 'new_instance' ? '' : (value.instanceId || '')}
               onChange={(event) => update({ instanceId: event.target.value || null, queueMode: 'queue' })}
               disabled={queueMode === 'new_instance' || (!candidateInstances.length && Boolean(value.accountId))}
@@ -171,9 +174,9 @@ export function RuntimeSelection({
         {provider === 'colab' && !value.instanceId && (
           <>
             <div className={styles.selectionRow}>
-              <label htmlFor="runtime-gpu-selection">GPU 配置
+              <label htmlFor={`${idPrefix}-gpu-selection`}>GPU 配置
                 <select
-                  id="runtime-gpu-selection"
+                  id={`${idPrefix}-gpu-selection`}
                   value={gpuSelection}
                   onChange={(event) => {
                     const next = event.target.value as GpuSelectionMode;
@@ -199,9 +202,9 @@ export function RuntimeSelection({
             </div>
             {gpuSelection === 'specific' && (
               <div className={styles.selectionRow}>
-                <label htmlFor="runtime-gpu-spec">指定目标 GPU
+                <label htmlFor={`${idPrefix}-gpu-spec`}>指定目标 GPU
                   <select
-                    id="runtime-gpu-spec"
+                    id={`${idPrefix}-gpu-spec`}
                     value={gpuSpecKeyId(selectedGpuSpec)}
                     onChange={(event) => {
                       const picked = gpuSpecOptions.find((opt) => opt.id === event.target.value);
@@ -234,24 +237,24 @@ export function RuntimeSelection({
           </>
         )}
         <div className={styles.selectionRow}>
-          <label htmlFor="runtime-lifecycle">任务完成后的策略
-            <select id="runtime-lifecycle" value={value.lifecycle} onChange={(event) => update({ lifecycle: event.target.value as RuntimeLifecycle })}>
+          <label htmlFor={`${idPrefix}-lifecycle`}>任务完成后的策略
+            <select id={`${idPrefix}-lifecycle`} value={value.lifecycle} onChange={(event) => update({ lifecycle: event.target.value as RuntimeLifecycle })}>
               {(Object.keys(lifecycleLabels) as RuntimeLifecycle[]).map((lifecycle) => <option key={lifecycle} value={lifecycle}>{lifecycleLabels[lifecycle]}</option>)}
             </select>
           </label>
         </div>
         {(value.lifecycle === 'smart' || value.lifecycle === 'retain') && <div className={styles.selectionRow}>
-          <label htmlFor="retain-idle-minutes">空闲保留时间（分钟）
-            <input id="retain-idle-minutes" type="number" min={1} max={30} step={1} value={value.retainIdleMinutes} onChange={(event) => update({ retainIdleMinutes: Math.max(1, Math.min(30, Number(event.target.value) || 1)) })} />
+          <label htmlFor={retainId}>空闲保留时间（分钟）
+            <input id={retainId} type="number" min={1} max={30} step={1} value={value.retainIdleMinutes} onChange={(event) => update({ retainIdleMinutes: Math.max(1, Math.min(30, Number(event.target.value) || 1)) })} />
           </label>
           <p className={styles.cuHint}>保留期间仍会累计站内估算 CU；官方实际扣费来源未知，不显示为 0，也不承诺 Colab 永久在线。硬截止仍由服务端控制。</p>
         </div>}
         {provider === 'colab' && (
           <>
             <div className={styles.selectionRow}>
-              <label htmlFor="runtime-failure-retry">失败时自动重试
+              <label htmlFor={`${idPrefix}-failure-retry`}>失败时自动重试
                 <select
-                  id="runtime-failure-retry"
+                  id={`${idPrefix}-failure-retry`}
                   value={failureRetry}
                   onChange={(event) => {
                     const next = event.target.value as FailureRetryMode;
@@ -286,9 +289,9 @@ export function RuntimeSelection({
             {failureRetry !== 'none' && (
               <>
                 <div className={styles.selectionRow}>
-                  <label htmlFor="runtime-failure-retry-limit">自动重试上限
+                  <label htmlFor={`${idPrefix}-failure-retry-limit`}>自动重试上限
                     <select
-                      id="runtime-failure-retry-limit"
+                      id={`${idPrefix}-failure-retry-limit`}
                       value={retryLimitSelectValue}
                       onChange={(event) => {
                         const raw = event.target.value;
@@ -313,9 +316,9 @@ export function RuntimeSelection({
                 </div>
                 {showCustomRetryInput && (
                   <div className={styles.selectionRow}>
-                    <label htmlFor="runtime-failure-retry-max">自定义重试上限（0 为不自动重试，支持 1–1000）
+                    <label htmlFor={`${idPrefix}-failure-retry-max`}>自定义重试上限（0 为不自动重试，支持 1–1000）
                       <input
-                        id="runtime-failure-retry-max"
+                        id={`${idPrefix}-failure-retry-max`}
                         type="number"
                         min={0}
                         max={1000}

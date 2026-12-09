@@ -2,6 +2,8 @@
 import copy
 import os
 
+from pydantic import ValidationError
+
 from .common import APIError, own
 from .gpu import loras as lora_registry
 from .gpu.compute import GpuConfig
@@ -11,7 +13,7 @@ from .gpu.rates import estimate as estimate_units
 from .gpu.rates import length_factor, mode_param
 from .gpu.registry import Registry
 from .gpu.repository import Repository
-from .job_schemas import normalize_policy
+from .job_schemas import Policy, normalize_policy
 from .users import (
     accessible_accounts,
     catalog_owner_for_user,
@@ -141,7 +143,35 @@ def _resolve_drive_account_id(repo, owner_id, account_id):
     return AccountService(repo, cred_owner).resolve_drive_account_id(account_id)
 
 
-def validate_retry_compute(repo, user, original):
+def merge_retry_policy(original: dict, override: dict) -> dict:
+    """Merge user-edited cloud runtime policy fields onto an original job policy."""
+    if not isinstance(override, dict):
+        raise APIError("VALIDATION_ERROR", "execution_policy 必须是对象", 422)
+    orig_policy = original.get("execution_policy") or {}
+    orig_provider = original.get("provider") or orig_policy.get("provider") or "mock"
+    if "provider" in override and override["provider"] != orig_provider:
+        raise APIError("PROVIDER_INVALID", "重试不能切换模拟与真实 Colab 运行方式", 422)
+    merged = {
+        k: copy.deepcopy(v)
+        for k, v in orig_policy.items()
+        if k in Policy.model_fields and k not in {"shutdown_after_job", "idle_grace_minutes"}
+    }
+    merged.update(copy.deepcopy(override))
+    merged["provider"] = orig_provider
+    if "lifecycle" in merged and merged["lifecycle"] is not None:
+        merged.pop("shutdown_after_job", None)
+        merged.pop("idle_grace_minutes", None)
+    if override.get("gpu_selection") in {"workflow", "auto"} and "requested_spec" not in override:
+        merged.pop("requested_spec", None)
+    if "instance_id" in override and override["instance_id"] is None and override.get("allocation") != "existing":
+        merged["allocation"] = "auto"
+    try:
+        return normalize_policy(merged)
+    except (ValidationError, ValueError) as exc:
+        raise APIError("VALIDATION_ERROR", str(exc)[:300], 422) from exc
+
+
+def validate_retry_compute(repo, user, original, *, execution_policy: dict | None = None) -> dict | None:
     user_row = get_user_row(repo, user["id"])
     if user_row is not None and user_row.get("enabled") is False:
         raise APIError("USER_DISABLED", "该账号已被管理员停用", 403)
@@ -163,6 +193,7 @@ def validate_retry_compute(repo, user, original):
     catalog_owner = catalog_owner_for_user(repo, user["id"])
     registry = Registry(repo)
     bootstrapped = False
+    workflow = None
     if original.get("workflow_key") and original.get("workflow_version") is not None:
         try:
             workflow = registry.get_workflow(catalog_owner, original["workflow_key"], original["workflow_version"])
@@ -183,20 +214,67 @@ def validate_retry_compute(repo, user, original):
         if not model or not model.get("enabled"):
             raise APIError("MODEL_UNAVAILABLE", "模型未启用或已停用，不能重试", 409)
     policy = original.get("execution_policy") or {}
-    if (original.get("provider") or policy.get("provider")) != "colab":
-        return
+    if execution_policy is None:
+        if (original.get("provider") or policy.get("provider")) != "colab":
+            return None
+        cfg = GpuConfig.from_env()
+        if not cfg.real_enabled or os.getenv("STUDIO_OFFLINE_TEST") == "1":
+            raise APIError("REAL_GPU_DISABLED", "真实 GPU 未启用，不能重试真实任务", 403)
+        # Same-job retry drops the old instance, but keeps its explicit account binding.
+        account_id = original.get("requested_account_id") or policy.get("account_id") or policy.get("requested_account_id")
+        _validate_allocation(repo, user, {"provider": "colab", "account_id": account_id})
+        if account_id and not _google_status(repo, user["id"], account_id)["colab"]["connected"]:
+            raise APIError("GOOGLE_NOT_CONNECTED", "指定 Google Colab 账号需要重新授权", 409)
+        limits = effective_compute_policy(repo, user["id"], cfg)
+        units = original.get("budget_units", original.get("estimated_units"))
+        if units is not None and float(units) > limits["max_job_units"]:
+            raise APIError("GPU_BUDGET_EXCEEDED", "任务预估消耗超过当前用户单任务算力上限", 409)
+        return None
+
+    checked_policy = merge_retry_policy(original, execution_policy)
+    if checked_policy["provider"] != "colab":
+        return {
+            "execution_policy": checked_policy,
+            "requested_account_id": checked_policy.get("account_id"),
+            "requested_instance_id": checked_policy.get("instance_id"),
+            "max_runtime_minutes": checked_policy["max_runtime_minutes"],
+        }
     cfg = GpuConfig.from_env()
     if not cfg.real_enabled or os.getenv("STUDIO_OFFLINE_TEST") == "1":
         raise APIError("REAL_GPU_DISABLED", "真实 GPU 未启用，不能重试真实任务", 403)
-    # Same-job retry drops the old instance, but keeps its explicit account binding.
-    account_id = original.get("requested_account_id") or policy.get("account_id") or policy.get("requested_account_id")
-    _validate_allocation(repo, user, {"provider": "colab", "account_id": account_id})
+    if checked_policy["lifecycle"] in {"smart", "retain"}:
+        if os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1" and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1":
+            raise APIError("REAL_LIFECYCLE_UNVERIFIED", "真实 GPU 的智能/保留生命周期尚未完成真机验证", 503)
+    checked_policy = _validate_allocation(repo, user, checked_policy)
+    account_id = checked_policy.get("account_id")
     if account_id and not _google_status(repo, user["id"], account_id)["colab"]["connected"]:
         raise APIError("GOOGLE_NOT_CONNECTED", "指定 Google Colab 账号需要重新授权", 409)
     limits = effective_compute_policy(repo, user["id"], cfg)
-    units = original.get("budget_units", original.get("estimated_units"))
+    max_runtime_cap = min(int(limits["max_runtime_minutes"]), int(cfg.max_runtime_minutes))
+    effective_max_runtime = min(int(checked_policy["max_runtime_minutes"]), max_runtime_cap)
+    checked_policy["max_runtime_minutes"] = effective_max_runtime
+    if workflow is not None:
+        params = snapshot.get("resolved_params") or original.get("params") or {}
+        estimate_fields = _job_estimate(
+            repo, user["id"], workflow, checked_policy, cfg, params, max_runtime_cap=max_runtime_cap
+        )
+    else:
+        estimate_fields = {}
+    units = estimate_fields.get(
+        "budget_units",
+        estimate_fields.get("estimated_units", original.get("budget_units", original.get("estimated_units"))),
+    )
     if units is not None and float(units) > limits["max_job_units"]:
         raise APIError("GPU_BUDGET_EXCEEDED", "任务预估消耗超过当前用户单任务算力上限", 409)
+    drive_account_id = _resolve_drive_account_id(repo, user["id"], account_id) if account_id else None
+    return {
+        "execution_policy": checked_policy,
+        "requested_account_id": account_id,
+        "requested_instance_id": checked_policy.get("instance_id"),
+        **({"drive_account_id": drive_account_id} if drive_account_id else {}),
+        "max_runtime_minutes": effective_max_runtime,
+        **estimate_fields,
+    }
 
 
 def admit_job(st, user, body, key, *, validate_only=False):

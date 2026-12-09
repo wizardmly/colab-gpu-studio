@@ -1,8 +1,18 @@
+import json
+from types import SimpleNamespace
+
 import pytest
+from app import main as main_module
+from app.admission import merge_retry_policy, validate_retry_compute
+from app.common import APIError
 from app.db import Store
+from app.gpu.accounts import AccountService
 from app.gpu.compute import MockColabProvider, MockGPUExecutor
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
+from app.presenters import public_job
+from app.security import encrypt_secret
+from app.users import UserService
 
 
 def test_failed_mock_job_can_run_second_attempt_without_losing_evidence():
@@ -100,3 +110,177 @@ def test_retry_attempt_refuses_uncleaned_lease_and_wrong_owner():
         repo.retry_attempt(job['id'],'u','a')
     with pytest.raises(KeyError):
         repo.retry_attempt(job['id'],'other','a')
+
+
+def test_public_job_exposes_sanitized_execution_policy():
+    raw = {
+        "id": "job-pub-policy",
+        "owner_id": "owner",
+        "provider": "colab",
+        "state": "failed",
+        "execution_policy": {
+            "provider": "colab",
+            "max_runtime_minutes": 45,
+            "allocation": "auto",
+            "account_id": "acct-1",
+            "instance_id": None,
+            "lifecycle": "smart",
+            "retain_idle_minutes": 15,
+            "gpu_selection": "specific",
+            "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+            "queue_mode": "queue",
+            "failure_retry": "alloc",
+            "failure_retry_max": 5,
+            "secret": "must-strip",
+            "connectionInfo": {"token": "must-strip"},
+        },
+    }
+    projected = public_job(raw)
+    assert projected["execution_policy"]["gpu_selection"] == "specific"
+    assert projected["execution_policy"]["requested_spec"]["accelerator"] == "L4"
+    assert projected["execution_policy"]["max_runtime_minutes"] == 45
+    assert "secret" not in projected["execution_policy"]
+    assert "connectionInfo" not in projected["execution_policy"]
+
+
+def test_retry_attempt_and_route_support_overriding_cloud_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPU_REAL_ENABLED", "1")
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    monkeypatch.setenv("GPU_REAL_RETENTION_VERIFIED", "1")
+    monkeypatch.setenv("GPU_UNIT_RATE", "1.0")
+    monkeypatch.setenv("GPU_MAX_JOB_UNITS", "50.0")
+
+    store = Store(f"sqlite:///{tmp_path / 'retry_override.db'}")
+    UserService(store).ensure_super_admin()
+    repo = Repository(store)
+    admin_user = {"id": "owner", "role": "admin"}
+
+    acct_svc = AccountService(repo, "owner")
+    acct_a = acct_svc.create({"alias": "主账号", "enabled": True, "allow_allocation": True}, "create-a")["account_id"]
+    acct_b = acct_svc.create({"alias": "备用号", "enabled": True, "allow_allocation": True}, "create-b")["account_id"]
+    for aid in (acct_a, acct_b):
+        for purpose in ("colab", "drive"):
+            repo.create(
+                "credentials",
+                "owner",
+                {
+                    "provider": "google",
+                    "purpose": purpose,
+                    "account_id": aid,
+                    "encrypted_access_token": encrypt_secret(f"{aid}-{purpose}-access"),
+                    "encrypted_refresh_token": encrypt_secret(f"{aid}-{purpose}-refresh"),
+                    "expires_at": 9_999_999_999,
+                },
+            )
+
+    orig_policy = {
+        "provider": "colab",
+        "max_runtime_minutes": 40,
+        "allocation": "auto",
+        "account_id": acct_a,
+        "instance_id": None,
+        "lifecycle": "save",
+        "retain_idle_minutes": 15,
+        "gpu_selection": "workflow",
+        "queue_mode": "queue",
+        "failure_retry": "alloc",
+        "failure_retry_max": 5,
+    }
+    job, _ = repo.create_job(
+        "owner",
+        {
+            "project_id": "proj-1",
+            "model_id": "demo-mock",
+            "workflow_key": "demo-mock",
+            "workflow_version": 1,
+            "params": {},
+            "execution_policy": orig_policy,
+        },
+        "orig-key",
+        admitted={
+            "execution_policy": orig_policy,
+            "requested_account_id": acct_a,
+            "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM"},
+            "max_runtime_minutes": 40,
+            "snapshot": {"bound_graph": {"1": {"class_type": "SaveImage", "inputs": {"filename_prefix": "ok"}}}},
+        },
+    )
+    repo.update("jobs", job["id"], {"state": "failed"}, "owner")
+    original = repo.get("jobs", job["id"], "owner")
+
+    # Switching provider must be rejected.
+    with pytest.raises(APIError) as provider_exc:
+        merge_retry_policy(original, {"provider": "mock"})
+    assert provider_exc.value.status == 422
+    assert provider_exc.value.code == "PROVIDER_INVALID"
+
+    # Switching to gpu_selection="auto" strips stale requested_spec.
+    auto_merged = merge_retry_policy(original, {"gpu_selection": "auto", "account_id": acct_b})
+    assert auto_merged["gpu_selection"] == "auto"
+    assert "requested_spec" not in auto_merged
+
+    # Disabled account or over-budget job is blocked before mutation.
+    disabled_acct = acct_svc.create({"alias": "停用号", "enabled": False, "allow_allocation": False}, "create-dis")["account_id"]
+    with pytest.raises(APIError) as acct_exc:
+        validate_retry_compute(repo, admin_user, original, execution_policy={"account_id": disabled_acct})
+    assert acct_exc.value.status == 409
+    assert acct_exc.value.code == "ACCOUNT_UNAVAILABLE"
+
+    monkeypatch.setenv("GPU_MAX_JOB_UNITS", "10.0")
+    with pytest.raises(APIError) as budget_exc:
+        validate_retry_compute(
+            repo,
+            admin_user,
+            original,
+            execution_policy={"account_id": acct_b, "max_runtime_minutes": 25},
+        )
+    assert budget_exc.value.code == "GPU_BUDGET_EXCEEDED"
+    monkeypatch.setenv("GPU_MAX_JOB_UNITS", "200.0")
+
+    # Valid override via retry_attempt route updates policy and clears top-level requested_spec.
+    req = SimpleNamespace(
+        headers={"Idempotency-Key": "override-retry-1"},
+        state=SimpleNamespace(request_id="req-override-1"),
+    )
+    resp = main_module.retry_attempt(
+        job["id"],
+        req,
+        body={
+            "execution_policy": {
+                "account_id": acct_b,
+                "instance_id": None,
+                "gpu_selection": "specific",
+                "requested_spec": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+                "queue_mode": "new_instance",
+                "lifecycle": "smart",
+                "retain_idle_minutes": 20,
+                "max_runtime_minutes": 25,
+                "failure_retry": "all",
+                "failure_retry_max": 10,
+            }
+        },
+        user=admin_user,
+        st=store,
+    )
+    assert resp.status_code == 202
+    payload = json.loads(resp.body)["data"]
+    assert payload["state"] == "queued"
+    assert payload["requested_account_id"] == acct_b
+    assert payload["max_runtime_minutes"] == 25
+    assert payload["execution_policy"]["account_id"] == acct_b
+    assert payload["execution_policy"]["gpu_selection"] == "specific"
+    assert payload["execution_policy"]["requested_spec"] == {
+        "variant": "VARIANT_GPU",
+        "accelerator": "L4",
+        "shape": "SHAPE_STANDARD",
+    }
+    assert payload["execution_policy"]["queue_mode"] == "new_instance"
+    assert payload["execution_policy"]["lifecycle"] == "smart"
+    assert payload["execution_policy"]["retain_idle_minutes"] == 20
+    assert payload["execution_policy"]["failure_retry"] == "all"
+    assert payload["execution_policy"]["failure_retry_max"] == 10
+
+    stored = repo.get("jobs", job["id"], "owner")
+    assert stored.get("requested_spec") is None
+    events = [e for e in repo.list("events", "owner") if e.get("job_id") == job["id"]]
+    assert any(e.get("message") == "已更新云参数并原地重新入队重试，保留上次失败记录" for e in events)

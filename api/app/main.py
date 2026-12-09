@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 
-from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, FastAPI, File, Form, Header, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .account_routes import router as account_router
-from .admission import _drive, admit_job, repo_registry, validate_retry_compute
+from .admission import _drive, admit_job, merge_retry_policy, repo_registry, validate_retry_compute
 from .atelier_routes import router as atelier_router
 from .batch_routes import build_batch_router
 from .common import APIError, admin, current_user, envelope, get_store, ok, own
@@ -657,7 +657,13 @@ def cancel_job(job_id: str, request: Request, user=Depends(current_user), st=Dep
 
 
 @router.post("/jobs/{job_id}/retry")
-def retry_job(job_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
+def retry_job(
+    job_id: str,
+    request: Request,
+    body: dict | None = Body(default=None),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
     original = own(Repository(st), "jobs", job_id, user)
     if original["state"] not in {"failed", "cancelled", "completed"}:
         raise APIError("JOB_ACTIVE", "原任务尚未结束，不能重复提交")
@@ -669,14 +675,27 @@ def retry_job(job_id: str, request: Request, user=Depends(current_user), st=Depe
         raise APIError('SPECIAL_JOB_RETRY_REQUIRED','诊断或预热任务需回到对应入口重新确认',409)
     if original.get('resolved_seed') is not None:
         raw.setdefault('params',{})['seed']=original['resolved_seed']
+    if isinstance(body, dict) and "execution_policy" in body and body["execution_policy"] is not None:
+        raw['execution_policy'] = merge_retry_policy(original, body["execution_policy"])
     raw['retry_of']=original['id']
     return ok(public_job(admit_job(st, user, raw, key)), request, 202)
 
 
 @router.post('/jobs/{job_id}/attempts')
-def retry_attempt(job_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
+def retry_attempt(
+    job_id: str,
+    request: Request,
+    body: dict | None = Body(default=None),
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
     repo = Repository(st)
     key = request.headers.get("Idempotency-Key")
+    override_policy = (
+        body["execution_policy"]
+        if isinstance(body, dict) and "execution_policy" in body and body["execution_policy"] is not None
+        else None
+    )
     # Bootstrap shared catalog before acquiring admission_lock to preserve dispatch->admission lock order.
     Registry(repo).bootstrap(catalog_owner_for_user(repo, user["id"]))
     with st.admission_lock() as acquired:
@@ -685,9 +704,9 @@ def retry_attempt(job_id: str, request: Request, user=Depends(current_user), st=
         original = own(repo, "jobs", job_id, user)
         if key and key in (original.get("attempt_retry_keys") or []):
             return ok(public_job(original), request, 202)
-        validate_retry_compute(repo, user, original)
+        policy_update = validate_retry_compute(repo, user, original, execution_policy=override_policy)
         try:
-            job = repo.retry_attempt(job_id, user["id"], key)
+            job = repo.retry_attempt(job_id, user["id"], key, policy_update=policy_update)
         except ValueError as exc:
             raise APIError("ATTEMPT_RETRY_REJECTED", str(exc), 409) from exc
     return ok(public_job(job), request, 202)

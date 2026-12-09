@@ -786,7 +786,7 @@ test('specific GPU selection builds options from live or preset specs and render
   assert.match(appSource, /failure_retry_max:/);
   assert.match(appSource, /lifecycle:\s*'smart',\s*retainIdleMinutes:\s*15/);
   assert.match(appSource, /useState<'save'\|'smart'\|'batch'\|'retain'>\('smart'\)/);
-  assert.match(appSource, /if \(job\?\.state === 'completed'\)[\s\S]*retryGpuJob\(id, key\)[\s\S]*else[\s\S]*retryGpuAttempt\(id, key\)/);
+  assert.match(appSource, /if \(job\.state === 'completed'\)[\s\S]*retryGpuJob\(id, key, executionPolicy\)[\s\S]*else[\s\S]*retryGpuAttempt\(id, key, executionPolicy\)/);
   assert.match(appSource, /\[detail\?\.id,\s*detailActive,\s*loggedIn\]/);
 
   const { jobStateLabel, TasksPanel } = await loadSsrExports(
@@ -1049,4 +1049,120 @@ test('CreatePanel disables submit and shows required image notice when required 
 
   const appSource = readFileSync('src/App.tsx', 'utf8');
   assert.match(appSource, /请先选择或上传必填参考图/);
+});
+
+test('RetryCloudDialog drafts initial policy, builds updated execution_policy, and renders cloud controls in SSR', async () => {
+  const React = requireFromWeb('react');
+  const { renderToStaticMarkup } = requireFromWeb('react-dom/server');
+  const {
+    RetryCloudDialog,
+    buildInitialRetryDraft,
+    buildRetryExecutionPolicy,
+  } = await loadSsrExports(
+    `export {
+       RetryCloudDialog,
+       buildInitialRetryDraft,
+       buildRetryExecutionPolicy,
+     } from './src/components/RetryCloudDialog.tsx';`,
+    'retry-cloud-dialog-ssr-entry.ts',
+  );
+
+  const releasedInstance = {
+    instance_id: 'inst-dead',
+    account_id: usableAccount.account_id,
+    state: 'deleted',
+    runtime_deleted: true,
+  };
+  const liveSpecL4 = { variant: 'VARIANT_GPU', accelerator: 'L4', shape: 'SHAPE_STANDARD' };
+  const liveSpecs = [
+    { key: liveSpecL4, label: 'L4 · 标准内存', available: true },
+    { key: { variant: 'VARIANT_GPU', accelerator: 'G4', shape: 'SHAPE_STANDARD' }, label: 'G4 · 标准内存', available: true },
+  ];
+  const failedJob = {
+    id: 'job-fail-1234',
+    project_id: 'proj-1',
+    workflow_key: 'krea2-moss-dual-t2i',
+    workflow_version: '1.3.0',
+    state: 'failed',
+    provider: 'colab',
+    error_code: 'gpu_no_runtimes',
+    error_message: 'Colab 暂时无法分配运行时（NO_RUNTIMES）；请稍后重试',
+    max_runtime_minutes: 40,
+    params: { prompt: 'hello' },
+    requested_account_id: usableAccount.account_id,
+    execution_policy: {
+      provider: 'colab',
+      max_runtime_minutes: 40,
+      allocation: 'existing',
+      account_id: usableAccount.account_id,
+      instance_id: 'inst-dead',
+      gpu_selection: 'workflow',
+      queue_mode: 'queue',
+      lifecycle: 'smart',
+      retain_idle_minutes: 15,
+      failure_retry: 'alloc',
+      failure_retry_max: 5,
+    },
+  };
+
+  const fallbackChoice = {
+    accountId: usableAccount.account_id,
+    instanceId: null,
+    lifecycle: 'save',
+    retainIdleMinutes: 10,
+    gpuSelection: 'workflow',
+    requestedSpec: null,
+    queueMode: 'queue',
+    failureRetry: 'alloc',
+    failureRetryMax: 5,
+  };
+
+  const draft = buildInitialRetryDraft(failedJob, fallbackChoice, [releasedInstance], 120);
+  assert.equal(draft.choice.instanceId, null);
+  assert.equal(draft.choice.accountId, usableAccount.account_id);
+  assert.equal(draft.choice.gpuSelection, 'workflow');
+  assert.equal(draft.maxRuntime, 40);
+
+  const builtSpecific = buildRetryExecutionPolicy(
+    { ...draft.choice, gpuSelection: 'specific', requestedSpec: liveSpecL4, queueMode: 'new_instance', failureRetryMax: 10 },
+    35,
+    [releasedInstance],
+    liveSpecs,
+  );
+  assert.equal(builtSpecific.ok, true);
+  assert.deepEqual(builtSpecific.policy.requested_spec, liveSpecL4);
+  assert.equal(builtSpecific.policy.gpu_selection, 'specific');
+  assert.equal(builtSpecific.policy.queue_mode, 'new_instance');
+  assert.equal(builtSpecific.policy.max_runtime_minutes, 35);
+  assert.equal(builtSpecific.policy.failure_retry_max, 10);
+
+  const builtAuto = buildRetryExecutionPolicy(
+    { ...draft.choice, gpuSelection: 'auto', requestedSpec: liveSpecL4 },
+    30,
+    [releasedInstance],
+    liveSpecs,
+  );
+  assert.equal(builtAuto.ok, true);
+  assert.equal(builtAuto.policy.gpu_selection, 'auto');
+  assert.equal('requested_spec' in builtAuto.policy, false);
+
+  const html = renderToStaticMarkup(React.createElement(RetryCloudDialog, {
+    job: failedJob,
+    fallbackChoice,
+    accounts: [usableAccount],
+    instances: [releasedInstance],
+    specs: liveSpecs,
+    runtimeCap: 120,
+    onClose: () => {},
+    onEditInCreate: () => {},
+    onConfirm: () => {},
+  }));
+
+  assert.match(html, /修改重试云参数/);
+  assert.match(html, /NO_RUNTIMES/);
+  assert.match(html, /id="retry-runtime-account"/);
+  assert.match(html, /id="retry-runtime-gpu-selection"/);
+  assert.match(html, /id="retry-max-runtime"/);
+  assert.match(html, /确认重试/);
+  assert.match(html, /回创作页改生成参数/);
 });

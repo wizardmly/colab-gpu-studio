@@ -970,3 +970,83 @@ test('WorkflowGraphPreview follows theme variables and avoids hardcoded dark col
   const previewSrc = readFileSync('src/components/WorkflowGraphPreview.tsx', 'utf8');
   assert.match(previewSrc, /event\.key === 'Escape'/);
 });
+
+test('CreatePanel disables submit and shows required image notice when required ref_1 is empty', async () => {
+  const React = requireFromWeb('react');
+  const { renderToStaticMarkup } = requireFromWeb('react-dom/server');
+  const { CreatePanel } = await loadSsrExports(
+    `export { CreatePanel } from './src/pages/CreatePage.tsx';`,
+    'create-panel-required-image-ssr-entry.ts',
+  );
+
+  const refManifest = {
+    model_id: 'minimax-h3',
+    title: 'MiniMax H3 多参考图生视频（带声音）',
+    max_runtime_minutes: 120,
+    compute_spec: { accelerator: 'L4' },
+    parameters: [
+      { key: 'prompt', label: '提示词', type: 'text', default: 'Animate' },
+      { key: 'ref_1', label: '参考图 1', type: 'image', slot_group: 'refs', required: true },
+      { key: 'ref_2', label: '参考图 2', type: 'image', slot_group: 'refs', required: false },
+    ],
+  };
+  const refWorkflow = {
+    id: 'wf-ref2v-140',
+    workflow_key: 'minimax-h3-ref2v',
+    workflow_version: '1.4.0',
+    model_id: 'minimax-h3',
+    state: 'published',
+    active: true,
+    title: 'MiniMax H3 多参考图生视频（带声音）',
+    manifest: refManifest,
+  };
+  const noop = () => {};
+  const html = renderToStaticMarkup(React.createElement(CreatePanel, {
+    projectId: 'proj-1',
+    models: [{ model_id: 'minimax-h3', display_name: 'MiniMax H3', enabled: true }],
+    workflows: [refWorkflow],
+    presets: [],
+    settings: realSettings,
+    manifest: refManifest,
+    params: { prompt: 'Animate', ref_1: '', ref_2: '' },
+    setParams: noop,
+    gallery: [],
+    outputs: [],
+    jobs: [],
+    highlightedJobId: null,
+    selectedAssets: [],
+    setSelectedAssets: noop,
+    uploadProgress: {},
+    onUpload: async () => null,
+    modelId: 'minimax-h3',
+    setModelId: noop,
+    workflowId: 'wf-ref2v-140',
+    setWorkflowId: noop,
+    runtime: 'colab',
+    setRuntime: noop,
+    maxRuntime: 60,
+    setMaxRuntime: noop,
+    runtimeCap: 60,
+    runtimeError: '',
+    timeoutRisk: '',
+    batchCount: 1,
+    setBatchCount: noop,
+    batchMode: 'save',
+    setBatchMode: noop,
+    runtimeChoice: { mode: 'auto', lifecycle: 'save', retainIdleMinutes: 15, accountId: null, instanceId: null },
+    accounts: [usableAccount],
+    instances: [],
+    onRuntimeChoiceChange: noop,
+    loading: '',
+    error: '',
+    onSubmit: noop,
+    onApplyPreset: noop,
+    onSavePreset: noop,
+  }));
+
+  assert.match(html, /请先选择或上传必填参考图：参考图 1/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>[\s\S]*立即生成/);
+
+  const appSource = readFileSync('src/App.tsx', 'utf8');
+  assert.match(appSource, /请先选择或上传必填参考图/);
+});

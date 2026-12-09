@@ -434,6 +434,10 @@ def _normalized_definitions(manifest: Mapping) -> dict:
     return definitions
 
 
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _optional_image(spec: Mapping) -> bool:
     return spec.get("type") == "image" and spec.get("required") is False
 
@@ -460,9 +464,12 @@ def resolve_parameters(manifest: dict, params: dict, preset: dict | None = None)
             resolved[name] = copy.deepcopy(values_from_preset[name])
         if name in params:
             resolved[name] = copy.deepcopy(params[name])
-        if _optional_image(spec) and resolved.get(name) in (None, ""):
+        if _optional_image(spec) and _is_blank(resolved.get(name)):
             resolved.pop(name, None)  # not given: bind_parameters drops its LoadImage node
             continue
+        if _type(spec.get("type")) == "image" and _is_blank(resolved.get(name)):
+            label = str(spec.get("label") or name)
+            _fail(f"请先选择或上传必填图片：{label}")
         if name not in resolved:
             _fail(f"缺少参数: {name}")
         value = resolved[name]
@@ -509,6 +516,9 @@ def bind_parameters(manifest: dict, api_graph: dict, resolved: dict) -> dict:
             _fail(f"参数 {name}不能绑定connected input")
         _check(name, spec, resolved[name])
         value = resolved[name]
+        if _type(spec.get("type")) == "image" and _is_blank(value):
+            label = str(spec.get("label") or name)
+            _fail(f"请先选择或上传必填图片：{label}")
         if name.lower() == "seed" and value == -1:
             high = spec.get("max")
             low = spec.get("min", 0)
@@ -524,6 +534,11 @@ def bind_parameters(manifest: dict, api_graph: dict, resolved: dict) -> dict:
     for name, spec in definitions.items():
         if "variants" in spec and name in resolved:
             _apply_variant(graph, spec["variants"][resolved[name]])
+    for node_id, node in graph.items():
+        if isinstance(node, Mapping) and node.get("class_type") == "LoadImage":
+            img = (node.get("inputs") or {}).get("image")
+            if not _connected(img) and _is_blank(img):
+                _fail(f"节点 {node_id} (LoadImage) 缺少有效的参考图文件")
     return graph
 
 

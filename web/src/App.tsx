@@ -26,6 +26,7 @@ import {
   resolveDefaultProvider,
 } from './lib/colab-studio';
 import { jobStateLabel } from './lib/job-stage-rows';
+import { friendlyLabel } from './lib/labels';
 import { jobDetailTimings, paramRows, stageSecondsTotal, taskStatusNote } from './lib/job-detail-copy';
 import { resolveInstanceSubmission } from './lib/instance-submission';
 import { projectOptionLabel } from './lib/project-label';
@@ -751,6 +752,16 @@ function Studio({ initialUser }: { initialUser?: UserProfile }) {
     if (submitting.current || loading === 'schema' || !projectId || !modelId || !workflowId || !activeWorkflow) return;
     if (runtimeError) {
       setError(runtimeError);
+      return;
+    }
+    const missingAssets = splitParams(manifest).assets.filter(({ key, param }) => {
+      if (param.required !== true) return false;
+      const value = params[key];
+      return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+    });
+    if (missingAssets.length > 0) {
+      const names = missingAssets.map(({ key, param }) => friendlyLabel(key, param.label || param.name || key)).join('、');
+      setError(`请先选择或上传必填参考图：${names}`);
       return;
     }
     submitting.current = true;

@@ -25,7 +25,7 @@ import { Card, InfoTip, Segmented } from '../components/ui';
 import { describeColabRuntime, shortGpuName } from '../lib/colab-studio';
 import { instanceIdentity, instanceReusable } from '../lib/instance-submission';
 import { jobStageLabel } from '../lib/job-stage-rows';
-import { RUNTIME_HELP } from '../lib/labels';
+import { friendlyLabel, RUNTIME_HELP } from '../lib/labels';
 import { parameterKey, parameterList, progressPercent, terminalStates } from '../lib/ui-helpers';
 import { workflowTitle, workflowUsage } from '../lib/workflow-copy';
 import styles from '../gpu.module.css';
@@ -232,6 +232,17 @@ export function CreatePanel({
 
   const excluded = useMemo(() => [promptKey, ...(hasSize ? ['width', 'height'] : [])], [promptKey, hasSize]);
   const split = useMemo(() => splitParams(manifest, excluded), [manifest, excluded]);
+  const missingRequiredAssets = useMemo(
+    () => split.assets.filter(({ key, param }) => {
+      if (param.required !== true) return false;
+      const value = params[key];
+      return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+    }),
+    [split.assets, params],
+  );
+  const missingAssetNotice = missingRequiredAssets.length > 0
+    ? `请先选择或上传必填参考图：${missingRequiredAssets.map(({ key, param }) => friendlyLabel(key, param.label || param.name || key)).join('、')}`
+    : '';
   const promptValue = String(params[promptKey] ?? '');
   const patch = (next: Record<string, unknown>) => setParams((curr) => ({ ...curr, ...next }));
 
@@ -821,10 +832,11 @@ export function CreatePanel({
               </div>
             </div>
           )}
+          {missingAssetNotice && <p className="status error small" role="status">{missingAssetNotice}</p>}
           {error && <p className="status error small" role="alert">{error}</p>}
           <button
             className="button big block"
-            disabled={!workflowId || loading === 'submit' || loading === 'schema' || Boolean(runtimeError) || colabBlocked}
+            disabled={!workflowId || loading === 'submit' || loading === 'schema' || Boolean(runtimeError) || colabBlocked || missingRequiredAssets.length > 0}
             type="button"
             onClick={onSubmit}
           >

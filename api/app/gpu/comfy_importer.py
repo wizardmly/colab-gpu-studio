@@ -747,8 +747,11 @@ def build_comfy_bundle(payload: Mapping) -> tuple[dict, dict]:
                 "binding": copy.deepcopy(item.get("binding")),
             }
             for opt_key in ("default", "min", "max", "step", "required", "description", "choices", "options", "slot_group"):
-                if opt_key in item and item[opt_key] is not None:
-                    spec[opt_key] = copy.deepcopy(item[opt_key])
+                if opt_key not in item or item[opt_key] is None:
+                    continue
+                if opt_key == "default" and str(spec["type"]).lower() == "image" and str(item[opt_key]).strip() == "":
+                    continue
+                spec[opt_key] = copy.deepcopy(item[opt_key])
             params_dict[key] = spec
 
     if not params_dict:

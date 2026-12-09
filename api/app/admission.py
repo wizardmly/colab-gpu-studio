@@ -152,6 +152,14 @@ def validate_retry_compute(repo, user, original):
         or (original.get("request_body") or {}).get("kind")
     ):
         raise APIError("ATTEMPT_RETRY_REJECTED", "special job requires its confirmation entry", 409)
+    bound_graph = snapshot.get("bound_graph")
+    if isinstance(bound_graph, dict):
+        for node in bound_graph.values():
+            if isinstance(node, dict) and node.get("class_type") == "LoadImage":
+                img = (node.get("inputs") or {}).get("image")
+                is_link = isinstance(img, (list, tuple)) and len(img) == 2
+                if not is_link and (not isinstance(img, str) or not img.strip()):
+                    raise APIError("INVALID_INPUT_IMAGE", "原任务缺少必填参考图，请回到创作页重新选择参考图后再生成", 409)
     catalog_owner = catalog_owner_for_user(repo, user["id"])
     registry = Registry(repo)
     bootstrapped = False

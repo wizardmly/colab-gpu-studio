@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+from collections.abc import Mapping
 
 from PIL import Image
 
@@ -28,10 +29,28 @@ def resolve_input_images(own_asset, project_id: str, manifest: dict, params: dic
     from ..storage import asset_path
 
     resolved, files = dict(params), []
-    for name, spec in (manifest.get("parameters") or {}).items():
-        if spec.get("type") != "image" or params.get(name) in (None, ""):
+    raw_params = manifest.get("parameters")
+    if isinstance(raw_params, Mapping):
+        param_items = raw_params.items()
+    elif isinstance(raw_params, list):
+        param_items = [
+            (item.get("name", item.get("parameter", item.get("id", item.get("key")))), item)
+            for item in raw_params
+            if isinstance(item, Mapping)
+        ]
+    else:
+        param_items = ()
+    for name, spec in param_items:
+        if not name or not isinstance(spec, Mapping) or str(spec.get("type") or "").lower() != "image":
             continue
-        asset = own_asset(params[name])
+        raw = params.get(name)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            if spec.get("required") is not False:
+                label = str(spec.get("label") or name)
+                raise APIError("VALIDATION_ERROR", f"请先选择或上传必填图片：{label}", 422)
+            continue
+        asset_id = raw.strip() if isinstance(raw, str) else raw
+        asset = own_asset(asset_id)
         if asset.get("project_id") != project_id:
             raise APIError("ASSET_PROJECT_MISMATCH", "参考素材不属于当前项目")
         if asset.get("mime") not in ("image/png", "image/jpeg", "image/webp"):

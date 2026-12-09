@@ -73,15 +73,20 @@ class DriveStorage:
         self.compute_account_id = self.job.get("account_id") if account_id is None else account_id
         if not self.store or not self.owner_id:
             raise DriveError("DriveStorage需要Repository和owner_id")
+        from app.users import credential_owner_for_account
+
+        self.account_owner_id = credential_owner_for_account(store, self.owner_id, raw_account_id, drive=True) or self.owner_id
         self.account_id = self._resolve_storage_account_id(raw_account_id)
+        self.credential_owner_id = credential_owner_for_account(store, self.owner_id, self.account_id, drive=True) or self.account_owner_id
         self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
         self._owns_client = client is None
-        self.google = google or GoogleService(store, self.owner_id, account_id=self.account_id, client=self.client)
+        self.google = google or GoogleService(store, self.credential_owner_id, account_id=self.account_id, client=self.client)
         self.base_url = base_url.rstrip("/")
         self.upload_url = upload_url.rstrip("/")
         self.max_retries = max(1, min(int(max_retries), 5))
         self.sleeper = sleeper
         self._owner_folder_id: str | None = None
+        self._cache_owner_folder_id: str | None = None
         self._root_folder_id: str | None = None
 
     def _request(
@@ -177,18 +182,18 @@ class DriveStorage:
             raise DriveError("Drive目录创建响应无效")
         return folder_id
 
-    def _repo_files(self) -> list[dict]:
-        return self.store.list("files", self.owner_id)
+    def _repo_files(self, owner_id: str | None = None) -> list[dict]:
+        return self.store.list("files", self.owner_id if owner_id is None else owner_id)
 
     def _resolve_storage_account_id(self, candidate: str | None) -> str | None:
         from .accounts import AccountService
 
-        return AccountService(self.store, self.owner_id).resolve_drive_account_id(candidate)
+        return AccountService(self.store, self.account_owner_id).resolve_drive_account_id(candidate)
 
     def _legacy_account_id(self) -> str:
         from .accounts import AccountService
 
-        return AccountService.default_account_id(self.owner_id)
+        return AccountService.default_account_id(self.credential_owner_id)
 
     def _is_legacy_account(self) -> bool:
         """Whether this storage represents the pre-account default identity."""
@@ -202,9 +207,10 @@ class DriveStorage:
         return row_account == self.account_id
 
     def _remember_root(self, remote_id: str) -> None:
+        root_owner = self.credential_owner_id
         rows = [
             row
-            for row in self._repo_files()
+            for row in self._repo_files(root_owner)
             if row.get("kind") == "drive_root" and self._account_matches(row)
         ]
         data = {
@@ -218,19 +224,19 @@ class DriveStorage:
         if self.account_id is not None:
             data["account_id"] = self.account_id
         if rows:
-            self.store.update("files", rows[0]["id"], data, self.owner_id)
+            self.store.update("files", rows[0]["id"], data, root_owner)
             return
         root_scope = "legacy" if self._is_legacy_account() else self.account_id
-        record_id = hashlib.sha256(f"drive-root:{self.owner_id}:{root_scope}".encode()).hexdigest()
+        record_id = hashlib.sha256(f"drive-root:{root_owner}:{root_scope}".encode()).hexdigest()
         try:
-            self.store.create("files", self.owner_id, data, record_id=record_id)
+            self.store.create("files", root_owner, data, record_id=record_id)
         except ValueError:
             pass  # recorded by a concurrent request; the remote root is the same
 
     def _root_folder(self) -> str:
         if self._root_folder_id:
             return self._root_folder_id
-        for row in self._repo_files():
+        for row in self._repo_files(self.credential_owner_id):
             if row.get("kind") == "drive_root" and self._account_matches(row):
                 remote_id = row.get("remote_id") or row.get("root_id")
                 if isinstance(remote_id, str) and remote_id:
@@ -268,20 +274,21 @@ class DriveStorage:
         return parent
 
     def model_cache(self) -> dict:
-        """Folder id plus a short-lived drive.file token for the runtime's model cache.
+        """Folder id plus a short-lived drive.file token for the shared model cache.
 
-        The cache lives at ``AI-Studio/<owner>/models`` in the user's Drive.  The
-        token is handed to the trusted worker only, never stored or logged.
+        Models and runtime environment archives live under the pool/account owner's
+        namespace (``AI-Studio/<credential_owner_id>/models``) so every user shares
+        warm weights and env caches without duplicating gigabytes on Drive.
         """
-        if self._owner_folder_id is None:
-            self._owner_folder_id = self._folder(self.owner_id, self._root_folder())
+        if self._cache_owner_folder_id is None:
+            self._cache_owner_folder_id = self._folder(self.credential_owner_id, self._root_folder())
         try:
             token = self.google.access_token("drive", min_ttl_seconds=1800)
         except TypeError:
             token = self.google.access_token("drive")
         return {
-            "folder_id": self._folder("models", self._owner_folder_id),
-            "runtime_folder_id": self._folder("runtime-cache", self._owner_folder_id),
+            "folder_id": self._folder("models", self._cache_owner_folder_id),
+            "runtime_folder_id": self._folder("runtime-cache", self._cache_owner_folder_id),
             "access_token": token,
         }
 
@@ -300,11 +307,11 @@ class DriveStorage:
         return [f for f in files if isinstance(f, dict)]
 
     def _find_owner_folder_readonly(self) -> str | None:
-        if self._owner_folder_id:
-            return self._owner_folder_id
+        if self._cache_owner_folder_id:
+            return self._cache_owner_folder_id
         root_id = self._root_folder_id
         if not root_id:
-            for row in self._repo_files():
+            for row in self._repo_files(self.credential_owner_id):
                 if row.get("kind") == "drive_root" and self._account_matches(row):
                     remote_id = row.get("remote_id") or row.get("root_id")
                     if isinstance(remote_id, str) and remote_id:
@@ -314,7 +321,7 @@ class DriveStorage:
             root_id = self._find_folder("AI-Studio", "root")
         if not root_id:
             return None
-        return self._find_folder(self.owner_id, root_id)
+        return self._find_folder(self.credential_owner_id, root_id)
 
     def inspect_model_cache(
         self, weights: list[dict], *, comfy_commit: str | None = None

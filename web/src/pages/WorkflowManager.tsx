@@ -31,12 +31,13 @@ async function fetchWorkflowGraphPreview(workflow: Pick<GpuWorkflow, 'workflow_k
 }
 
 export function WorkflowsPanel({
-  workflows, projectId = '', projectTitle = '', accounts = [], onImport, onValidate, onPublish, onRollback, onDeactivate, onActivated, onOpenJob, onUseProject,
+  workflows, projectId = '', projectTitle = '', accounts = [], readOnly = false, onImport, onValidate, onPublish, onRollback, onDeactivate, onActivated, onOpenJob, onUseProject,
 }: {
   workflows: GpuWorkflow[];
   projectId?: string;
   projectTitle?: string;
   accounts?: GpuAccount[];
+  readOnly?: boolean;
   onImport: (bundle: string) => void;
   onValidate: (workflow: GpuWorkflow) => void;
   onPublish: (workflow: GpuWorkflow) => void;
@@ -104,6 +105,7 @@ export function WorkflowsPanel({
 
   return (
     <div className={styles.stack}>
+      {!readOnly && (
       <details className="foldable">
         <summary>导入新工作流（ComfyUI 一键导入 / 高级 JSON）</summary>
         <div className="foldContent">
@@ -155,6 +157,7 @@ export function WorkflowsPanel({
           )}
         </div>
       </details>
+      )}
 
       <div className={styles.pageHead}>
         <p className="muted small">共 {groups.length} 个工作流、{workflows.length} 个版本。同一个工作流的版本收在一起，点开可查看全部。</p>
@@ -214,15 +217,15 @@ export function WorkflowsPanel({
                                 {cacheInspecting === wf.id ? '收起缓存' : 'Drive 缓存'}
                               </button>
                             )}
-                            {!published && (
+                            {!readOnly && !published && (
                               <button className="button small" type="button" onClick={() => setActivating(activating === wf.id ? null : wf.id)}>
                                 {activating === wf.id ? '收起启用向导' : watch[wf.id] && ['queued', 'running', 'pending'].includes(watch[wf.id].state.toLowerCase()) ? '查看启用进度' : '一键启用'}
                               </button>
                             )}
-                            {!published && <button className="button secondary small" type="button" onClick={() => onValidate(wf)}>校验</button>}
-                            {!published && <button className="button ghost small" type="button" onClick={() => onPublish(wf)} title="发布不会跳过冒烟和模型启用检查">发布</button>}
-                            {published && wf.active && onDeactivate ? <button className="button secondary small" type="button" title="不再作为默认版本。已经在跑的任务会继续完成。" onClick={() => onDeactivate(wf)}>停用</button> : null}
-                            {published && !wf.active && <button className="button secondary small" type="button" onClick={() => onRollback(wf)}>设为当前</button>}
+                            {!readOnly && !published && <button className="button secondary small" type="button" onClick={() => onValidate(wf)}>校验</button>}
+                            {!readOnly && !published && <button className="button ghost small" type="button" onClick={() => onPublish(wf)} title="发布不会跳过冒烟和模型启用检查">发布</button>}
+                            {!readOnly && published && wf.active && onDeactivate ? <button className="button secondary small" type="button" title="不再作为默认版本。已经在跑的任务会继续完成。" onClick={() => onDeactivate(wf)}>停用</button> : null}
+                            {!readOnly && published && !wf.active && <button className="button secondary small" type="button" onClick={() => onRollback(wf)}>设为当前</button>}
                           </span>
                         </div>
                         {cacheInspecting === wf.id && (

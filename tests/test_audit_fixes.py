@@ -388,14 +388,14 @@ def test_download_asset_sets_private_cache_headers_and_returns_304(tmp_path, mon
         req1 = SimpleNamespace(method="GET", url=SimpleNamespace(path=f"/api/assets/{asset['id']}/download", netloc="localhost"), headers=Headers({}), state=SimpleNamespace())
         resp1 = _drive_coro(main.security_context(req1, call_dl))
         assert isinstance(resp1, FileResponse)
-        assert resp1.headers["cache-control"] == "private, max-age=86400, immutable"
+        assert resp1.headers["cache-control"] == "private, no-cache"
         assert resp1.headers["etag"] == f'"{asset["sha256"]}"'
         assert resp1.headers["vary"] == "Cookie, Authorization"
 
         req2 = SimpleNamespace(method="GET", url=SimpleNamespace(path=f"/api/assets/{asset['id']}/download", netloc="localhost"), headers=Headers({"If-None-Match": f'"{asset["sha256"]}"'}), state=SimpleNamespace())
         resp2 = _drive_coro(main.security_context(req2, call_dl))
         assert resp2.status_code == 304
-        assert resp2.headers["cache-control"] == "private, max-age=86400, immutable"
+        assert resp2.headers["cache-control"] == "private, no-cache"
     finally:
         store.engine.dispose()
 

@@ -250,6 +250,8 @@ def workflow_graph_preview(
     user=Depends(current_user),
 ):
     """Owner-scoped offline graph preview; drafts are read-only and never executable."""
+    if draft and user.get("role") != "admin":
+        raise APIError("FORBIDDEN", "普通用户仅可预览已发布工作流", 403)
     wb = _workbench(request)
     try:
         result = wb.get_reviewed_graph(

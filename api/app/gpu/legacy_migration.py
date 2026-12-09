@@ -72,7 +72,16 @@ def _identity_from_row(row: dict, field: str) -> str | None:
     return str(value) if value not in (None, "") else None
 
 
-def _owner_account(bind, account_id: str | None, owner_id: str | None) -> str | None:
+def _is_registered_multi_user(bind, owner_id: str | None) -> bool:
+    if not owner_id or "users" not in _tables(bind):
+        return False
+    return (
+        bind.execute(text("SELECT id FROM users WHERE id=:id"), {"id": owner_id}).first()
+        is not None
+    )
+
+
+def _owner_account(bind, account_id: str | None, owner_id: str | None, *, allow_pool: bool = False) -> str | None:
     if not account_id or not owner_id or "gpu_accounts" not in _tables(bind):
         return None
     row = bind.execute(
@@ -81,6 +90,8 @@ def _owner_account(bind, account_id: str | None, owner_id: str | None) -> str | 
     if row is None:
         return None
     if row["owner_id"] != owner_id:
+        if allow_pool and row["owner_id"] == "owner" and _is_registered_multi_user(bind, owner_id):
+            return str(row["id"])
         raise ValueError("legacy account owner mismatch")
     return str(row["id"])
 
@@ -183,7 +194,7 @@ def _sync_row(bind, table: str, row: dict, **values: object) -> dict:
     for field, value in values.items():
         if field not in columns or value is _UNSET:
             continue
-        _validate_identity_owner(bind, field, value, row.get("owner_id"))
+        _validate_identity_owner(bind, field, value, row.get("owner_id"), table=table)
         if value is None:
             if row.get(field, _UNSET) not in (_UNSET, None):
                 updates[field] = None
@@ -249,11 +260,16 @@ def _owner_job(bind, job_id: str | None, owner_id: str | None) -> str | None:
     return str(row["id"])
 
 
-def _validate_identity_owner(bind, field: str, value: object, owner_id: str | None) -> None:
+def _validate_identity_owner(
+    bind, field: str, value: object, owner_id: str | None, *, table: str | None = None
+) -> None:
     if value in (None, "") or owner_id in (None, ""):
         return
+    if field == "account_id":
+        allow_pool = table in {"gpu_jobs", "gpu_executions", "gpu_leases", "gpu_instances"}
+        _owner_account(bind, str(value), owner_id, allow_pool=allow_pool)
+        return
     validators = {
-        "account_id": _owner_account,
         "instance_id": _owner_instance,
         "current_job_id": _owner_job,
     }
@@ -269,8 +285,8 @@ def _repair_typed_json_drift(bind, table: str) -> None:
                 continue
             typed = row.get(field)
             json_value = payload.get(field)
-            _validate_identity_owner(bind, field, typed, row.get("owner_id"))
-            _validate_identity_owner(bind, field, json_value, row.get("owner_id"))
+            _validate_identity_owner(bind, field, typed, row.get("owner_id"), table=table)
+            _validate_identity_owner(bind, field, json_value, row.get("owner_id"), table=table)
             if typed not in (None, ""):
                 if str(json_value) != str(typed):
                     values[field] = typed
@@ -324,7 +340,7 @@ def repair_legacy_identity(bind) -> None:
         legacy = _legacy_lease(row)
         raw_account = _identity_from_row(row, "account_id")
         raw_instance = _identity_from_row(row, "instance_id")
-        account_id = _owner_account(bind, raw_account, owner) if raw_account else accounts.get(owner)
+        account_id = _owner_account(bind, raw_account, owner, allow_pool=True) if raw_account else accounts.get(owner)
         legacy_job_id = payload.get("owner_job_id") or payload.get("current_job_id")
 
         # A new lease is intentionally left alone until InstanceService binds it.
@@ -359,7 +375,7 @@ def repair_legacy_identity(bind) -> None:
             current_job_id = existing["current_job_id"]
             existing_account = _identity_from_row(dict(existing), "account_id")
             if existing_account:
-                account_id = _owner_account(bind, existing_account, owner) or account_id
+                account_id = _owner_account(bind, existing_account, owner, allow_pool=True) or account_id
             instance_values: dict[str, object] = {}
             if account_id:
                 instance_values["account_id"] = account_id
@@ -428,7 +444,7 @@ def repair_legacy_identity(bind) -> None:
         if instance_id is None:
             instance_id = job_to_instance.get((owner, row["id"]))
         raw_account = _identity_from_row(row, "account_id")
-        account_id = _owner_account(bind, raw_account, owner) if raw_account else None
+        account_id = _owner_account(bind, raw_account, owner, allow_pool=True) if raw_account else None
         if account_id is None and lease_key:
             account_id = lease_account.get(lease_key)
         if account_id is None:
@@ -454,7 +470,7 @@ def repair_legacy_identity(bind) -> None:
         if instance_id is None and payload.get("job_id"):
             instance_id = job_to_instance.get((owner, payload["job_id"]))
         raw_account = _identity_from_row(row, "account_id")
-        account_id = _owner_account(bind, raw_account, owner) if raw_account else None
+        account_id = _owner_account(bind, raw_account, owner, allow_pool=True) if raw_account else None
         if account_id is None and lease_key:
             account_id = lease_account.get(lease_key)
         if account_id is None:

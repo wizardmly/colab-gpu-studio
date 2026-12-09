@@ -299,7 +299,13 @@ class MCPGPUExecutor:
         self.owner_id, self.account_id = owner_id, account_id
         self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
         self._owns_client = client is None
-        self.google = google or GoogleService(store, owner_id, account_id=account_id, client=self.client)
+        if google is None:
+            from app.users import credential_owner_for_account
+
+            cred_owner = credential_owner_for_account(store, owner_id, account_id)
+            self.google = GoogleService(store, cred_owner, account_id=account_id, client=self.client)
+        else:
+            self.google = google
         self.endpoint = endpoint.rstrip("/")
         self.timeout = timeout
         if self.endpoint != MCP_ENDPOINT:

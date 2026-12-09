@@ -12,20 +12,31 @@ from .gpu.rates import length_factor, mode_param
 from .gpu.registry import Registry
 from .gpu.repository import Repository
 from .job_schemas import normalize_policy
+from .users import (
+    accessible_accounts,
+    catalog_owner_for_user,
+    credential_owner_for_account,
+    drive_account_for_user,
+    effective_compute_policy,
+    get_user_row,
+    resolve_account_for_user,
+)
 
 
 def repo_registry(st, user):
     repo = Repository(st)
     registry = Registry(repo)
-    registry.bootstrap(user["id"])
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    registry.bootstrap(catalog_owner)
     return repo, registry
 
 
-def _job_estimate(repo, owner, workflow, policy, cfg, params) -> dict:
+def _job_estimate(repo, owner, workflow, policy, cfg, params, *, max_runtime_cap: int | None = None) -> dict:
     """Shown estimate is realistic; budget_units keeps reserving the max-runtime worst case."""
     if policy["provider"] == "mock":
         return {"estimated_units": 0.0, "unit_rate": cfg.unit_rate}
-    cap = min(policy["max_runtime_minutes"], cfg.max_runtime_minutes)
+    runtime_limit = cfg.max_runtime_minutes if max_runtime_cap is None else min(max_runtime_cap, cfg.max_runtime_minutes)
+    cap = min(policy["max_runtime_minutes"], runtime_limit)
     manifest = workflow["manifest"]
     picked = mode_param(manifest)
     mode = params.get(picked[0]) if picked else None
@@ -43,10 +54,11 @@ def _resource(repo, kind, resource_id, user, code, message):
     return value
 
 
-def _account_is_usable(account: dict) -> bool:
+def _account_is_usable(account: dict, *, provider: str = "colab") -> bool:
     status = str(account.get("status", account.get("state", "connected"))).lower()
     return (
-        account.get("enabled", True) is not False
+        (provider == "mock" or (account.get("provider") != "mock" and not account.get("is_mock")))
+        and account.get("enabled", True) is not False
         and account.get("disabled", False) is not True
         and account.get("allow_allocation", True) is not False
         and status not in {"disabled", "needs_reauth", "error", "revoked"}
@@ -57,11 +69,19 @@ def _account_is_usable(account: dict) -> bool:
 def _validate_allocation(repo, user, policy: dict) -> dict:
     """Validate explicit account/instance requests without cross-identity fallback."""
     checked = dict(policy)
+    user_policy = effective_compute_policy(repo, user["id"])
+    if checked["provider"] == "colab" and not user_policy["allow_real_gpu"]:
+        raise APIError("REAL_GPU_FORBIDDEN", "管理员未向当前用户开放真实 GPU 算力权限", 403)
     account = None
     if checked.get("account_id"):
-        account = _resource(repo, "accounts", checked["account_id"], user,
-                            "ACCOUNT_NOT_FOUND", "指定的 Google 账号不存在或不属于当前用户")
-        if not _account_is_usable(account):
+        account = (
+            repo.get("accounts", checked["account_id"], user["id"])
+            if checked["provider"] == "mock"
+            else resolve_account_for_user(repo, user["id"], checked["account_id"])
+        )
+        if not account:
+            raise APIError("ACCOUNT_NOT_FOUND", "指定的 Google 账号不存在或未分配给当前用户", 404)
+        if not _account_is_usable(account, provider=checked["provider"]):
             raise APIError("ACCOUNT_UNAVAILABLE", "指定账号已停用、未授权或不允许自动分配", 409)
 
     if checked.get("instance_id"):
@@ -75,9 +95,14 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
             raise APIError("ACCOUNT_INSTANCE_CONFLICT", "指定账号与实例不属于同一身份", 422)
         if instance_account and not checked.get("account_id"):
             checked["account_id"] = instance_account
-            account = _resource(repo, "accounts", instance_account, user,
-                                "ACCOUNT_NOT_FOUND", "实例所属账号不存在或不属于当前用户")
-            if not _account_is_usable(account):
+            account = (
+                repo.get("accounts", instance_account, user["id"])
+                if checked["provider"] == "mock"
+                else resolve_account_for_user(repo, user["id"], instance_account)
+            )
+            if not account:
+                raise APIError("ACCOUNT_NOT_FOUND", "实例所属账号不存在或未分配给当前用户", 404)
+            if not _account_is_usable(account, provider=checked["provider"]):
                 raise APIError("ACCOUNT_UNAVAILABLE", "实例所属账号已停用或未授权", 409)
         if instance.get("provider") and instance["provider"] != checked["provider"]:
             raise APIError("PROVIDER_INVALID", "指定实例与请求 Provider 不匹配", 422)
@@ -88,28 +113,82 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
     # Automatic account selection is only allowed to inspect eligible accounts;
     # it must never silently fail over from one identity to another.
     if checked["provider"] == "colab" and not checked.get("account_id"):
-        accounts = repo.list("accounts", user["id"])
+        accounts = accessible_accounts(repo, user["id"])
         usable = [item.get("account_id") or item["id"] for item in accounts if _account_is_usable(item)]
-        if accounts and not usable:
-            raise APIError("ACCOUNT_UNAVAILABLE", "没有允许分配且已授权的 Google 账号", 409)
+        if (accounts or user_policy["is_registered"] and not user_policy["is_super_admin"]) and not usable:
+            raise APIError("ACCOUNT_UNAVAILABLE", "没有已分配且允许自动分配的 Google 算力账号，请联系超级管理员", 409)
         # #24: bind the only Colab-connected account before its OAuth status is checked;
         # with several connected accounts the instance service keeps choosing.
         connected = [aid for aid in usable if _google_status(repo, user["id"], aid)["colab"]["connected"]]
         if len(connected) == 1:
             checked["account_id"] = connected[0]
+        elif user_policy.get("is_registered") and not connected and not _google_status(repo, user["id"], None)["colab"]["connected"]:
+            raise APIError("GOOGLE_NOT_CONNECTED", "当前已分配的 Google 账号尚未完成 Colab 授权，请联系超级管理员", 409)
     return checked
 
 
 def _google_status(repo, owner_id, account_id):
     from .gpu.google import GoogleService
 
-    return GoogleService(repo, owner_id, account_id=account_id).status()
+    cred_owner = credential_owner_for_account(repo, owner_id, account_id) or owner_id
+    return GoogleService(repo, cred_owner, account_id=account_id).status()
 
 
 def _resolve_drive_account_id(repo, owner_id, account_id):
     from .gpu.accounts import AccountService
 
-    return AccountService(repo, owner_id).resolve_drive_account_id(account_id)
+    cred_owner = credential_owner_for_account(repo, owner_id, account_id) or owner_id
+    return AccountService(repo, cred_owner).resolve_drive_account_id(account_id)
+
+
+def validate_retry_compute(repo, user, original):
+    user_row = get_user_row(repo, user["id"])
+    if user_row is not None and user_row.get("enabled") is False:
+        raise APIError("USER_DISABLED", "该账号已被管理员停用", 403)
+    snapshot = original.get("snapshot") or {}
+    if (
+        original.get("prep")
+        or any(snapshot.get(k) or original.get(k) for k in ("system_smoke", "workflow_smoke", "prep"))
+        or (original.get("request_body") or {}).get("kind")
+    ):
+        raise APIError("ATTEMPT_RETRY_REJECTED", "special job requires its confirmation entry", 409)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    registry = Registry(repo)
+    bootstrapped = False
+    if original.get("workflow_key") and original.get("workflow_version") is not None:
+        try:
+            workflow = registry.get_workflow(catalog_owner, original["workflow_key"], original["workflow_version"])
+        except KeyError:
+            registry.bootstrap(catalog_owner)
+            bootstrapped = True
+            try:
+                workflow = registry.get_workflow(catalog_owner, original["workflow_key"], original["workflow_version"])
+            except KeyError:
+                workflow = None
+        if workflow is None or workflow.get("state") != "published":
+            raise APIError("WORKFLOW_UNPUBLISHED", "工作流未发布或已停用，不能重试", 409)
+    if original.get("model_id"):
+        model = next((m for m in registry.models(catalog_owner) if m["model_id"] == original["model_id"]), None)
+        if model is None and not bootstrapped:
+            registry.bootstrap(catalog_owner)
+            model = next((m for m in registry.models(catalog_owner) if m["model_id"] == original["model_id"]), None)
+        if not model or not model.get("enabled"):
+            raise APIError("MODEL_UNAVAILABLE", "模型未启用或已停用，不能重试", 409)
+    policy = original.get("execution_policy") or {}
+    if (original.get("provider") or policy.get("provider")) != "colab":
+        return
+    cfg = GpuConfig.from_env()
+    if not cfg.real_enabled or os.getenv("STUDIO_OFFLINE_TEST") == "1":
+        raise APIError("REAL_GPU_DISABLED", "真实 GPU 未启用，不能重试真实任务", 403)
+    # Same-job retry drops the old instance, but keeps its explicit account binding.
+    account_id = original.get("requested_account_id") or policy.get("account_id") or policy.get("requested_account_id")
+    _validate_allocation(repo, user, {"provider": "colab", "account_id": account_id})
+    if account_id and not _google_status(repo, user["id"], account_id)["colab"]["connected"]:
+        raise APIError("GOOGLE_NOT_CONNECTED", "指定 Google Colab 账号需要重新授权", 409)
+    limits = effective_compute_policy(repo, user["id"], cfg)
+    units = original.get("budget_units", original.get("estimated_units"))
+    if units is not None and float(units) > limits["max_job_units"]:
+        raise APIError("GPU_BUDGET_EXCEEDED", "任务预估消耗超过当前用户单任务算力上限", 409)
 
 
 def admit_job(st, user, body, key, *, validate_only=False):
@@ -123,20 +202,24 @@ def admit_job(st, user, body, key, *, validate_only=False):
         return existing
     project = own(st, "projects", body["project_id"], user)
     cfg = GpuConfig.from_env()
-    policy = _validate_allocation(repo, user, normalize_policy(body["execution_policy"]))
+    user_policy = effective_compute_policy(repo, user["id"], cfg)
+    max_runtime_cap = min(int(user_policy["max_runtime_minutes"]), int(cfg.max_runtime_minutes))
+    policy = normalize_policy(body["execution_policy"])
     if policy["provider"] not in {"mock", "colab"}:
         raise APIError("PROVIDER_INVALID", "仅允许已配置的 mock 或 colab Provider")
-    if policy["provider"] == "colab" and not cfg.real_enabled:
+    if policy["provider"] == "colab" and (not cfg.real_enabled or os.getenv("STUDIO_OFFLINE_TEST") == "1"):
         raise APIError("REAL_GPU_DISABLED", "真实 GPU 默认关闭：请先配置 OAuth、费率预算并完成模型审查")
+    policy = _validate_allocation(repo, user, policy)
     if policy["provider"] == "colab" and policy["lifecycle"] in {"smart", "retain"}:
         if os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1" and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1":
             raise APIError("REAL_LIFECYCLE_UNVERIFIED", "真实 GPU 的智能/保留生命周期尚未完成真机验证", 503)
-    workflow = registry.get_workflow(user["id"], body["workflow_key"], body["workflow_version"])
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    workflow = registry.get_workflow(catalog_owner, body["workflow_key"], body["workflow_version"])
     if workflow is None:
         raise APIError("WORKFLOW_UNPUBLISHED", "工作流未发布或与模型不匹配", 404)
     if workflow.get("state") != "published" or workflow["model_id"] != body["model_id"]:
         raise APIError("WORKFLOW_UNPUBLISHED", "工作流未发布或与模型不匹配")
-    model = next((m for m in registry.models(user["id"]) if m["model_id"] == body["model_id"]), None)
+    model = next((m for m in registry.models(catalog_owner) if m["model_id"] == body["model_id"]), None)
     if not model or not model.get("enabled"):
         raise APIError("MODEL_UNAVAILABLE", "模型尚未通过许可、权重与硬件验证")
     if bool(model.get("is_mock")) != (policy["provider"] == "mock"):
@@ -174,9 +257,19 @@ def admit_job(st, user, body, key, *, validate_only=False):
         snapshot["manifest"] = {**snapshot["manifest"], "state": "published", "reviewed": True}
         if cfg.unit_rate is None:
             raise APIError("RATE_UNKNOWN", "未设置可信的估算费率，拒绝开机")
-        status = _google_status(repo, user["id"], policy.get("account_id"))
-        if not status["colab"]["connected"]:
-            raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户")
+        if policy.get("account_id"):
+            status = _google_status(repo, user["id"], policy.get("account_id"))
+            if not status["colab"]["connected"]:
+                raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户")
+        else:
+            usable_connected = [
+                a
+                for a in accessible_accounts(repo, user["id"])
+                if _account_is_usable(a)
+                and _google_status(repo, user["id"], a.get("account_id") or a["id"])["colab"]["connected"]
+            ]
+            if not usable_connected and not _google_status(repo, user["id"], None)["colab"]["connected"]:
+                raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户")
         # Baseline balance so the cleanup stage can measure the real spend. Best effort:
         # a failed sample must never block admission.
         from .gpu import ccu
@@ -191,7 +284,12 @@ def admit_job(st, user, body, key, *, validate_only=False):
         }
     # After the published stamp, so the curated LoRA weight files stay in the manifest the runtime restores.
     if body.get("loras"):
-        _apply_loras(repo, user, workflow, body["loras"], snapshot, policy["provider"])
+        _apply_loras(repo, user, workflow, body["loras"], snapshot, policy["provider"], account_id=policy.get("account_id"))
+    estimate_fields = _job_estimate(repo, user["id"], workflow, policy, cfg, params, max_runtime_cap=max_runtime_cap)
+    if policy["provider"] == "colab" and user_policy.get("is_registered"):
+        budget_needed = float(estimate_fields.get("budget_units") or estimate_fields.get("estimated_units") or 0)
+        if budget_needed > float(user_policy["max_job_units"]):
+            raise APIError("GPU_BUDGET_EXCEEDED", "任务预估消耗超过当前用户单任务算力上限", 409)
     if validate_only:
         return {**body, "execution_policy": policy,
                 "requested_account_id": policy.get("account_id"),
@@ -199,8 +297,8 @@ def admit_job(st, user, body, key, *, validate_only=False):
                 **({"drive_account_id": _resolve_drive_account_id(repo, user["id"], policy.get("account_id"))} if policy.get("account_id") else {}),
                 "snapshot": snapshot, "params": params,
                 "resolved_seed": params.get("seed"),
-                "max_runtime_minutes": min(policy["max_runtime_minutes"], cfg.max_runtime_minutes),
-                **_job_estimate(repo, user["id"], workflow, policy, cfg, params)}
+                "max_runtime_minutes": min(policy["max_runtime_minutes"], max_runtime_cap),
+                **estimate_fields}
     # A worker cannot observe a queued record without its immutable snapshot.
     with st.admission_lock() as acquired:
         if not acquired:
@@ -215,15 +313,15 @@ def admit_job(st, user, body, key, *, validate_only=False):
             "params": params,
             "resolved_seed": params.get("seed"),
             "atelier_project_id": project.get("atelier_project_id"),
-            "max_runtime_minutes": min(policy["max_runtime_minutes"], cfg.max_runtime_minutes),
-            **_job_estimate(repo, user["id"], workflow, policy, cfg, params),
+            "max_runtime_minutes": min(policy["max_runtime_minutes"], max_runtime_cap),
+            **estimate_fields,
         })
         if created:
             repo.event(job["id"], user["id"], "queued", "任务已持久化；手机关闭不会中断队列")
     return job
 
 
-def _apply_loras(repo, user, workflow, picks, snapshot, provider):
+def _apply_loras(repo, user, workflow, picks, snapshot, provider, *, account_id: str | None = None):
     """Curated picks become extra weight files; own picks are Drive files the runtime fetches."""
     if workflow["workflow_key"] not in lora_registry.H3_WORKFLOWS:
         raise APIError("LORA_UNSUPPORTED", "这个工作流不支持自定义 LoRA")
@@ -240,7 +338,7 @@ def _apply_loras(repo, user, workflow, picks, snapshot, provider):
             chain.append((weight["target"].removeprefix("loras/"), float(strength)))
             continue
         if own_files is None:
-            own_files = {} if provider == "mock" else {f["id"]: f for f in _drive(repo, user).list_loras()}
+            own_files = {} if provider == "mock" else {f["id"]: f for f in _drive(repo, user, account_id=account_id).list_loras()}
         found = own_files.get(ref)
         if not found or not lora_registry.is_lora_file(found["name"], found["size"]):
             raise APIError("LORA_NOT_FOUND", "LoRA 文件不在 Drive 的 loras/h3 文件夹里，或不是 1.5GB 以内的 .safetensors")
@@ -258,7 +356,8 @@ def _apply_loras(repo, user, workflow, picks, snapshot, provider):
     snapshot["loras"] = [{"id": p.get("id"), "strength": p.get("strength", 0.8)} for p in picks]
 
 
-def _drive(repo, user):
+def _drive(repo, user, *, account_id: str | None = None):
     from .gpu.drive import DriveStorage
 
-    return DriveStorage({"owner_id": user["id"]}, repo)
+    drive_id, _ = drive_account_for_user(repo, user["id"], account_id)
+    return DriveStorage({"owner_id": user["id"], **({"drive_account_id": drive_id} if drive_id else {})}, repo, account_id=drive_id)

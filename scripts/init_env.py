@@ -21,6 +21,7 @@ def main():
         "SITE_URL": a.site_url.rstrip("/"),
         "DATABASE_URL": "sqlite:///./data/studio.db",
         "DATA_DIR": "./data",
+        "STUDIO_ADMIN_USERNAME": "admin",
         "STUDIO_PASSWORD": secrets.token_urlsafe(24),
         "ENCRYPTION_KEY": Fernet.generate_key().decode(),
         "SESSION_SECRET": secrets.token_urlsafe(48),

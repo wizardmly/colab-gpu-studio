@@ -1,21 +1,19 @@
 """Atelier 新旧任务契约隔离；测试只运行 Mock，不访问收费 GPU。"""
 
 import copy
-import time
 
 import pytest
 from app.config import settings
 from app.db import Store
 from app.main import app
-from app.security import sign_session
+from app.user_routes import issue_session_token
+from app.users import UserService
 from fastapi.testclient import TestClient
 
 
 @pytest.fixture
 def gpu_client(tmp_path, monkeypatch):
     st = Store("sqlite:///" + str(tmp_path / "gpu-api.db"))
-    user = st.create("users", "bootstrap", {"username": "gpu-admin", "role": "admin"})
-    project = st.create("projects", user["id"], {"title": "GPU验收项目"})
     app.state.store = st
     monkeypatch.setattr(settings, "data_dir", tmp_path / "media")
     monkeypatch.setenv("GPU_REAL_ENABLED", "0")
@@ -25,10 +23,10 @@ def gpu_client(tmp_path, monkeypatch):
     from cryptography.fernet import Fernet
 
     monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
+    user = UserService(st).ensure_super_admin()
+    project = st.create("projects", user["id"], {"title": "GPU验收项目"})
     with TestClient(app) as c:
-        token = sign_session(
-            {"uid": user["id"], "role": "admin", "iat": int(time.time()), "exp": time.time() + 3600}
-        )
+        token = issue_session_token(user)
         c.headers["Authorization"] = "Bearer " + token
         yield c, st, user, project, {}
 

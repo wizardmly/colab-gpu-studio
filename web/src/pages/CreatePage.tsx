@@ -92,7 +92,7 @@ export function CreatePanel({
   runtimeChoice, accounts, instances, specs = [], loadingCheck = false, onCheckGpu, onRuntimeChoiceChange,
   loading, error, onSubmit, onApplyPreset, onSavePreset,
   onOpenJobDetail, onCancelJob, onRetryJob,
-  onOpenGallery, onOpenAssets, onOpenJobs, onOpenSettings, onOpenWorkflows, onQuickEnableAccount,
+  onOpenGallery, onOpenAssets, onOpenJobs, onOpenSettings, onOpenWorkflows, onQuickEnableAccount, isAdmin = false,
 }: {
   projectId: string;
   models: GpuModel[];
@@ -150,6 +150,7 @@ export function CreatePanel({
   onOpenSettings?: () => void;
   onOpenWorkflows?: () => void;
   onQuickEnableAccount?: (account: GpuAccount) => void;
+  isAdmin?: boolean;
 }) {
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [customSize, setCustomSize] = useState(false);
@@ -477,10 +478,14 @@ export function CreatePanel({
           <div className={styles.warmBanner} data-tone="attention">
             <span>
               {summary.needsDriveAccount
-                ? `账号「${summary.needsDriveAccount.alias}」还差 Google Drive 授权，完成后才能用 Colab 创作。`
-                : '尚未连接可用的 Google Colab 账号。授权后将自动切回真实 Colab GPU。'}
+                ? (isAdmin
+                  ? `账号「${summary.needsDriveAccount.alias}」还差 Google Drive 授权，完成后才能用 Colab 创作。`
+                  : `已分配账号「${summary.needsDriveAccount.alias}」尚缺 Google Drive 授权，请联系超级管理员处理。`)
+                : (isAdmin
+                  ? '尚未连接可用的 Google Colab 账号。授权后将自动切回真实 Colab GPU。'
+                  : '尚未分配可用的 Google Colab 算力账号，请联系超级管理员分配算力资源。')}
             </span>
-            {onOpenSettings && (
+            {isAdmin && onOpenSettings && (
               <button type="button" className="button small" onClick={onOpenSettings}>前往连接 Google 账号</button>
             )}
           </div>

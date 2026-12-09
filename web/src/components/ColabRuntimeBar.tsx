@@ -55,6 +55,7 @@ export interface ColabRuntimeBarProps {
   onEmergencyStop: () => void;
   onOpenCompute: () => void;
   onOpenSettings: () => void;
+  isAdmin?: boolean;
 }
 
 export function ColabRuntimeBar({
@@ -82,6 +83,7 @@ export function ColabRuntimeBar({
   onEmergencyStop,
   onOpenCompute,
   onOpenSettings,
+  isAdmin = false,
 }: ColabRuntimeBarProps) {
   const [open, setOpen] = useState(false);
   const [enabling, setEnabling] = useState(false);
@@ -207,47 +209,61 @@ export function ColabRuntimeBar({
 
           {realAvailable && !summary.activeAccount && (
             <div className="runtimeNotice">
-              <p className="small">还没有已连接的 Google Colab 账号。先完成 Google 授权才能申请免费或付费 GPU。</p>
-              <button
-                type="button"
-                className="button small"
-                onClick={() => { setOpen(false); onOpenSettings(); }}
-              >
-                连接 Google 账号
-              </button>
+              <p className="small">
+                {isAdmin
+                  ? '还没有已连接的 Google Colab 账号。先完成 Google 授权才能申请免费或付费 GPU。'
+                  : '超级管理员暂未向当前用户分配已授权的 Google Colab 账号，请联系管理员分配算力。'}
+              </p>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => { setOpen(false); onOpenSettings(); }}
+                >
+                  连接 Google 账号
+                </button>
+              )}
             </div>
           )}
 
           {realAvailable && summary.needsDriveAccount && (
             <div className="runtimeNotice">
               <p className="small">
-                账号「{summary.needsDriveAccount.alias}」尚缺 Google Drive 授权，无法缓存模型和回传作品。
+                {isAdmin
+                  ? `账号「${summary.needsDriveAccount.alias}」尚缺 Google Drive 授权，无法缓存模型和回传作品。`
+                  : `已分配账号「${summary.needsDriveAccount.alias}」尚缺 Google Drive 授权，请联系超级管理员完成授权。`}
               </p>
-              <button
-                type="button"
-                className="button small"
-                onClick={() => { setOpen(false); onOpenSettings(); }}
-              >
-                <HardDrive size={14} strokeWidth={1.8} aria-hidden />
-                继续去连接 Google Drive
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="button small"
+                  onClick={() => { setOpen(false); onOpenSettings(); }}
+                >
+                  <HardDrive size={14} strokeWidth={1.8} aria-hidden />
+                  继续去连接 Google Drive
+                </button>
+              )}
             </div>
           )}
 
           {realAvailable && !summary.usableAccounts.length && summary.needsAllocationAccount && (
             <div className="runtimeNotice">
               <p className="small">
-                账号「{summary.needsAllocationAccount.alias}」已连接，但尚未开启「允许分配」或安全预算。
+                {isAdmin
+                  ? `账号「${summary.needsAllocationAccount.alias}」已连接，但尚未开启「允许分配」或安全预算。`
+                  : `账号「${summary.needsAllocationAccount.alias}」尚未开启算力分配，请联系超级管理员启用。`}
               </p>
-              <button
-                type="button"
-                className="button small"
-                disabled={enabling}
-                onClick={() => void quickEnable(summary.needsAllocationAccount!)}
-              >
-                <Power size={14} strokeWidth={1.8} aria-hidden />
-                {enabling ? '开启中…' : `一键启用「${summary.needsAllocationAccount.alias}」算力分配`}
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="button small"
+                  disabled={enabling}
+                  onClick={() => void quickEnable(summary.needsAllocationAccount!)}
+                >
+                  <Power size={14} strokeWidth={1.8} aria-hidden />
+                  {enabling ? '开启中…' : `一键启用「${summary.needsAllocationAccount.alias}」算力分配`}
+                </button>
+              )}
             </div>
           )}
 

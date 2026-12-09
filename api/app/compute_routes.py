@@ -13,14 +13,16 @@ router = APIRouter(prefix="/api/gpu")
 
 
 def _require_account(repo, owner_id: str, account_id: str | None, *, require_allocation: bool = True) -> dict | None:
-    """Resolve an explicit account without allowing owner or state fallback."""
+    """Resolve an explicit own or admin-assigned pool account without silent fallback."""
     if account_id in (None, ""):
         return None
     if not isinstance(account_id, str):
         raise APIError("ACCOUNT_INVALID", "account_id必须为字符串", 422)
-    account = repo.get("accounts", account_id, owner_id)
+    from .users import resolve_account_for_user
+
+    account = resolve_account_for_user(repo, owner_id, account_id)
     if not account:
-        raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或不属于当前用户", 404)
+        raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或未分配给当前用户", 404)
     if account.get("enabled", True) is False or account.get("disabled", False) is True:
         raise APIError("ACCOUNT_DISABLED", "指定的Google账号已停用", 409)
     if require_allocation and account.get("allow_allocation", True) is False:

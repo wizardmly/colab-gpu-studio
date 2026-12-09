@@ -193,6 +193,7 @@ def get_google_config(
     user=Depends(current_user),
     st=Depends(get_store),
 ):
+    admin(user)
     account_id = _account_id(None, query=account_id)
     repo = Repository(st)
     if account_id is not None:

@@ -11,6 +11,7 @@ import os
 import time
 import uuid
 from collections.abc import Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
@@ -288,7 +289,7 @@ class Scheduler:
         if status in {"disabled", "needs_reauth", "error", "revoked"}:
             return False
         allowed = account.get("allowed_projects") or account.get("allowed_project_ids") or account.get("project_ids") or account.get("projects")
-        if allowed and project_id and project_id not in set(allowed):
+        if allowed and project_id not in set(allowed):
             return False
         acct_provider = account.get("provider")
         if provider_name != "mock" and acct_provider not in {None, provider_name, "colab", "google"}:
@@ -392,13 +393,37 @@ class Scheduler:
         if req_acct:
             candidate_accounts = [req_acct]
         else:
-            acct_rows = self._list("accounts", owner_id) if accounts is None else accounts
+            if accounts is None:
+                from app.users import accessible_accounts
+
+                acct_rows = accessible_accounts(self.store, owner_id)
+            else:
+                acct_rows = accounts
             usable = [
                 a.get("account_id") or a["id"]
                 for a in acct_rows
                 if self._account_allows_job(a, job.get("project_id"), provider_name)
             ]
             candidate_accounts = usable
+
+        from app.users import effective_compute_policy
+
+        user_policy = effective_compute_policy(self.store, owner_id, self.config)
+        max_conc = user_policy.get("max_concurrent_instances")
+        if max_conc is not None and provider_name != "mock":
+            live_user_instances = [
+                inst
+                for inst in owner_instances
+                if inst.get("provider", provider_name) != "mock"
+                and str(inst.get("state") or "").lower()
+                in {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "cleanup_pending", "unknown", "quarantined"}
+            ]
+            if len(live_user_instances) >= int(max_conc):
+                return {
+                    "queue_state": "waiting_capacity",
+                    "queue_gpu": gpu_label,
+                    "queue_message": f"已达到当前用户的并发实例上限（{int(max_conc)} 台），正在排队等待前序任务完成",
+                }
 
         if candidate_accounts:
             busy_accounts = {
@@ -442,6 +467,7 @@ class Scheduler:
         if self.instance_service is None:
             return []
         owners = {job.get("owner_id") for job in self._list("jobs") if job.get("owner_id")}
+        owners.update(inst.get("owner_id") for inst in self._list("instances") if inst.get("owner_id"))
         return [item for owner in owners for item in self.instance_service.list(owner)]
 
     def _service_instance_for_job(self, job: dict) -> dict | None:
@@ -494,7 +520,23 @@ class Scheduler:
             else:
                 return job
         try:
-            instance = self._instance_call("allocate", self._instance_job(job))
+            kwargs = {}
+            if self._provider_name(job) == "colab" and not _job_account_id(job):
+                from app.users import accessible_accounts, is_registered_user
+
+                from .google import GoogleService
+
+                owner = job["owner_id"]
+                if is_registered_user(self.store, owner):
+                    eligible = set()
+                    for account in accessible_accounts(self.store, owner):
+                        if self._account_allows_job(account, job.get("project_id"), "colab"):
+                            account_id = account.get("account_id") or account["id"]
+                            with closing(GoogleService(self.store, account["owner_id"], account_id=account_id)) as google:
+                                if google.status()["colab"]["connected"]:
+                                    eligible.add(account_id)
+                    kwargs["verified_account_ids"] = eligible
+            instance = self._instance_call("allocate", self._instance_job(job), **kwargs)
         except Exception as exc:
             return self._begin_failure(job, "gpu_instance_allocation_failed", self._safe_error(exc))
         if instance is None:
@@ -781,14 +823,41 @@ class Scheduler:
     def _provider_name(self, job: dict) -> str:
         return job.get("provider") or (job.get("execution_policy") or {}).get("provider", "mock")
 
+    def _compute_allowed(self, job: dict, account_id: str | None = None) -> bool:
+        if self._provider_name(job) != "colab":
+            return True
+        from app.users import accessible_accounts, effective_compute_policy, resolve_account_for_user
+
+        owner = job["owner_id"]
+        limits = effective_compute_policy(self.store, owner, self.config)
+        if not limits["is_registered"]:
+            return True
+        if not limits["allow_real_gpu"]:
+            return False
+        account_id = account_id or _job_account_id(job)
+        if account_id:
+            account = resolve_account_for_user(self.store, owner, account_id)
+            return bool(account and self._account_allows_job(account, job.get("project_id"), "colab"))
+        if owner == "owner":
+            # Legacy owner-wide OAuth can be materialized as a default account on demand.
+            return True
+        return any(
+            self._account_allows_job(account, job.get("project_id"), "colab")
+            for account in accessible_accounts(self.store, owner)
+        )
+
     def _effective_runtime(self, job: dict) -> int:
+        from app.users import effective_compute_policy
+
+        user_policy = effective_compute_policy(self.store, job.get("owner_id"), self.config)
+        cap = min(int(self.config.max_runtime_minutes), int(user_policy.get("max_runtime_minutes") or self.config.max_runtime_minutes))
         requested = job.get("max_runtime_minutes")
         if requested is None:
             requested = (job.get("execution_policy") or {}).get("max_runtime_minutes")
-        requested = self.config.max_runtime_minutes if requested is None else int(requested)
+        requested = cap if requested is None else int(requested)
         if requested <= 0:
             raise SchedulerError("max runtime must be positive")
-        return min(requested, self.config.max_runtime_minutes)
+        return min(requested, cap)
 
     def _usage_totals(self, owner_id: str, *, exclude_job_id: str | None = None) -> tuple[float, float]:
         now = self.clock()
@@ -823,13 +892,23 @@ class Scheduler:
             units = float(raw_units)
         except (TypeError, ValueError):
             return False, "gpu_budget_invalid", {"error_message": "estimated units are invalid"}
-        if units < 0 or units > self.config.max_job_units:
+        from app.users import effective_compute_policy
+
+        user_policy = effective_compute_policy(self.store, job.get("owner_id"), self.config)
+        max_job_cap = float(user_policy.get("max_job_units") if user_policy.get("is_registered") else self.config.max_job_units)
+        daily_cap = float(user_policy.get("daily_units") if user_policy.get("is_registered") else self.config.daily_units)
+        monthly_cap = float(user_policy.get("monthly_units") if user_policy.get("is_registered") else self.config.monthly_units)
+        if not math.isfinite(units) or units < 0 or units > max_job_cap:
             return False, "gpu_budget_exceeded", {"error_message": "job unit limit exceeded"}
         if is_mock:
             return True, None, {"simulated_units": units}
         daily, monthly = self._usage_totals(job["owner_id"], exclude_job_id=job.get("id"))
-        if daily + units > self.config.daily_units or monthly + units > self.config.monthly_units:
+        if daily + units > daily_cap or monthly + units > monthly_cap:
             return False, "gpu_budget_exceeded", {"error_message": "GPU budget exceeded"}
+        if user_policy.get("is_registered"):
+            global_daily, global_monthly = self._usage_totals(None, exclude_job_id=job.get("id"))
+            if global_daily + units > self.config.daily_units or global_monthly + units > self.config.monthly_units:
+                return False, "gpu_budget_exceeded", {"error_message": "GPU global budget exceeded"}
         return True, None, {"budget_reserved": units}
 
     def _validate(self, job: dict) -> dict:
@@ -841,10 +920,18 @@ class Scheduler:
                 error_code="gpu_disabled",
                 error_message="GPU is disabled",
             )
+        if not self._compute_allowed(job):
+            return self._begin_failure(job, "gpu_account_unavailable", "当前用户的真实算力权限或账号分配已变更")
         try:
             runtime = self._effective_runtime(job)
             provider = self._provider(job)
-            if self._provider_name(job) != "mock" and job.get("requested_spec"):
+            from app.users import is_registered_user
+
+            choose_account_first = (
+                self._is_v020_job(job) and not _job_account_id(job)
+                and is_registered_user(self.store, job["owner_id"])
+            )
+            if self._provider_name(job) != "mock" and job.get("requested_spec") and not choose_account_first:
                 try:
                     self._select_spec(job, provider)
                 except ProviderUnavailable as exc:
@@ -898,11 +985,24 @@ class Scheduler:
         ):
             return False
         drive_account_id = job.get("drive_account_id")
-        if not drive_account_id and job.get("account_id"):
+        from app.users import CATALOG_OWNER_ID, credential_owner_for_account, is_registered_user
+
+        compute_account_id = _job_account_id(job)
+        acct_owner = credential_owner_for_account(self.store, job["owner_id"], compute_account_id) or job["owner_id"]
+        if not drive_account_id and compute_account_id:
             from .accounts import AccountService
 
-            drive_account_id = AccountService(self.store, job["owner_id"]).resolve_drive_account_id(job["account_id"])
+            drive_account_id = AccountService(self.store, acct_owner).resolve_drive_account_id(compute_account_id)
+        if not drive_account_id and job["owner_id"] != CATALOG_OWNER_ID and is_registered_user(self.store, job["owner_id"]):
+            # The provider will restore through the selected account once allocation binds it.
+            return False
         preps = prep_jobs_for(self.store, job["owner_id"], snapshot, drive_account_id=drive_account_id)
+        # Reuse shared completed/in-flight cache preps from the shared catalog/pool owner without exposing their job IDs.
+        shared_preps = (
+            prep_jobs_for(self.store, None, snapshot, drive_account_id=drive_account_id, exact_account=True)
+            if drive_account_id and acct_owner == CATALOG_OWNER_ID
+            else []
+        )
         done = next((p for p in preps if p["state"] == "completed"), None)
         if done:
             if done["id"] == job.get("prep_job_id") and job.get("prep_seconds") is None:
@@ -910,10 +1010,14 @@ class Scheduler:
                 spent = round(sum((done.get("worker_timings") or {}).values()), 1)
                 self._update("jobs", job["id"], {"prep_seconds": spent}, job.get("owner_id"))
             return False
+        if any(p["state"] == "completed" for p in shared_preps):
+            return False
         active = next((p for p in preps if p["state"] in ACTIVE_STATES), None)
         if active:
             if job.get("prep_job_id") != active["id"]:
                 self._update("jobs", job["id"], {"prep_job_id": active["id"]}, job.get("owner_id"))
+            return True
+        if any(p["state"] in ACTIVE_STATES for p in shared_preps):
             return True
         if preps:
             return False
@@ -1434,7 +1538,11 @@ class Scheduler:
     def _wait_for_mcp_cooldown(self, job: dict, executor: Any) -> dict | None:
         if not isinstance(executor, MCPGPUExecutor):
             return None
-        retry_at = self.store.mcp_cooldown_until(job["owner_id"], _job_account_id(job))
+        from app.users import credential_owner_for_account
+
+        acct = _job_account_id(job)
+        cooldown_owner = credential_owner_for_account(self.store, job["owner_id"], acct) or job["owner_id"]
+        retry_at = self.store.mcp_cooldown_until(cooldown_owner, acct)
         if retry_at <= self.clock():
             return None
         return self._update("jobs", job["id"], {
@@ -1443,14 +1551,17 @@ class Scheduler:
         }, job["owner_id"])
 
     def _defer_rate_limited_job(self, job: dict, exc: MCPRateLimited) -> dict:
+        from app.users import credential_owner_for_account
+
         previous_interval = job.get("mcp_poll_interval") or MCP_POLL_INTERVAL
         interval = min(MCP_MAX_COOLDOWN, max(MCP_MIN_COOLDOWN, 2 * previous_interval))
         # The local backoff is capped, but a longer server delay takes precedence.
         retry_at = self.clock() + max(interval, exc.retry_after)
         owner = job["owner_id"]
         account = _job_account_id(job)
-        self.store.extend_mcp_cooldown(owner, account, retry_at)
-        retry_at = self.store.mcp_cooldown_until(owner, account)
+        cooldown_owner = credential_owner_for_account(self.store, owner, account) or owner
+        self.store.extend_mcp_cooldown(cooldown_owner, account, retry_at)
+        retry_at = self.store.mcp_cooldown_until(cooldown_owner, account)
         seconds = max(0, math.ceil(retry_at - self.clock()))
         reason = runtime_log_text(str(exc))[:500]
         return self._set_state(
@@ -2000,14 +2111,16 @@ class Scheduler:
             ]
             waiting.sort(key=lambda j: j.get("queue_order", 0))
             next_job = waiting[0] if waiting else None
-            if next_job and not self._await_prep(next_job):
+            if next_job and self._compute_allowed(next_job, lease.get("account_id")) and not self._await_prep(next_job):
                 with self.db_store.dispatch_lock() as acquired:
                     if not acquired:
                         return job
                     transferred = self.store.handoff_lease(
-                        owner_id, job["id"], next_job["id"], lease["id"], self.clock()
+                        owner_id, job["id"], next_job["id"], lease["id"], self.clock(),
+                        **({"budget_config": self.config} if self._provider_name(job) == "colab" else {}),
                     )
                 if transferred:
+                    self._record_usage(job, lease, self.clock(), runtime_deleted=False)
                     self._event(job, "completed", "Mock outputs verified; lease reused")
                     return self._get("jobs", job["id"], owner_id)
 
@@ -2036,7 +2149,9 @@ class Scheduler:
 
         inst_acct = (sql_instance or {}).get("account_id") or lease.get("account_id") or job.get("account_id")
         actual_spec = self._instance_spec_dict(sql_instance, lease)
-        accounts = self._list("accounts", owner_id)
+        from app.users import accessible_accounts
+
+        accounts = accessible_accounts(self.store, owner_id)
         eligible: list[tuple[tuple, dict, dict]] = []
         for cand in self._list("jobs", owner_id):
             if cand.get("id") == job["id"]:
@@ -2080,6 +2195,8 @@ class Scheduler:
                 if acct_row is not None and not self._account_allows_job(acct_row, cand.get("project_id"), provider_name):
                     continue
             if not self._spec_can_run_job(actual_spec, cand, provider_name):
+                continue
+            if not self._compute_allowed(cand, inst_acct):
                 continue
             if self._await_prep(cand):
                 continue
@@ -2125,6 +2242,7 @@ class Scheduler:
                 self.clock(),
                 allow_spec_handoff=True,
                 next_deadline_epoch=next_deadline,
+                **({"budget_config": self.config} if provider_name == "colab" else {}),
             )
         if not transferred:
             return None
@@ -2171,7 +2289,7 @@ class Scheduler:
                 skip_instance_complete = True
         if self._is_v020_job(job) and job.get("instance_id") and not skip_instance_complete:
             try:
-                job, instance = self._complete_instance(job, final_state == "completed")
+                job, instance = self._complete_instance(job, final_state == "completed" and self._compute_allowed(job))
             except SchedulerError as exc:
                 live = self._cleanup_still_current(job, attempt_id)
                 if live is None:
@@ -2325,6 +2443,8 @@ class Scheduler:
 
     def _advance(self, job: dict) -> dict:
         state = job.get("state")
+        if state in {"waiting_for_capacity", "allocating"} and not self._compute_allowed(job):
+            return self._begin_failure(job, "gpu_account_unavailable", "当前用户的真实算力权限或账号分配已变更")
         if state in TERMINAL_STATES:
             return job
         if job.get("cancel_requested") and state not in {"cleaning_up", "cleanup_pending"}:
@@ -2429,8 +2549,10 @@ class Scheduler:
             if callable(list_fn)
             else None
         )
+        from app.users import accessible_accounts
+
         leases_by_owner = {o: self._leases_for(o) for o in owners}
-        accounts_by_owner = {o: self._list("accounts", o) for o in owners}
+        accounts_by_owner = {o: accessible_accounts(self.store, o) for o in owners}
 
         def _priority(x: dict) -> tuple:
             st = x.get("state")
@@ -2545,6 +2667,7 @@ class Scheduler:
             "provider": lease.get("provider", "mock"),
             "account_id": lease.get("account_id"),
             "instance_id": instance_id,
+            "lease_id": lease["id"],
         }
         handle = self._lease_handle(lease) or self._intent_handle(job, lease)
         if handle is None:
@@ -2728,6 +2851,7 @@ class Scheduler:
             "provider": provider,
             "account_id": account,
             "instance_id": instance_id,
+            "lease_id": lease["id"],
         }
         handle = self._intent_handle(job, lease)
         if not handle:
@@ -2930,20 +3054,28 @@ class Scheduler:
             lease = self._get("leases", lease_id, owner_id)
             if not lease or lease.get("state") != "idle":
                 continue
-            last_ping = float(lease.get("last_keepalive_at") or lease.get("last_active_at") or 0)
-            if interval_seconds > 0 and (now - last_ping) < interval_seconds:
-                continue
             handle = self._lease_handle(lease)
             if not handle:
                 continue
-            checked += 1
             job_stub = {
                 "id": lease.get("owner_job_id") or f"keepalive:{self._instance_id(instance)}",
                 "owner_id": owner_id,
+                "project_id": instance.get("project_id"),
                 "provider": "colab",
                 "account_id": instance.get("account_id") or lease.get("account_id"),
                 "instance_id": self._instance_id(instance),
+                "lease_id": lease_id,
             }
+            if not self._compute_allowed(job_stub):
+                try:
+                    self.instance_service.stop(owner_id, job_stub["instance_id"], f"revoked:{lease_id}")
+                except Exception as exc:  # noqa: BLE001 - concurrent allocate/delete must not abort keepalive loop
+                    logging.getLogger(__name__).warning("revoked retained stop skipped: %s", type(exc).__name__)
+                continue
+            last_ping = float(lease.get("last_keepalive_at") or lease.get("last_active_at") or 0)
+            if interval_seconds > 0 and (now - last_ping) < interval_seconds:
+                continue
+            checked += 1
             try:
                 provider = self._provider(job_stub)
                 keep_fn = getattr(provider, "keep_alive", None)
@@ -3003,7 +3135,14 @@ class Scheduler:
             if job.get("state") not in TERMINAL_STATES:
                 self.cancel(owner_id, job["id"])
                 count += 1
-        return {"owner_id": owner_id, "cancelled": count}
+        stopping = 0
+        if self.instance_service is not None:
+            for instance in self.instance_service.list(owner_id):
+                if instance.get("state") in {"ready", "retained_idle"} and not instance.get("current_job_id"):
+                    instance_id = self._instance_id(instance)
+                    self.instance_service.stop(owner_id, instance_id, f"stop-compute:{instance.get('version', 0)}")
+                    stopping += 1
+        return {"owner_id": owner_id, "cancelled": count, "instances_stopping": stopping}
 
 
 __all__ = ["Scheduler", "SchedulerError", "TERMINAL_STATES", "ACTIVE_STATES"]

@@ -230,7 +230,7 @@ def test_legacy_specs_and_subscription_without_account_id_do_not_select_secondar
     monkeypatch.setattr(main_module, "Repository", lambda _store: MemoryRepo())
     store = object()
     main_module.compute_specs(request(), provider="colab", account_id=None, user={"id": OWNER}, st=store)
-    main_module.subscription(request(), account_id=None, user={"id": OWNER}, st=store)
+    main_module.subscription(request(), account_id=None, user={"id": OWNER, "role": "admin"}, st=store)
     assert captured == [None, None]
 
 

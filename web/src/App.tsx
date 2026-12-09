@@ -6,12 +6,12 @@ import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from '
 import { Sparkles, Zap, Image as ImageIcon, Settings as SettingsIcon, Folder, ChevronDown, X, Plus, Check, Maximize2, Star, Download, Trash2, RotateCcw, Triangle, LogOut, Pencil } from 'lucide-react';
 import {
   apiMessage, assetUrl, batchDeleteAssets, cancelGpuJob, createGpuJob, createGpuBatch, createProject, deleteAsset,
-  apiFetch,
+  apiFetch, getMe, logoutSession,
   getGpuComputeSpecs, getGpuGallery, getGpuInstance, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
   getGpuPresets, getGpuSettings, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects, getReferenceAssets, importGpuWorkflow,
-  isLoggedIn, login, prepareWorkflowCache, publishGpuWorkflow, renameAsset, retryGpuJob, retryGpuAttempt, stopGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
+  isLoggedIn, login, prepareWorkflowCache, publishGpuWorkflow, renameAsset, retryGpuJob, retryGpuAttempt, stopOwnGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, setGpuJobArchived, stopInstance, ApiError, type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
-  type GpuManifest, type GpuModel, type GpuSettings, type GpuUsage, type GpuWorkflow, type Project, type Provider,
+  type GpuManifest, type GpuModel, type GpuSettings, type GpuUsage, type GpuWorkflow, type Project, type Provider, type UserProfile,
 } from './lib/gpu-api';
 import type { GpuAccount, GpuInstance } from './components/AccountDirectory';
 import { ColabRuntimeBar } from './components/ColabRuntimeBar';
@@ -79,7 +79,8 @@ function assetIdsFromParams(params: Record<string, unknown>, validIds: Set<strin
   return Object.values(params).filter((value): value is string => typeof value === 'string' && validIds.has(value));
 }
 
-function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
+function Login({ onLoggedIn }: { onLoggedIn: (user?: UserProfile) => void }) {
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -89,8 +90,8 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     setBusy(true);
     setError('');
     try {
-      await login(password);
-      onLoggedIn();
+      const result = await login(password, username.trim());
+      onLoggedIn(result.user);
     } catch (cause) {
       setError(apiMessage(cause));
     } finally {
@@ -102,11 +103,22 @@ function Login({ onLoggedIn }: { onLoggedIn: () => void }) {
     <main className="login">
       <form className="loginCard" onSubmit={submit}>
         <div className="brand"><span className="brandMark"><Triangle size={16} strokeWidth={1.6} aria-hidden /></span><h1>Colab GPU Studio</h1></div>
-        <p className="muted">输入访问密码进入工作台</p>
+        <p className="muted">输入独立的用户名与密码进入工作台</p>
         <label>
-          访问密码
+          用户名
           <input
             autoFocus
+            type="text"
+            value={username}
+            onChange={(event) => setUsername(event.target.value)}
+            autoComplete="username"
+            placeholder="请输入用户名（管理员默认 admin）"
+            required
+          />
+        </label>
+        <label>
+          密码
+          <input
             type="password"
             value={password}
             onChange={(event) => setPassword(event.target.value)}
@@ -219,17 +231,40 @@ function NewProjectDialog({
 }
 
 export default function App() {
+  const [loggedIn, setLoggedIn] = useState(isLoggedIn());
+  const [user, setUser] = useState<UserProfile>();
+
+  useEffect(() => {
+    const expire = () => {
+      try { localStorage.removeItem(PROJECT_KEY); } catch { /* storage can be unavailable */ }
+      setUser(undefined);
+      setLoggedIn(false);
+    };
+    window.addEventListener('gpu-auth-expired', expire);
+    return () => window.removeEventListener('gpu-auth-expired', expire);
+  }, []);
+
+  if (!loggedIn) {
+    return <Login onLoggedIn={(profile) => { setUser(profile); setLoggedIn(true); }} />;
+  }
+  return <Studio initialUser={user} />;
+}
+
+function Studio({ initialUser }: { initialUser?: UserProfile }) {
   const oauthReturnRef = useRef(
     typeof window !== 'undefined'
       ? parseOAuthReturnLocation(window.location.search, window.location.pathname, window.location.hash)
       : { justConnected: false, cleanUrl: '/' },
   );
-  const [loggedIn, setLoggedIn] = useState(isLoggedIn());
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(initialUser ?? null);
+  const [profileError, setProfileError] = useState('');
+  const isAdmin = currentUser?.id === 'owner' && currentUser.role === 'admin';
   const [tab, setTab] = useState<Tab>(oauthReturnRef.current.justConnected ? '设置' : '创作');
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(initialUser?.role === 'user' ? 'resources' : 'accounts');
   const [gallerySource, setGallerySource] = useState<GallerySource>('generated');
-  function openSettings(section: SettingsSection = 'accounts') {
-    setSettingsSection(section);
+  function openSettings(section?: SettingsSection) {
+    const target = section ?? (isAdmin ? 'accounts' : 'resources');
+    setSettingsSection(!isAdmin && (target === 'accounts' || target === 'users') ? 'resources' : target);
     setTab('设置');
   }
   function openGallery(source: GallerySource = 'generated') {
@@ -400,11 +435,15 @@ export default function App() {
   }, [settings, accounts, runtimeChoice.accountId]);
 
   useEffect(() => {
-    const expire = () => setLoggedIn(false);
-    window.addEventListener('gpu-auth-expired', expire);
-    return () => window.removeEventListener('gpu-auth-expired', expire);
-  }, []);
+    let alive = true;
+    getMe().then(
+      (profile) => { if (alive) setCurrentUser(profile); },
+      (cause) => { if (alive) setProfileError(apiMessage(cause)); },
+    );
+    return () => { alive = false; };
+  }, [loginRefresh]);
 
+  const loggedIn = currentUser !== null;
   useEffect(() => {
     if (!loggedIn) return;
     let alive = true;
@@ -982,9 +1021,10 @@ export default function App() {
 
   async function stopCompute() {
     await action('stop', async () => {
-      await stopGpuCompute();
+      await stopOwnGpuCompute();
       setConfirm(null);
       setError('已发出取消任务请求；未自动释放没有任务的保留实例。');
+      await refreshJobs();
     });
   }
 
@@ -1194,12 +1234,19 @@ export default function App() {
   }, [viewer, detail, stopTarget, confirm, showProjectSheet, showNewProject]);
 
   function handleLogout() {
-    sessionStorage.removeItem('colab-gpu-studio-token');
-    setLoggedIn(false);
+    void action('logout', logoutSession);
   }
 
   if (!loggedIn) {
-    return <Login onLoggedIn={() => { setLoggedIn(true); setLoginRefresh((c) => c + 1); }} />;
+    return (
+      <main>
+        <p role="status">{profileError || '正在读取账号信息…'}</p>
+        {profileError && <button type="button" onClick={() => {
+          setProfileError('');
+          setLoginRefresh((count) => count + 1);
+        }}>重试</button>}
+      </main>
+    );
   }
 
   return (
@@ -1209,7 +1256,11 @@ export default function App() {
           <span className="brandMark"><Triangle size={16} strokeWidth={1.6} aria-hidden /></span>
           <span className="brandText">
             <strong>Colab GPU Studio</strong>
-            <small>{settings?.offline_mode ? '离线演示' : 'Colab 个人创作台'}</small>
+            <small>
+              {currentUser
+                ? `${currentUser.display_name || currentUser.username}${isAdmin ? ' · 超级管理员' : ''}`
+                : settings?.offline_mode ? '离线演示' : 'Colab 多用户工作台'}
+            </small>
           </span>
         </div>
         <div className="topbarActions">
@@ -1231,13 +1282,14 @@ export default function App() {
             specs={specs}
             specsNote={specsNote}
             loadingCheck={loading === 'check'}
+            isAdmin={isAdmin}
             onCheckGpu={() => void checkGpu()}
             onRetainInstance={(instance) => void retainInstance(instance)}
             onCancelRetainInstance={(instance) => void cancelRetainInstance(instance)}
             onStopInstance={(instance) => setStopTarget(instance)}
             onEmergencyStop={() => setConfirm('stop')}
             onOpenCompute={() => openSettings('usage')}
-            onOpenSettings={() => openSettings('accounts')}
+            onOpenSettings={() => openSettings(isAdmin ? 'accounts' : 'resources')}
           />
           <button className="projectChip" type="button" aria-label="切换项目" onClick={() => setShowProjectSheet(true)}>
             <Folder size={15} strokeWidth={1.6} aria-hidden />
@@ -1247,7 +1299,7 @@ export default function App() {
           <button className="iconButton" type="button" aria-label="新建项目" title="新建项目" onClick={() => setShowNewProject(true)}>
             <Plus size={18} strokeWidth={1.6} aria-hidden />
           </button>
-          <button className="iconButton mobileSettings" aria-label="打开设置" onClick={() => openSettings('accounts')}>
+          <button className="iconButton mobileSettings" aria-label="打开设置" onClick={() => openSettings(isAdmin ? 'accounts' : 'resources')}>
             <SettingsIcon size={18} strokeWidth={1.6} aria-hidden />
           </button>
         </div>
@@ -1261,7 +1313,7 @@ export default function App() {
               aria-label={item === '设置' ? '打开设置' : undefined}
               aria-current={tab === item ? 'page' : undefined}
               onClick={() => {
-                if (item === '设置') openSettings('accounts');
+                if (item === '设置') openSettings(isAdmin ? 'accounts' : 'resources');
                 else setTab(item);
               }}>
               <Icon size={21} strokeWidth={1.5} aria-hidden />
@@ -1345,9 +1397,10 @@ export default function App() {
             onOpenGallery={() => openGallery('generated')}
             onOpenAssets={() => openGallery('uploaded')}
             onOpenJobs={() => setTab('任务')}
-            onOpenSettings={() => openSettings('accounts')}
+            onOpenSettings={() => openSettings(isAdmin ? 'accounts' : 'resources')}
             onOpenWorkflows={() => openSettings('workflows')}
-            onQuickEnableAccount={(account) => void quickEnableAccount(account)}
+            onQuickEnableAccount={isAdmin ? (account) => void quickEnableAccount(account) : undefined}
+            isAdmin={isAdmin}
           />
         )}
 
@@ -1391,6 +1444,8 @@ export default function App() {
           <SettingsPanel
             accounts={accounts}
             onAccountsChange={setAccounts}
+            currentUser={currentUser}
+            onUserUpdated={setCurrentUser}
             settings={settings}
             usage={usage}
             instances={instances}

@@ -8,8 +8,10 @@ import os
 import secrets
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import Lock
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, Header, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -20,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .account_routes import router as account_router
-from .admission import _drive, admit_job, repo_registry
+from .admission import _drive, admit_job, repo_registry, validate_retry_compute
 from .atelier_routes import router as atelier_router
 from .batch_routes import build_batch_router
 from .common import APIError, admin, current_user, envelope, get_store, ok, own
@@ -44,13 +46,25 @@ from .job_schemas import JobInput
 from .oauth_config_routes import router as oauth_config_router
 from .presenters import public_asset, public_job
 from .review_routes import router as review_router
-from .security import sign_session
 from .storage import asset_path, delete_asset_file, ensure_thumbnail, sanitize_asset_filename, save_asset
+from .user_routes import issue_session_token, set_session_cookie
+from .user_routes import router as user_router
+from .users import (
+    UserService,
+    catalog_owner_for_user,
+    effective_compute_policy,
+    get_user_row,
+    public_user,
+)
 
 
-def usage(st, owner):
+def usage(st, owner, *, is_admin: bool | None = None):
     repo = Repository(st)
     cfg = GpuConfig.from_env()
+    user_policy = effective_compute_policy(st, owner, cfg)
+    if is_admin is None:
+        row = get_user_row(st, owner)
+        is_admin = True if row is None else (row.get("role") == "admin")
     now = time.time()
     rows = repo.list("usage", owner)
     real = [r for r in rows if not r.get("mock") and not r.get("simulated") and r.get("provider") != "mock"]
@@ -60,13 +74,18 @@ def usage(st, owner):
         for r in real
         if float(r.get("created_epoch", 0)) > now - 86400
     )
+    monthly = sum(
+        float(r.get("units_estimate", r.get("units", 0)) or 0)
+        for r in real
+        if float(r.get("created_epoch", 0)) > now - 31 * 86400
+    )
     leases = [r for r in repo.list("leases", owner) if r.get("state") != "deleted"]
     measured = [r for r in real if r.get("units_actual") is not None]
     measured_actual = sum(float(r.get("units_actual") or 0) for r in measured)
     measured_estimate = sum(float(r.get("units_estimate", r.get("units", 0)) or 0) for r in measured)
     from .gpu import ccu
 
-    ccu_state = ccu.read_state()
+    ccu_state = ccu.read_state() if is_admin else {"snapshots": {}, "anomalies": [], "updated_at": None}
     recent = []
     jobs_sorted = sorted(
         repo.list("jobs", owner), key=lambda item: str(item.get("updated_at") or ""), reverse=True
@@ -81,8 +100,8 @@ def usage(st, owner):
                 "finished_at": job.get("stopped_at") or job.get("updated_at"),
                 "estimated_units": job.get("estimated_units"),
                 "actual_units": job.get("actual_units"),
-                "ccu_before": job.get("ccu_before"),
-                "ccu_after": job.get("ccu_after"),
+                "ccu_before": job.get("ccu_before") if is_admin else None,
+                "ccu_after": job.get("ccu_after") if is_admin else None,
                 "ccu_attribution": job.get("ccu_attribution"),
                 "ccu_source": job.get("ccu_source"),
             }
@@ -91,15 +110,20 @@ def usage(st, owner):
         "estimated_units": estimate if cfg.unit_rate is not None else None,
         "actual_units": measured_actual if measured else None,
         "daily_estimated_units": daily if cfg.unit_rate is not None else None,
+        "monthly_estimated_units": monthly if cfg.unit_rate is not None else None,
         "unit_rate": cfg.unit_rate,
         "rate_unit": "compute_units_per_minute",
         "rate_source": "administrator_estimate" if cfg.unit_rate is not None else "unknown",
-        "daily_limit": cfg.daily_units,
-        "monthly_limit": cfg.monthly_units,
-        "max_job_units": cfg.max_job_units,
-        "max_runtime_minutes": cfg.max_runtime_minutes,
+        "daily_limit": user_policy["daily_units"],
+        "monthly_limit": user_policy["monthly_units"],
+        "max_job_units": user_policy["max_job_units"],
+        "max_runtime_minutes": user_policy["max_runtime_minutes"],
+        "max_concurrent_instances": user_policy["max_concurrent_instances"],
         "active_runtimes": len(leases),
-        "ledger": rows,
+        "ledger": rows if is_admin else [
+            {key: value for key, value in row.items() if key not in {"ccu_before", "ccu_after"}}
+            for row in rows
+        ],
         "reconciliation": {
             "measured_jobs": len(measured),
             "unmeasured_jobs": len(real) - len(measured),
@@ -125,6 +149,7 @@ def usage(st, owner):
 async def lifespan(app):
     if not getattr(app.state, "store", None):
         app.state.store = Store(settings.database_url)
+    UserService(app.state.store).ensure_super_admin()
     from .gpu.instances import InstanceService
     from .gpu.workbench import WorkbenchService
 
@@ -146,6 +171,7 @@ app = FastAPI(title="Colab GPU Studio", version=__version__, lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 router = APIRouter()
 _login_limits = {}
+_login_limits_lock = Lock()
 
 
 @app.middleware("http")
@@ -218,37 +244,43 @@ def health(st=Depends(get_store)):
 
 
 class Login(BaseModel):
+    username: str | None = Field(default=None, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
 
 
 @app.post("/api/auth/login")
-def login(body: Login, request: Request):
-    key = request.client.host if request.client else "unknown"
-    previous = [t for t in _login_limits.get(key, []) if t > time.monotonic() - 60]
-    if len(previous) >= 10:
-        raise APIError("RATE_LIMITED", "登录尝试过于频繁，请稍后重试", 429)
-    previous.append(time.monotonic())
-    _login_limits[key] = previous
-    if not settings.studio_password or not secrets.compare_digest(body.password, settings.studio_password):
-        raise APIError("INVALID_CREDENTIALS", "密码不正确或尚未初始化", 401)
-    token = sign_session(
-        {"uid": "owner", "role": "admin", "iat": int(time.time()), "exp": int(time.time()) + 43200}
+def login(body: Login, request: Request, st=Depends(get_store)):
+    client_host = request.client.host if request.client else "unknown"
+    with _login_limits_lock:
+        now = time.monotonic()
+        for host in list(_login_limits):
+            if _login_limits[host][-1] <= now - 60:
+                del _login_limits[host]
+        if client_host not in _login_limits and len(_login_limits) >= 4096:
+            raise APIError("RATE_LIMITED", "登录尝试过于频繁，请稍后重试", 429)
+        attempts = _login_limits.setdefault(client_host, deque())
+        while attempts and attempts[0] <= now - 60:
+            attempts.popleft()
+        if len(attempts) >= 10:
+            raise APIError("RATE_LIMITED", "登录尝试过于频繁，请稍后重试", 429)
+        attempts.append(now)
+    user_row = UserService(st).authenticate(body.username, body.password)
+    token = issue_session_token(user_row)
+    response = JSONResponse(
+        {
+            "access_token": token,
+            "token_type": "bearer",
+            "expires_in": 43200,
+            "user": {**public_user(user_row), "effective_limits": effective_compute_policy(st, user_row["id"])},
+        }
     )
-    response = JSONResponse({"access_token": token, "token_type": "bearer", "expires_in": 43200})
-    response.set_cookie(
-        "studio_session",
-        token,
-        httponly=True,
-        secure=settings.site_url.startswith("https://"),
-        samesite="lax",
-        max_age=43200,
-    )
+    set_session_cookie(response, token)
     return response
 
 
 @app.get("/api/me")
-def me(user=Depends(current_user)):
-    return user
+def me(user=Depends(current_user), st=Depends(get_store)):
+    return {**user, "effective_limits": effective_compute_policy(st, user["id"], GpuConfig.from_env())}
 
 
 @router.get("/projects")
@@ -285,7 +317,8 @@ def update_project(project_id: str, body: dict, request: Request, user=Depends(c
 
 @router.get("/models")
 def models(request: Request, user=Depends(current_user), st=Depends(get_store)):
-    _, registry = repo_registry(st, user)
+    repo, registry = repo_registry(st, user)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
     return ok(
         [
             {
@@ -293,7 +326,8 @@ def models(request: Request, user=Depends(current_user), st=Depends(get_store)):
                 "display_name": r.get("display_name", r.get("name", r["model_id"])),
                 "reason": r.get("disabled_reason"),
             }
-            for r in registry.models(user["id"])
+            for r in registry.models(catalog_owner)
+            if user.get("role") == "admin" or r.get("enabled")
         ],
         request,
     )
@@ -331,16 +365,25 @@ def register_model(body: dict, request: Request, user=Depends(current_user), st=
 def workflows(
     request: Request, model_id: str | None = None, user=Depends(current_user), st=Depends(get_store)
 ):
-    _, registry = repo_registry(st, user)
-    return ok(registry.workflows(user["id"], model_id), request)
+    repo, registry = repo_registry(st, user)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    rows = registry.workflows(catalog_owner, model_id)
+    if user.get("role") != "admin" and catalog_owner != user["id"]:
+        rows = [row for row in rows if row.get("state") == "published"]
+    return ok(rows, request)
 
 
 @router.get("/workflows/{workflow_id}/schema")
 def workflow_schema(workflow_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
     repo = Repository(st)
-    row = own(repo, "workflows", workflow_id, user)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    row = repo.get("workflows", workflow_id, catalog_owner)
+    if not row or (user.get("role") != "admin" and catalog_owner != user["id"] and row.get("state") != "published"):
+        raise APIError("NOT_FOUND", "工作流不存在或尚未发布", 404)
     manifest = row["manifest"]
-    cap = min(manifest.get("max_runtime_minutes", 30), GpuConfig.from_env().max_runtime_minutes)
+    cfg = GpuConfig.from_env()
+    user_policy = effective_compute_policy(repo, user["id"], cfg)
+    cap = min(manifest.get("max_runtime_minutes", 30), user_policy["max_runtime_minutes"], cfg.max_runtime_minutes)
     spec = manifest.get("compute_spec")
     picked = mode_param(manifest)
     if picked:
@@ -409,6 +452,7 @@ def import_workflow(body: dict, request: Request, user=Depends(current_user), st
 
 @router.post("/workflows/{workflow_id}/validate")
 def validate_workflow(workflow_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
     _, registry = repo_registry(st, user)
     return ok(registry.validate(user["id"], workflow_id), request)
 
@@ -492,7 +536,10 @@ def presets(
 @router.post("/presets")
 def save_preset(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
     repo = Repository(st)
-    workflow = own(repo, "workflows", body.get("workflow_version_id"), user)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    workflow = repo.get("workflows", body.get("workflow_version_id"), catalog_owner)
+    if not workflow or (user.get("role") != "admin" and catalog_owner != user["id"] and workflow.get("state") != "published"):
+        raise APIError("NOT_FOUND", "工作流不存在或尚未发布", 404)
     overrides = body.get("overrides", {})
     resolve_parameters(workflow["manifest"], overrides)
     row = repo.create(
@@ -629,14 +676,20 @@ def retry_job(job_id: str, request: Request, user=Depends(current_user), st=Depe
 @router.post('/jobs/{job_id}/attempts')
 def retry_attempt(job_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
     repo = Repository(st)
-    original = own(repo, 'jobs', job_id, user)
-    provider = original.get('provider', (original.get('execution_policy') or {}).get('provider', 'mock'))
-    if provider == 'colab' and not GpuConfig.from_env().real_enabled:
-        raise APIError('REAL_GPU_DISABLED', '真实 GPU 未启用，不能重试真实任务', 403)
-    try:
-        job = repo.retry_attempt(job_id, user['id'], request.headers.get('Idempotency-Key'))
-    except ValueError as exc:
-        raise APIError('ATTEMPT_RETRY_REJECTED', str(exc), 409) from exc
+    key = request.headers.get("Idempotency-Key")
+    # Bootstrap shared catalog before acquiring admission_lock to preserve dispatch->admission lock order.
+    Registry(repo).bootstrap(catalog_owner_for_user(repo, user["id"]))
+    with st.admission_lock() as acquired:
+        if not acquired:
+            raise APIError("SCHEDULER_BUSY", "请沿用幂等键稍后重试", 503, True)
+        original = own(repo, "jobs", job_id, user)
+        if key and key in (original.get("attempt_retry_keys") or []):
+            return ok(public_job(original), request, 202)
+        validate_retry_compute(repo, user, original)
+        try:
+            job = repo.retry_attempt(job_id, user["id"], key)
+        except ValueError as exc:
+            raise APIError("ATTEMPT_RETRY_REJECTED", str(exc), 409) from exc
     return ok(public_job(job), request, 202)
 
 
@@ -704,7 +757,7 @@ async def upload_asset(
 
 def _asset_cache_headers(etag: str) -> dict[str, str]:
     return {
-        "Cache-Control": "private, max-age=86400, immutable",
+        "Cache-Control": "private, no-cache",
         "ETag": etag,
         "Vary": "Cookie, Authorization",
     }
@@ -803,21 +856,44 @@ def delete_asset(asset_id: str, request: Request, user=Depends(current_user), st
 
 @router.get("/usage")
 def get_usage(request: Request, user=Depends(current_user), st=Depends(get_store)):
-    return ok(usage(st, user["id"]), request)
+    return ok(usage(st, user["id"], is_admin=(user.get("role") == "admin")), request)
 
 
 @router.get("/settings")
 def get_settings(request: Request, user=Depends(current_user), st=Depends(get_store)):
+    from .gpu.accounts import AccountService
     from .gpu.google import GoogleService
 
     cfg = GpuConfig.from_env()
+    repo = Repository(st)
+    is_admin_user = user.get("role") == "admin"
+    user_policy = effective_compute_policy(st, user["id"], cfg)
+    if is_admin_user:
+        google_status = GoogleService(repo, user["id"]).status()
+    else:
+        assigned = AccountService.list_for_member(repo, user["id"])
+        google_status = {
+            "colab": {
+                "connected": any(a.get("authorization", {}).get("colab", {}).get("connected") for a in assigned),
+                "configured": bool(assigned),
+            },
+            "drive": {
+                "connected": any(a.get("authorization", {}).get("drive", {}).get("connected") for a in assigned),
+                "configured": bool(assigned),
+            },
+        }
     return ok(
         {
             "offline_mode": os.getenv("STUDIO_OFFLINE_TEST") == "1",
             "provider_default": "mock",
-            "real_enabled": cfg.real_enabled,
-            "google": GoogleService(Repository(st), user["id"]).status(),
-            "budget": usage(st, user["id"]),
+            "real_enabled": bool(cfg.real_enabled and user_policy["allow_real_gpu"]),
+            "server_real_enabled": cfg.real_enabled,
+            "allow_real_gpu": user_policy["allow_real_gpu"],
+            "role": user.get("role", "user"),
+            "is_super_admin": is_admin_user,
+            "effective_limits": user_policy,
+            "google": google_status,
+            "budget": usage(st, user["id"], is_admin=is_admin_user),
             "storage": os.getenv("GPU_STORAGE", "local"),
             "independent": True,
         },
@@ -839,14 +915,30 @@ def compute_specs(
         raise APIError("PROVIDER_INVALID", "不支持该 Provider")
     if os.getenv("STUDIO_OFFLINE_TEST") == "1":
         raise APIError("OFFLINE_MODE", "站点处于离线测试模式，不能连接 Colab。可改查模拟 GPU。", status=409)
-    if not GpuConfig.from_env().real_enabled:
+    cfg = GpuConfig.from_env()
+    if not cfg.real_enabled:
         raise APIError("REAL_GPU_DISABLED", "真实 GPU 未启用，不能连接 Colab。可改查模拟 GPU。", status=409)
     repo = Repository(st)
-    _require_account(repo, user["id"], account_id, require_allocation=False)
+    user_policy = effective_compute_policy(repo, user["id"], cfg)
+    if not user_policy["allow_real_gpu"]:
+        raise APIError("REAL_GPU_FORBIDDEN", "管理员未向当前用户开放真实 GPU 算力权限", status=403)
+    target_account_id = account_id or None
+    if target_account_id:
+        _require_account(repo, user["id"], target_account_id, require_allocation=False)
+    elif user_policy["is_registered"] and not user_policy["is_super_admin"]:
+        from .gpu.accounts import AccountService
+
+        assigned = [
+            a for a in AccountService.list_for_member(repo, user["id"])
+            if a.get("authorization", {}).get("colab", {}).get("connected")
+        ]
+        if not assigned:
+            raise APIError("ACCOUNT_UNAVAILABLE", "当前用户尚未分配已连接的 Google Colab 账号", status=409)
+        target_account_id = assigned[0]["account_id"]
     from .gpu.colab import GoogleColabProvider
 
     try:
-        return ok(GoogleColabProvider(repo, user["id"], account_id=account_id or None).list_specs(), request)
+        return ok(GoogleColabProvider(repo, user["id"], account_id=target_account_id).list_specs(), request)
     except APIError:
         raise
     except Exception as exc:
@@ -860,6 +952,7 @@ def subscription(
     user=Depends(current_user),
     st=Depends(get_store),
 ):
+    admin(user)
     from .gpu.colab import GoogleColabProvider
 
     repo = Repository(st)
@@ -867,14 +960,35 @@ def subscription(
     return ok(GoogleColabProvider(repo, user["id"], account_id=account_id or None).subscription(), request)
 
 
-@router.post("/admin/compute/stop")
-def emergency_stop(request: Request, user=Depends(current_user), st=Depends(get_store)):
-    admin(user)
+@router.post("/compute/stop")
+def stop_own_compute(request: Request, user=Depends(current_user), st=Depends(get_store)):
     return ok(Scheduler(st).stop(user["id"]), request)
+
+
+@router.post("/admin/compute/stop")
+def emergency_stop(
+    request: Request,
+    body: dict | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):
+    admin(user)
+    scheduler = Scheduler(st)
+    if isinstance(body, dict) and body.get("all_users") is True:
+        repo = Repository(st)
+        owners = {row["owner_id"] for kind in ("jobs", "instances") for row in repo.list(kind) if row.get("owner_id")}
+        results = [scheduler.stop(owner) for owner in sorted(owners)]
+        return ok({
+            "scope": "all_users",
+            "cancelled": sum(row["cancelled"] for row in results),
+            "instances_stopping": sum(row["instances_stopping"] for row in results),
+        }, request)
+    return ok(scheduler.stop(user["id"]), request)
 
 
 @router.post("/auth/google/start")
 def google_start(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
     from .gpu.google import GoogleService
 
     result = GoogleService(Repository(st), user["id"]).start(body.get("purpose"))
@@ -891,9 +1005,17 @@ def google_callback(code: str, state: str, st=Depends(get_store)):
 
 @router.post("/auth/google/disconnect")
 def google_disconnect(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    from .gpu.accounts import AccountService
     from .gpu.google import GoogleService
 
-    return ok(GoogleService(Repository(st), user["id"]).disconnect(body.get("purpose")), request)
+    repo = Repository(st)
+    owner = user["id"]
+    with st.admission_lock() as acquired:
+        if not acquired:
+            raise APIError("ACCOUNT_BUSY", "算力账号正在更新，请稍后重试", 503, True)
+        AccountService(repo, owner).require_no_active_resources(AccountService.default_account_id(owner), include_unscoped=True)
+        return ok(GoogleService(repo, owner).disconnect(body.get("purpose")), request)
 
 
 # White-listed Agent API: it is not a shell and has no budget or compute-create tool.
@@ -911,6 +1033,13 @@ AGENT_TOOLS = {
     "storage.list_project_files",
     "usage.inspect",
 }
+_CATALOG_AGENT_TOOLS = {"model.register_draft", "workflow.import_draft", "workflow.validate"}
+
+
+def allowed_agent_tools(user):
+    if user["id"] == "owner" and user["role"] in {"admin", "agent"}:
+        return AGENT_TOOLS
+    return AGENT_TOOLS - _CATALOG_AGENT_TOOLS
 
 
 def agent_user(request):
@@ -918,29 +1047,41 @@ def agent_user(request):
     expected = os.getenv("GPU_AGENT_TOKEN", "")
     owner = os.getenv("GPU_AGENT_OWNER_ID", "")
     if expected and owner and supplied and secrets.compare_digest(supplied, expected):
+        row = get_user_row(get_store(request), owner)
+        if (row and row.get("enabled") is False) or (not row and owner.startswith("user-")):
+            raise APIError("FORBIDDEN", "Agent 所绑定的用户不可用", 403)
         return {"id": owner, "role": "agent"}
     return current_user(request)
 
 
 @router.get("/agent/tools")
 def agent_tools(request: Request):
-    agent_user(request)
-    return ok(sorted(AGENT_TOOLS), request)
+    return ok(sorted(allowed_agent_tools(agent_user(request))), request)
 
 
 @router.post("/agent/invoke")
 def agent_invoke(body: dict, request: Request, st=Depends(get_store)):
     user = agent_user(request)
     tool, args = body.get("tool"), body.get("arguments", {})
-    if tool not in AGENT_TOOLS or not isinstance(args, dict):
+    if tool not in allowed_agent_tools(user) or not isinstance(args, dict):
         raise APIError("TOOL_FORBIDDEN", "Agent 不具备该工具权限；预算、发布与直接开机不可绕过", 403)
     repo, registry = repo_registry(st, user)
     if tool == "usage.inspect":
-        result = usage(st, user["id"])
+        result = usage(st, user["id"], is_admin=(user.get("role") == "admin"))
     elif tool in {"workflow.list", "model.list"}:
-        result = registry.workflows(user["id"]) if tool == "workflow.list" else registry.models(user["id"])
+        catalog_owner = catalog_owner_for_user(repo, user["id"])
+        result = registry.workflows(catalog_owner) if tool == "workflow.list" else registry.models(catalog_owner)
+        if user["id"] != "owner":
+            result = [row for row in result if row.get("state") == "published"] if tool == "workflow.list" else [
+                row for row in result if row.get("enabled")
+            ]
     elif tool == "model.inspect":
-        result = next((m for m in registry.models(user["id"]) if m["model_id"] == args.get("model_id")), None)
+        catalog_owner = catalog_owner_for_user(repo, user["id"])
+        result = next(
+            (m for m in registry.models(catalog_owner)
+             if m["model_id"] == args.get("model_id") and (user["id"] == "owner" or m.get("enabled"))),
+            None,
+        )
     elif tool == "model.register_draft":
         if not args.get("model_id"):
             raise APIError("MODEL_INVALID", "缺少模型 ID")
@@ -980,6 +1121,7 @@ def agent_invoke(body: dict, request: Request, st=Depends(get_store)):
 
 if os.getenv("STUDIO_ATELIER_ENABLED", "0").strip().lower() in {"1", "true"}:
     app.include_router(atelier_router)
+app.include_router(user_router)
 app.include_router(account_router)
 app.include_router(instance_router)
 app.include_router(history_router)

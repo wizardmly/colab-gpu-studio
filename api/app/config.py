@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/studio.db"
     data_dir: Path = Path("./data")
     site_url: str = "http://localhost:8788"
+    studio_admin_username: str = "admin"
     studio_password: str = ""
     encryption_key: str = ""
     session_secret: str = ""

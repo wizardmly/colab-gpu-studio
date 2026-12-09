@@ -63,7 +63,7 @@ def test_save_asset_pregenerates_thumbnail_and_endpoint_serves_cached_file_witho
     assert isinstance(resp, FileResponse)
     assert resp.path == thumb
     assert resp.media_type == "image/webp"
-    assert resp.headers["cache-control"] == "private, max-age=86400, immutable"
+    assert resp.headers["cache-control"] == "private, no-cache"
     assert resp.headers["etag"] == f'"{asset["sha256"]}-480"'
     assert resp.headers["vary"] == "Cookie, Authorization"
 
@@ -97,7 +97,7 @@ def test_thumbnail_lazily_generates_for_legacy_asset_and_supports_etag_304(tmp_p
     r_304 = main.thumbnail(asset["id"], _fake_request(headers={"If-None-Match": etag}), user=user, st=store)
     assert r_304.status_code == 304
     assert r_304.headers["etag"] == etag
-    assert r_304.headers["cache-control"] == "private, max-age=86400, immutable"
+    assert r_304.headers["cache-control"] == "private, no-cache"
 
     r_weak_304 = main.thumbnail(
         asset["id"], _fake_request(headers={"If-None-Match": f"W/{etag}"}), user=user, st=store

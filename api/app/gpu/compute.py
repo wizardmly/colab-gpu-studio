@@ -359,7 +359,10 @@ def default_provider_factory(
     if name == "colab":
         from .colab import GoogleColabProvider
 
-        return GoogleColabProvider(store, owner_id or job.get("owner_id"), account_id=_job_account_id(job))
+        return GoogleColabProvider(
+            store, owner_id or job.get("owner_id"), account_id=_job_account_id(job),
+            **({"lease_id": job["lease_id"]} if job.get("lease_id") else {}),
+        )
     return DisabledProvider(f"unknown GPU provider: {name}")
 
 

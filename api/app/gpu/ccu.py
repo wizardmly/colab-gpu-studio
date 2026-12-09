@@ -93,9 +93,12 @@ def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeo
         return None
     provider = None
     try:
+        from app.users import credential_owner_for_account
+
         from .colab import GoogleColabProvider
 
-        provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
+        cred_owner = credential_owner_for_account(repo, owner_id, account_id)
+        provider = GoogleColabProvider(repo, cred_owner, account_id=account_id, timeout=timeout)
         payload = provider.subscription()
         sample = normalize_subscription(payload)
         if sample["balance"] is None:
@@ -124,7 +127,8 @@ def active_lease_count(repo, owner_id: str, account_id: str | None, *, exclude_l
     if not account_id:
         return 0
     total = 0
-    for lease in repo.list("leases", owner_id):
+    # Scan across all owners because a shared pool Google account can serve multiple users.
+    for lease in repo.list("leases"):
         if lease.get("account_id") != account_id:
             continue
         if lease.get("state") not in ACTIVE_LEASE_STATES:
@@ -139,7 +143,7 @@ def active_job_count(repo, owner_id: str, account_id: str | None) -> int:
     if not account_id:
         return 0
     total = 0
-    for job in repo.list("jobs", owner_id):
+    for job in repo.list("jobs"):
         if job.get("account_id") != account_id:
             continue
         if job.get("state") in TERMINAL_JOB_STATES:

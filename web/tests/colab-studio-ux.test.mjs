@@ -422,6 +422,7 @@ test('SettingsPanel SSR renders 5 secondary menu items and usage/resources panel
   const noop = () => {};
 
   const settingsBaseProps = {
+    currentUser: { id: 'owner', username: 'admin', role: 'admin' },
     settings: realSettings,
     workflows: [],
     error: '',

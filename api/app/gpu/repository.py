@@ -620,6 +620,7 @@ class Repository:
         *,
         allow_spec_handoff: bool = False,
         next_deadline_epoch: float | None = None,
+        budget_config=None,
     ):
         """Transfer a lease under the same admission fence as allocation/bind."""
         with self.store.admission_lock(timeout=1.0) as acquired:
@@ -633,6 +634,7 @@ class Repository:
                 now,
                 allow_spec_handoff=allow_spec_handoff,
                 next_deadline_epoch=next_deadline_epoch,
+                budget_config=budget_config,
             )
 
     def _handoff_lease_locked(
@@ -645,6 +647,7 @@ class Repository:
         *,
         allow_spec_handoff: bool = False,
         next_deadline_epoch: float | None = None,
+        budget_config=None,
     ):
         """Finish old job and transfer exclusive lease ownership in one DB transaction."""
         with self.store.db_lock(), self.store.Session.begin() as session:
@@ -712,6 +715,22 @@ class Repository:
                 if instance.state in {'deleted', 'unknown', 'releasing', 'cleanup_pending', 'quarantined'}:
                     return False
             target_account = account_id if instance is not None else lease_account
+            handoff_reserved_units = None
+            if budget_config is not None and lease.data.get("provider") == "colab":
+                from .instances import InstanceService, InstanceServiceError
+
+                service = InstanceService(self, clock=lambda: now, config=budget_config)
+                user_policy = service._user_policy(session, owner_id)
+                if user_policy["is_registered"]:
+                    account = service._account_row(session, target_account, owner_id)
+                    if not user_policy["allow_real_gpu"] or account is None or not service._account_legal(
+                        account, owner_id, following.project_id, "colab", allow_pool=True
+                    ):
+                        return False
+                    try:
+                        handoff_reserved_units = service._reserve_budget(session, self._row(following), account, "colab")
+                    except InstanceServiceError:
+                        return False
             following_req_acct = (following.data or {}).get('requested_account_id') or ((following.data or {}).get('execution_policy') or {}).get('account_id')
             if following_req_acct not in {None, '', target_account}:
                 return False
@@ -780,6 +799,7 @@ class Repository:
                 'queue_state': None,
                 'queue_gpu': None,
                 'queue_message': None,
+                **({'budget_reserved': float(handoff_reserved_units)} if handoff_reserved_units is not None else {}),
                 **({'instance_id': instance.id, 'account_id': account_id} if instance is not None else {}),
             }
             if instance is not None:
@@ -813,6 +833,11 @@ class Repository:
                 )
                 next_policy = (following.data or {}).get('execution_policy') or {}
                 next_lifecycle = next_policy.get('lifecycle') or (following.data or {}).get('lifecycle') or 'save'
+                next_budget_reserved = (
+                    float(instance_data.get('budget_reserved') or 0.0) + float(handoff_reserved_units)
+                    if handoff_reserved_units is not None
+                    else float((following.data or {}).get('budget_reserved') or instance_data.get('budget_reserved') or 0.0)
+                )
                 instance_data.update(
                     current_job_id=next_job_id,
                     instance_id=instance.id,
@@ -821,7 +846,7 @@ class Repository:
                     last_seen_at=now,
                     runtime_deleted=False,
                     state='allocating',
-                    budget_reserved=float((following.data or {}).get('budget_reserved') or instance_data.get('budget_reserved') or 0.0),
+                    budget_reserved=next_budget_reserved,
                     **({} if explicit_override else {'retention_mode': next_lifecycle}),
                     **({'compatibility_signature': following.data['compatibility_signature']} if following.data.get('compatibility_signature') else {}),
                     **({'hard_deadline_at': new_deadline} if hard_source == 'lease_deadline' else {}),
@@ -1396,7 +1421,7 @@ class Repository:
             )
             for k in self._RETRY_TRANSIENT_FIELDS | {
                 "account_id", "archived_at", "exhausted_spec_keys", "alloc_retry_count", "alloc_retry_at",
-                "requested_spec", "avoid_instance_ids",
+                "requested_spec", "avoid_instance_ids", "drive_account_id", "prep_job_id", "prep_seconds",
             }:
                 data.pop(k, None)
             policy = data.get("execution_policy")

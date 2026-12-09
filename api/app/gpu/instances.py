@@ -172,10 +172,12 @@ class InstanceService:
     def _account_id(self, row):
         return self._value(self._data(row), "account_id", default=row.id)
 
-    def _account_legal(self, row, owner_id, project_id, provider):
-        if row.owner_id != owner_id:
+    def _account_legal(self, row, owner_id, project_id, provider, *, allow_pool: bool = False):
+        if row.owner_id != owner_id and not allow_pool:
             return False
         data = self._data(row)
+        if data.get("removed"):
+            return False
         status = self._value(data, "auth_status", "status", "connection_status", default="connected")
         connected = self._value(data, "connected", default=status == "connected")
         if connected is not True or data.get("enabled", True) is not True or data.get("allow_allocation", True) is not True:
@@ -187,6 +189,82 @@ class InstanceService:
         if provider != "mock" and account_provider not in {None, provider, "colab", "google"}:
             return False
         return True
+
+    def _user_row(self, session, owner_id):
+        if not owner_id:
+            return None
+        from app.db import UserRow
+
+        row = session.scalar(select(UserRow).where(UserRow.id == owner_id))
+        return None if row is None else self._dict(row)
+
+    def _user_policy(self, session, owner_id):
+        from app.users import SUPER_ADMIN_ID, normalize_compute_policy
+
+        cfg_daily = self._cfg("daily_units")
+        cfg_monthly = self._cfg("monthly_units")
+        cfg_max_job = self._cfg("max_job_units")
+        cfg_max_rt = self._cfg("max_runtime_minutes", 30)
+        row = self._user_row(session, owner_id)
+        if row is None:
+            is_super = owner_id == SUPER_ADMIN_ID
+            return {
+                "is_registered": False,
+                "is_super_admin": is_super,
+                "allow_real_gpu": True,
+                "account_access": "all" if is_super else "assigned",
+                "allowed_account_ids": [],
+                "daily_units": cfg_daily,
+                "monthly_units": cfg_monthly,
+                "max_job_units": cfg_max_job,
+                "max_runtime_minutes": cfg_max_rt,
+                "max_concurrent_instances": None,
+            }
+        is_super = row.get("id") == SUPER_ADMIN_ID
+        policy = normalize_compute_policy(row.get("compute_policy"), is_super_admin=is_super)
+        daily = cfg_daily if policy["daily_units"] is None else (
+            float(policy["daily_units"]) if cfg_daily is None else min(float(policy["daily_units"]), float(cfg_daily))
+        )
+        monthly = cfg_monthly if policy["monthly_units"] is None else (
+            float(policy["monthly_units"]) if cfg_monthly is None else min(float(policy["monthly_units"]), float(cfg_monthly))
+        )
+        max_job = cfg_max_job if policy["max_job_units"] is None else (
+            float(policy["max_job_units"]) if cfg_max_job is None else min(float(policy["max_job_units"]), float(cfg_max_job))
+        )
+        max_rt = cfg_max_rt if policy["max_runtime_minutes"] is None else min(int(policy["max_runtime_minutes"]), int(cfg_max_rt))
+        return {
+            "is_registered": True,
+            "is_super_admin": is_super,
+            "allow_real_gpu": bool(policy["allow_real_gpu"] and row.get("enabled") is not False),
+            "account_access": policy["account_access"],
+            "allowed_account_ids": list(policy["allowed_account_ids"]),
+            "daily_units": daily,
+            "monthly_units": monthly,
+            "max_job_units": max_job,
+            "max_runtime_minutes": max_rt,
+            "max_concurrent_instances": policy["max_concurrent_instances"],
+        }
+
+    def _pool_account_rows(self, session, owner_id):
+        from app.users import SUPER_ADMIN_ID
+
+        own = [r for r in self._rows(session, "accounts", owner_id) if not self._data(r).get("removed")]
+        if owner_id == SUPER_ADMIN_ID:
+            return own
+        policy = self._user_policy(session, owner_id)
+        if not policy["is_registered"]:
+            return own
+        if not policy["allow_real_gpu"] or policy["account_access"] == "none":
+            return []
+        pool = [
+            row for row in self._rows(session, "accounts", SUPER_ADMIN_ID)
+            if not self._data(row).get("removed") and self._data(row).get("provider") != "mock"
+            and not self._data(row).get("is_mock")
+        ]
+        if policy["account_access"] == "all":
+            return pool
+        allowed = set(policy["allowed_account_ids"])
+        return [row for row in pool if self._account_id(row) in allowed or row.id in allowed]
 
     def _make_mock_account(self, session, owner_id):
         model = self._model("accounts")
@@ -210,23 +288,30 @@ class InstanceService:
         session.flush()
         return row
 
-    def _legal_accounts(self, session, owner_id, project_id, provider, requested):
-        rows = self._rows(session, "accounts", owner_id)
+    def _legal_accounts(self, session, owner_id, project_id, provider, requested, verified_ids=None):
+        if provider == "mock":
+            rows = self._rows(session, "accounts", owner_id)
+            allow_pool = False
+        else:
+            rows = self._pool_account_rows(session, owner_id)
+            allow_pool = True
+        if verified_ids is not None:
+            rows = [row for row in rows if self._account_id(row) in verified_ids]
         if requested:
             row = next((r for r in rows if self._account_id(r) == requested or r.id == requested), None)
             if row is None:
                 raise AllocationError("指定账号不存在")
-            if not self._account_legal(row, owner_id, project_id, provider):
+            if not self._account_legal(row, owner_id, project_id, provider, allow_pool=allow_pool):
                 raise AllocationError("指定账号未连接、已禁用或不允许该项目")
             return [row]
-        legal = [r for r in rows if self._account_legal(r, owner_id, project_id, provider)]
+        legal = [r for r in rows if self._account_legal(r, owner_id, project_id, provider, allow_pool=allow_pool)]
         if not legal and provider == "mock":
             legal = [self._make_mock_account(session, owner_id)]
         if not legal:
             raise AllocationError("没有可分配的授权账号")
         return sorted(legal, key=lambda row: self._account_id(row))
 
-    def _estimate_units(self, job, provider):
+    def _estimate_units(self, job, provider, *, session=None):
         if provider == "mock":
             return 0.0
         rate = self._cfg("unit_rate")
@@ -249,6 +334,10 @@ class InstanceService:
         if not math.isfinite(units) or units < 0:
             raise BudgetError("GPU budget estimate is invalid")
         maximum = self._cfg("max_job_units")
+        if session is not None:
+            user_policy = self._user_policy(session, job.get("owner_id"))
+            if user_policy.get("is_registered") and user_policy.get("max_job_units") is not None:
+                maximum = user_policy["max_job_units"] if maximum is None else min(float(maximum), float(user_policy["max_job_units"]))
         if maximum is not None and units > float(maximum):
             raise BudgetError("GPU budget exceeded")
         return units
@@ -278,13 +367,15 @@ class InstanceService:
             raise BudgetError("GPU account budget is invalid")
         return daily, monthly
 
-    def _budget_totals(self, session, owner_id, account_id=None):
+    def _budget_totals(self, session, owner_id, account_id=None, *, legacy_account_owner=None):
         """Return billed usage plus every still-live instance reservation."""
         now = float(self.clock())
         daily = monthly = 0.0
         for row in self._rows(session, "instance_usage_segments", owner_id):
             data = self._data(row)
-            if account_id is not None and data.get("account_id") not in {None, account_id}:
+            if account_id is not None and data.get("account_id") != account_id and not (
+                data.get("account_id") is None and row.owner_id == legacy_account_owner
+            ):
                 continue
             value = data.get("actual_units") if data.get("actual_units") is not None else data.get("estimated_units")
             if value is None:
@@ -310,7 +401,7 @@ class InstanceService:
             monthly += reserved
         return daily, monthly
 
-    def _check_budget(self, session, account, additional_units):
+    def _check_budget(self, session, account, additional_units, *, job_owner_id=None):
         account_daily, account_monthly = self._account_budget_limits(account)
         global_daily = self._cfg("daily_units")
         global_monthly = self._cfg("monthly_units")
@@ -318,18 +409,34 @@ class InstanceService:
             raise BudgetError("GPU global budget is not configured")
 
         account_id = self._account_id(account)
-        account_daily_used, account_monthly_used = self._budget_totals(session, account.owner_id, account_id)
-        global_daily_used, global_monthly_used = self._budget_totals(session, account.owner_id)
+        # Account-level spend sums across every user sharing this Google account.
+        account_daily_used, account_monthly_used = self._budget_totals(
+            session, None, account_id, legacy_account_owner=account.owner_id
+        )
         if account_daily_used + additional_units > account_daily or (account_monthly is not None and account_monthly_used + additional_units > account_monthly):
             raise BudgetError("GPU account budget exceeded")
+
+        # User-level quota applies independently to each registered user.
+        if job_owner_id:
+            user_policy = self._user_policy(session, job_owner_id)
+            if user_policy.get("is_registered"):
+                user_daily_used, user_monthly_used = self._budget_totals(session, job_owner_id)
+                user_daily_cap = user_policy.get("daily_units")
+                user_monthly_cap = user_policy.get("monthly_units")
+                if user_daily_cap is not None and user_daily_used + additional_units > float(user_daily_cap):
+                    raise BudgetError("用户每日算力配额已满")
+                if user_monthly_cap is not None and user_monthly_used + additional_units > float(user_monthly_cap):
+                    raise BudgetError("用户每月算力配额已满")
+
+        global_daily_used, global_monthly_used = self._budget_totals(session, None)
         if global_daily_used + additional_units > global_daily or (global_monthly is not None and global_monthly_used + additional_units > global_monthly):
             raise BudgetError("GPU global budget exceeded")
 
     def _reserve_budget(self, session, job, account, provider):
-        units = self._estimate_units(job, provider)
+        units = self._estimate_units(job, provider, session=session)
         if provider == "mock":
             return 0.0
-        self._check_budget(session, account, units)
+        self._check_budget(session, account, units, job_owner_id=job.get("owner_id"))
         return units
 
     def _retention_units(self, provider, minutes):
@@ -346,10 +453,11 @@ class InstanceService:
     def _choose_account(self, session, accounts, owner_id, project_id):
         if len(accounts) == 1:
             return accounts[0]
+        # Prefer pool accounts not currently running an active instance for any user.
         active_account_ids = {
             self._value(self._data(r), "account_id")
-            for r in self._rows(session, "instances", owner_id)
-            if r.state in {"requested", "allocating", "ready", "busy", "releasing", "cleanup_pending"}
+            for r in self._rows(session, "instances")
+            if r.state in {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "cleanup_pending", "unknown", "quarantined"}
         }
         pool = [a for a in accounts if self._account_id(a) not in active_account_ids] or accounts
         model = self._model("allocation_cursors")
@@ -447,9 +555,11 @@ class InstanceService:
         data = self._data(instance)
         if data.get("current_job_id") not in {None, job.get("id")}:
             raise InstanceConflict("实例已被其他任务占用")
+        prior_reserved = float(data.get("budget_reserved") or 0.0) if self._provider(job) != "mock" else 0.0
+        total_reserved = prior_reserved + float(units or 0.0)
         data.update(
             current_job_id=job["id"], account_id=self._account_id(account), allocation_key=key,
-            selection_reason=reason, budget_reserved=units, retention_reserved=0.0,
+            selection_reason=reason, budget_reserved=total_reserved, retention_reserved=0.0,
             allocation_requested_at=data.get("allocation_requested_at") or self.clock(), last_seen_at=self.clock(),
             manual_stop_requested=False, runtime_deleted=False, idle_deadline_at=None,
         )
@@ -493,7 +603,7 @@ class InstanceService:
         self._emit(session, job["owner_id"], row.project_id, row.id, job["id"], "allocating", "instance allocated")
         return self._dict(row)
 
-    def _bind_job_rows(self, session, job, instance, account, units):
+    def _bind_job_rows(self, session, job, instance, account, units=None):
         account_id = self._account_id(account) if account is not None else self._value(self._data(instance), "account_id")
         account_data = self._data(account) if account is not None else {}
         account_alias = self._value(account_data, "alias", "label", default=None) if account is not None else None
@@ -511,8 +621,11 @@ class InstanceService:
                     "deleted", "unknown", "releasing", "cleanup_pending", "quarantined",
                 }:
                     raise InstanceConflict("job already belongs to another instance")
-            data.update(account_id=account_id, instance_id=instance.id, budget_reserved=units,
-                        account_alias_snapshot=account_alias)
+            data.update(account_id=account_id, instance_id=instance.id, account_alias_snapshot=account_alias)
+            if units is not None:
+                data["budget_reserved"] = units
+            elif data.get("budget_reserved") is None and job.get("budget_reserved") is not None:
+                data["budget_reserved"] = job["budget_reserved"]
             if not data.get("drive_account_id") and drive_account_id:
                 data["drive_account_id"] = drive_account_id
             if job.get("lease_id") is not None:
@@ -529,7 +642,7 @@ class InstanceService:
                 data.update(instance_id=instance.id, account_id=self._account_id(account))
                 self._set(execution, data, state=execution.state, session=session)
 
-    def allocate(self, job) -> dict:
+    def allocate(self, job, *, verified_account_ids=None) -> dict:
         if not isinstance(job, Mapping):
             raise AllocationError("job must be an object")
         owner_id = job.get("owner_id")
@@ -541,19 +654,20 @@ class InstanceService:
         requested_account = self._requested(job, "account_id")
         provider = self._provider(job)
         with self._admission(), self._tx() as session:
+            if provider != "mock" and not self._user_policy(session, owner_id)["allow_real_gpu"]:
+                raise AllocationError("管理员未向当前用户开放真实 GPU 算力权限")
+            accounts = self._legal_accounts(session, owner_id, project_id, provider, requested_account, verified_account_ids)
             model = self._model("instances")
             existing = session.scalar(select(model).where(model.owner_id == owner_id, model.id == stable_id))
-            if existing is None:
-                existing = session.scalar(select(model).where(model.owner_id == owner_id)) if False else None
             if (
                 existing is not None
                 and self._data(existing).get("allocation_key") == key
+                and any(self._account_id(account) == self._data(existing).get("account_id") for account in accounts)
                 and existing.state not in {"deleted", "unknown", "releasing", "cleanup_pending", "quarantined"}
             ):
                 return self._dict(existing)
             if existing is not None:
                 stable_id = str(uuid.uuid4())
-            accounts = self._legal_accounts(session, owner_id, project_id, provider, requested_account)
             account_id = self._account_id(accounts[0]) if requested_account else None
 
             if requested_instance:
@@ -593,6 +707,18 @@ class InstanceService:
                 instance = candidates[0]
                 units = self._reserve_budget(session, job, account, provider)
                 return self._claim_existing(session, instance, job, account, key, stable_id, "reuse_idle", units)
+
+            user_policy = self._user_policy(session, owner_id)
+            max_conc = user_policy.get("max_concurrent_instances")
+            if max_conc is not None and provider != "mock":
+                live_user_instances = [
+                    r for r in self._rows(session, "instances", owner_id)
+                    if r.id != stable_id
+                    and self._data(r).get("provider", provider) != "mock"
+                    and r.state in {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "cleanup_pending", "unknown", "quarantined"}
+                ]
+                if len(live_user_instances) >= int(max_conc):
+                    raise InstanceConflict(f"已达到当前用户的并发实例上限（{int(max_conc)} 台）")
 
             account = accounts[0] if requested_account else self._choose_account(session, accounts, owner_id, project_id)
             units = self._reserve_budget(session, job, account, provider)
@@ -699,7 +825,8 @@ class InstanceService:
             data.update(lease_id=lease_id, current_job_id=job.get("id"), last_seen_at=self.clock())
             self._set(instance, data, state=instance.state, session=session)
             account = self._account_row(session, data.get("account_id"), instance.owner_id)
-            self._bind_job_rows(session, {**dict(job), "lease_id": lease_id}, instance, account, data.get("budget_reserved", 0.0))
+            # Never overwrite the single job's budget_reserved with the instance's cumulative total.
+            self._bind_job_rows(session, {**dict(job), "lease_id": lease_id}, instance, account, units=None)
             try:
                 lease_row = self._find(session, "leases", lease_id, instance.owner_id)
             except ValueError:
@@ -715,7 +842,7 @@ class InstanceService:
             return self._dict(instance)
 
     def _account_row(self, session, account_id, owner_id):
-        rows = self._rows(session, "accounts", owner_id)
+        rows = self._pool_account_rows(session, owner_id)
         return next((r for r in rows if self._account_id(r) == account_id or r.id == account_id), None)
 
     # ---- retention, stop and deletion ---------------------------------------------
@@ -770,10 +897,10 @@ class InstanceService:
                 retention_units = self._retention_units(provider, minutes)
                 if provider != "mock":
                     account = self._account_row(session, data.get("account_id"), owner)
-                    if account is None:
+                    if account is None or not self._account_legal(account, owner, instance.project_id, provider, allow_pool=True):
                         raise BudgetError("GPU account is not configured")
                     previous = float(data.get("retention_reserved") or 0.0)
-                    self._check_budget(session, account, max(0.0, retention_units - previous))
+                    self._check_budget(session, account, max(0.0, retention_units - previous), job_owner_id=owner)
                 data["retention_reserved"] = retention_units
                 data["retain_idle_minutes"] = minutes
                 deadline = self.clock() + minutes * 60

@@ -282,9 +282,16 @@ def _budget_check(st, owner: str, cfg: GpuConfig, units: float) -> None:
         raise APIError("RATE_UNKNOWN", "真实GPU费率或预算无效")
     if units > cfg.max_job_units:
         raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过单任务上限")
-    daily, monthly = Scheduler(st, config=cfg)._usage_totals(owner)
+    from .users import is_registered_user
+
+    scheduler = Scheduler(st, config=cfg)
+    daily, monthly = scheduler._usage_totals(owner)
     if daily + units > cfg.daily_units or monthly + units > cfg.monthly_units:
         raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过账户日/月上限")
+    if is_registered_user(st, owner):
+        global_daily, global_monthly = scheduler._usage_totals(None)
+        if global_daily + units > cfg.daily_units or global_monthly + units > cfg.monthly_units:
+            raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过全站日/月上限")
 
 
 def _runtime_cap(row: Mapping, cfg: GpuConfig) -> int:
@@ -934,9 +941,14 @@ def workflow_cache_status(
 
     from .gpu.accounts import AccountService
     from .gpu.drive import DriveError, DriveStorage
+    from .users import accessible_accounts, catalog_owner_for_user, credential_owner_for_account
 
     repo = Repository(st)
-    row = own(repo, "workflows", workflow_id, user)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    row = repo.get("workflows", workflow_id, catalog_owner)
+    if not row or (user.get("role") != "admin" and row.get("state") != "published"):
+        raise APIError("NOT_FOUND", "工作流不存在或尚未发布", 404)
+    is_admin_user = user.get("role") == "admin"
     manifest = row.get("manifest") or {}
     weights = [
         w for w in (manifest.get("weight_files") or (manifest.get("dependencies") or {}).get("weight_files") or [])
@@ -985,18 +997,29 @@ def workflow_cache_status(
             request,
         )
 
-    accounts = AccountService(repo, user["id"])
     resolved_account = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
     if resolved_account is None:
-        connected = [
-            a for a in accounts.list()
-            if a.get("enabled", True) and a.get("authorization", {}).get("drive", {}).get("connected")
-        ]
+        if is_admin_user:
+            connected = [
+                a for a in AccountService(repo, user["id"]).list()
+                if a.get("enabled", True) and a.get("authorization", {}).get("drive", {}).get("connected")
+            ]
+        else:
+            connected = [
+                a for a in AccountService.list_for_member(repo, user["id"])
+                if a.get("enabled", True) and a.get("authorization", {}).get("drive", {}).get("connected")
+            ]
         if connected:
             resolved_account = connected[0]["account_id"]
-    drive_account_id = accounts.resolve_drive_account_id(resolved_account) if resolved_account else None
+    elif not is_admin_user:
+        allowed_ids = {str(a.get("account_id") or a.get("id")) for a in accessible_accounts(repo, user["id"])}
+        if resolved_account not in allowed_ids:
+            raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或未分配给当前用户", 404)
+    acct_owner = credential_owner_for_account(repo, user["id"], resolved_account) or user["id"]
+    drive_account_id = AccountService(repo, acct_owner).resolve_drive_account_id(resolved_account) if resolved_account else None
+    cred_owner = credential_owner_for_account(repo, user["id"], drive_account_id, drive=True) or acct_owner
     latest = _latest_prep(drive_account_id)
-    if not drive_account_id or not GoogleService(repo, user["id"], account_id=drive_account_id).status().get("drive", {}).get("connected"):
+    if not drive_account_id or not GoogleService(repo, cred_owner, account_id=drive_account_id).status().get("drive", {}).get("connected"):
         return ok(
             {
                 "workflow_id": row["id"],
@@ -1005,7 +1028,7 @@ def workflow_cache_status(
                 "available": False,
                 "reason": "尚未连接可用的 Google Drive 账号",
                 "can_prepare": False,
-                "drive_account_id": drive_account_id,
+                "drive_account_id": drive_account_id if is_admin_user else None,
                 "cached_count": 0,
                 "total_count": len(weights),
                 "cached_bytes": 0,
@@ -1021,6 +1044,9 @@ def workflow_cache_status(
     try:
         storage = DriveStorage({"id": f"cache-inspect:{workflow_id}", "owner_id": user["id"]}, repo, account_id=drive_account_id)
         report = storage.inspect_model_cache(weights, comfy_commit=commit)
+        if not is_admin_user:
+            report["drive_account_id"] = None
+            report["items"] = [{k: v for k, v in item.items() if k != "drive_file_id"} for item in report["items"]]
     except DriveError as exc:
         return ok(
             {
@@ -1029,8 +1055,8 @@ def workflow_cache_status(
                 "workflow_version": row["workflow_version"],
                 "available": False,
                 "reason": str(exc),
-                "can_prepare": bool(row.get("review_approved")),
-                "drive_account_id": drive_account_id,
+                "can_prepare": bool(row.get("review_approved")) and is_admin_user,
+                "drive_account_id": drive_account_id if is_admin_user else None,
                 "cached_count": 0,
                 "total_count": len(weights),
                 "cached_bytes": 0,
@@ -1050,7 +1076,7 @@ def workflow_cache_status(
             "workflow_version": row["workflow_version"],
             "available": True,
             "reason": None,
-            "can_prepare": bool(row.get("review_approved")),
+            "can_prepare": bool(row.get("review_approved")) and is_admin_user,
             "latest_prep": latest,
             **report,
         },

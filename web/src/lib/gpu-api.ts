@@ -149,7 +149,85 @@ export interface GpuUsage {
   };
   [key: string]: unknown;
 }
-export interface GpuSettings { offline_mode?: boolean; provider_default?: Provider; real_enabled?: boolean; google?: { colab?: { connected?: boolean; configured?: boolean; scopes?: string[] }; drive?: { connected?: boolean; configured?: boolean; scopes?: string[] } }; budget?: Record<string, unknown>; storage?: string; [key: string]: unknown; }
+export interface ComputePolicy {
+  allow_real_gpu: boolean;
+  account_access: 'all' | 'assigned' | 'none';
+  allowed_account_ids: string[];
+  daily_units: number | null;
+  monthly_units: number | null;
+  max_job_units: number | null;
+  max_runtime_minutes: number | null;
+  max_concurrent_instances: number | null;
+}
+export interface UserProfile {
+  id: string;
+  username: string;
+  display_name: string;
+  role: 'admin' | 'user' | string;
+  is_super_admin?: boolean;
+  enabled?: boolean;
+  compute_policy?: ComputePolicy;
+  effective_limits?: Partial<ComputePolicy> & { is_registered?: boolean; is_super_admin?: boolean };
+  created_at?: string;
+  updated_at?: string;
+  last_login_at?: string | null;
+}
+export interface AdminUserStats {
+  project_count: number;
+  total_jobs: number;
+  active_jobs: number;
+  active_instances: number;
+  daily_estimated_units: number;
+  monthly_estimated_units: number;
+}
+export interface AdminUserRecord extends UserProfile {
+  stats: AdminUserStats;
+}
+export interface AdminComputeOverview {
+  total_users: number;
+  enabled_users: number;
+  total_accounts: number;
+  connected_accounts: number;
+  allocatable_accounts: number;
+  active_instances: number;
+  active_jobs: number;
+  global_limits: {
+    real_enabled?: boolean;
+    daily_units?: number;
+    monthly_units?: number;
+    max_job_units?: number;
+    max_runtime_minutes?: number;
+    unit_rate?: number | null;
+  };
+  account_usage: Record<string, { assigned_users: number; active_instances: number; active_jobs: number }>;
+}
+export interface CreateAdminUserRequest {
+  username: string;
+  password: string;
+  display_name?: string;
+  enabled?: boolean;
+  compute_policy?: Partial<ComputePolicy>;
+}
+export interface UpdateAdminUserRequest {
+  username?: string;
+  display_name?: string;
+  enabled?: boolean;
+  compute_policy?: Partial<ComputePolicy>;
+}
+export interface GpuSettings {
+  offline_mode?: boolean;
+  provider_default?: Provider;
+  real_enabled?: boolean;
+  server_real_enabled?: boolean;
+  allow_real_gpu?: boolean;
+  role?: string;
+  is_super_admin?: boolean;
+  effective_limits?: Partial<ComputePolicy>;
+  google?: { colab?: { connected?: boolean; configured?: boolean; scopes?: string[] }; drive?: { connected?: boolean; configured?: boolean; scopes?: string[] } };
+  budget?: Record<string, unknown>;
+  storage?: string;
+  [key: string]: unknown;
+}
 export interface ComputeSpec {
   id?: string;
   name?: string;
@@ -246,7 +324,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (!response.ok) {
     const data = isRecord(body) ? body : {};
     const error = isRecord(data.error) ? data.error : data;
-    if (response.status === 401) logout();
+    if (token && token === sessionToken() && (response.status === 401 || error.code === 'USER_DISABLED')) logout();
     throw new ApiError(String(error.message || `请求失败（${response.status}）`), response.status, String(error.code || 'HTTP_ERROR'), typeof data.request_id === 'string' ? data.request_id : undefined, error.detail);
   }
   return unwrapGpuResponse<T>(body as ApiEnvelope<T> | T);
@@ -259,12 +337,40 @@ const write = (method: 'POST' | 'PATCH', body: unknown, idempotencyKey: string):
 });
 export function apiMessage(error: unknown): string { return error instanceof Error ? error.message : '网络连接失败，请稍后重试'; }
 
-export async function login(password: string): Promise<string> {
-  const result = await apiFetch<{ access_token?: string }>('/api/auth/login', post({ password }));
+export async function login(password: string, username?: string): Promise<{ access_token: string; user?: UserProfile }> {
+  const payload = username && username.trim() ? { username: username.trim(), password } : { password };
+  const result = await apiFetch<{ access_token?: string; user?: UserProfile }>('/api/auth/login', post(payload));
   if (!result.access_token) throw new ApiError('登录响应没有本站 access_token');
   sessionStorage.setItem(TOKEN_KEY, result.access_token);
-  return result.access_token;
+  return { access_token: result.access_token, user: result.user };
 }
+export async function logoutSession(): Promise<void> {
+  const token = sessionToken();
+  await apiFetch('/api/auth/logout', post({}));
+  if (token === sessionToken()) logout();
+}
+export const getMe = () => apiFetch<UserProfile>('/api/me');
+export async function changeOwnPassword(currentPassword: string, newPassword: string): Promise<UserProfile> {
+  const token = sessionToken();
+  const result = await apiFetch<{ access_token?: string; user: UserProfile }>(
+    '/api/auth/change-password',
+    post({ current_password: currentPassword, new_password: newPassword }),
+  );
+  if (result.access_token && token === sessionToken()) sessionStorage.setItem(TOKEN_KEY, result.access_token);
+  return result.user;
+}
+export const listAdminUsers = () => apiFetch<AdminUserRecord[]>('/api/admin/users');
+export const createAdminUser = (body: CreateAdminUserRequest) => apiFetch<AdminUserRecord>('/api/admin/users', post(body));
+export const updateAdminUser = (userId: string, body: UpdateAdminUserRequest) =>
+  apiFetch<AdminUserRecord>(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'PATCH', body: JSON.stringify(body) });
+export const resetAdminUserPassword = (userId: string, newPassword: string) =>
+  apiFetch<AdminUserRecord>(`/api/admin/users/${encodeURIComponent(userId)}/reset-password`, post({ new_password: newPassword }));
+export const stopAdminUserJobs = (userId: string) =>
+  apiFetch<{ owner_id: string; cancelled: number }>(`/api/admin/users/${encodeURIComponent(userId)}/stop-jobs`, post({}));
+export const deleteAdminUser = (userId: string) =>
+  apiFetch<{ id: string; deleted: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+export const getAdminComputeOverview = () => apiFetch<AdminComputeOverview>('/api/admin/compute/overview');
+export const stopOwnGpuCompute = () => apiFetch<Record<string, unknown>>('/api/gpu/compute/stop', post({}));
 export const getProjects = () => apiFetch<Project[]>('/api/gpu/projects');
 export const createProject = (title: string) => apiFetch<Project>('/api/gpu/projects', post({ title }));
 export const getGpuModels = () => apiFetch<GpuModel[]>('/api/gpu/models');
@@ -514,7 +620,27 @@ export async function uploadAsset(projectId: string, file: File, onProgress?: (p
     const xhr = new XMLHttpRequest(); xhr.open('POST', `${API_BASE}/api/assets`); xhr.withCredentials = true; xhr.timeout = 180000;
     if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     xhr.upload.onprogress = (event) => { if (event.lengthComputable) onProgress?.(Math.round(event.loaded / event.total * 100)); };
-    xhr.onload = () => { let data: unknown; try { data = JSON.parse(xhr.responseText); } catch { reject(new ApiError('上传服务响应异常')); return; } if (xhr.status >= 200 && xhr.status < 300) { try { resolve(unwrapGpuResponse<GalleryAsset>(data as ApiEnvelope<GalleryAsset> | GalleryAsset)); } catch (error) { reject(error); } } else { if (xhr.status === 401) logout(); const payload = isRecord(data) ? data : {}; const err = isRecord(payload.error) ? payload.error : payload; reject(new ApiError(String(err.message || '素材上传失败'), xhr.status, String(err.code || 'UPLOAD_FAILED'))); } };
+    xhr.onload = () => {
+      let data: unknown;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        reject(new ApiError('上传服务响应异常'));
+        return;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(unwrapGpuResponse<GalleryAsset>(data as ApiEnvelope<GalleryAsset> | GalleryAsset));
+        } catch (error) {
+          reject(error);
+        }
+        return;
+      }
+      const payload = isRecord(data) ? data : {};
+      const error = isRecord(payload.error) ? payload.error : payload;
+      if (token && token === sessionToken() && (xhr.status === 401 || error.code === 'USER_DISABLED')) logout();
+      reject(new ApiError(String(error.message || '素材上传失败'), xhr.status, String(error.code || 'UPLOAD_FAILED')));
+    };
     xhr.onerror = () => reject(new ApiError('网络中断，请检查素材列表后重试'));
     xhr.ontimeout = () => reject(new ApiError('素材上传超时，请检查网络或压缩素材后重试', 0, 'UPLOAD_TIMEOUT'));
     xhr.send(body);

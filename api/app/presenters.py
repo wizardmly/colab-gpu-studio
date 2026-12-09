@@ -74,6 +74,8 @@ def public_job(job, *, include_runtime_logs=False):
         "queue_gpu",
         "queue_message",
     }
+    if job.get("owner_id") != "owner":
+        keys -= {"ccu_before", "ccu_before_at", "ccu_after", "ccu_after_at", "drive_account_id"}
     result = {k: v for k, v in job.items() if k in keys}
     if include_runtime_logs:
         result["runtime_logs"] = public_runtime_logs(job.get("runtime_logs"))

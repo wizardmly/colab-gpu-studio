@@ -80,6 +80,7 @@ class GoogleColabProvider:
         owner_id,
         *,
         account_id=None,
+        lease_id=None,
         client=None,
         google=None,
         base_url="https://colaboratory.googleapis.com",
@@ -88,7 +89,13 @@ class GoogleColabProvider:
         self.store, self.owner_id, self.account_id = store, owner_id, account_id
         self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
         self._owns_client = client is None
-        self.google = google or GoogleService(store, owner_id, account_id=account_id, client=self.client)
+        if google is None:
+            from app.users import credential_owner_for_account
+
+            cred_owner = credential_owner_for_account(store, owner_id, account_id, lease_id=lease_id)
+            self.google = GoogleService(store, cred_owner, account_id=account_id, client=self.client)
+        else:
+            self.google = google
         self.base_url = base_url.rstrip("/")
 
     def _request(self, method, path, *, params=None, json=None):

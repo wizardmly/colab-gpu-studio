@@ -11,7 +11,17 @@ from .manifest import digest
 # Standard CPU runtime (~0.07 CU/h); the prep job never needs a GPU.
 PREP_SPEC_KEY = {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
 PREP_MAX_MINUTES = 60
-_DROP = {"bound_graph", "resolved_params", "workflow_smoke", "system_smoke", "target_workflow_id", "target_model_id"}
+_DROP = {
+    "bound_graph",
+    "resolved_params",
+    "input_files",
+    "lora_files",
+    "loras",
+    "workflow_smoke",
+    "system_smoke",
+    "target_workflow_id",
+    "target_model_id",
+}
 
 
 def prep_unit_rate() -> float:
@@ -46,7 +56,9 @@ def cache_key(snapshot: dict) -> str:
     return digest({"comfy": commit, "weights": files, **({"custom_nodes": pins} if pins else {})})
 
 
-def prep_jobs_for(repo, owner_id: str, snapshot: dict, *, drive_account_id: str | None = None) -> list[dict]:
+def prep_jobs_for(
+    repo, owner_id: str | None, snapshot: dict, *, drive_account_id: str | None = None, exact_account: bool = False
+) -> list[dict]:
     key = cache_key(snapshot)
     return [
         j
@@ -54,8 +66,10 @@ def prep_jobs_for(repo, owner_id: str, snapshot: dict, *, drive_account_id: str 
         if is_prep(j)
         and cache_key(j["snapshot"]) == key
         and (
-            drive_account_id is None
-            or (j.get("drive_account_id") or j.get("account_id")) in {None, drive_account_id}
+            (j.get("drive_account_id") or j.get("account_id")) == drive_account_id
+            or not exact_account and (
+                drive_account_id is None or not (j.get("drive_account_id") or j.get("account_id"))
+            )
         )
     ]
 

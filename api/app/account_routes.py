@@ -12,7 +12,7 @@ from typing import Callable
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
-from .common import APIError, current_user, envelope, ok
+from .common import APIError, admin, current_user, envelope, ok
 from .gpu.accounts import AccountService
 from .gpu.google import GoogleError, GoogleOAuthError
 from .gpu.repository import Repository
@@ -73,7 +73,12 @@ def _invoke(request: Request, action: Callable):
 
 @router.get("")
 def list_accounts(request: Request, user=Depends(get_current_user_for_tests)):
-    return _invoke(request, lambda: ok(_service(request, user).list(), request))
+    def action():
+        if user.get("role") == "admin":
+            return ok(_service(request, user).list(pool_wide_instances=True), request)
+        return ok(AccountService.list_for_member(_repo(request), user["id"]), request)
+
+    return _invoke(request, action)
 
 
 @router.post("", status_code=201)
@@ -83,6 +88,7 @@ def create_account(
     user=Depends(get_current_user_for_tests),
 ):
     def action():
+        admin(user)
         key = _idempotency(request)
         return ok(_service(request, user).create(body, key), request, 201)
 
@@ -97,6 +103,7 @@ def update_account(
     user=Depends(get_current_user_for_tests),
 ):
     def action():
+        admin(user)
         key = _idempotency(request)
         return ok(_service(request, user).update(account_id, body, key), request)
 
@@ -112,6 +119,7 @@ def start_account_auth(
     user=Depends(get_current_user_for_tests),
 ):
     def action():
+        admin(user)
         if purpose not in {"colab", "drive"}:
             raise APIError("GOOGLE_PURPOSE_INVALID", "授权用途只能是 colab 或 drive", 422)
         key = _idempotency(request)
@@ -150,6 +158,7 @@ def disconnect_account(
     user=Depends(get_current_user_for_tests),
 ):
     def action():
+        admin(user)
         key = _idempotency(request)
         return ok(_service(request, user).disconnect(account_id, key, body or {}), request, 202)
 
@@ -158,7 +167,11 @@ def disconnect_account(
 
 @router.get("/{account_id}/runtimes")
 def account_runtimes(account_id: str, request: Request, user=Depends(get_current_user_for_tests)):
-    return _invoke(request, lambda: ok(_service(request, user).runtimes(account_id), request))
+    def action():
+        admin(user)
+        return ok(_service(request, user).runtimes(account_id), request)
+
+    return _invoke(request, action)
 
 
 __all__ = ["router", "get_current_user_for_tests"]

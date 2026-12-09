@@ -117,20 +117,56 @@ class AccountService:
             raise
         return result
 
+    @staticmethod
+    def _is_legacy_lease(row: dict) -> bool:
+        return bool(
+            (row.get("owner_job_id") or row.get("current_job_id"))
+            and not row.get("request_id")
+            and row.get("created_epoch") is None
+        )
+
+    @staticmethod
+    def _is_legacy_job(row: dict) -> bool:
+        if row.get("provider") == "mock":
+            return False
+        if row.get("requested_account_id") or row.get("requested_instance_id"):
+            return False
+        if row.get("attempt_retry_keys") or row.get("state") in {"queued", "validating", "waiting_for_capacity"}:
+            return False
+        policy = row.get("execution_policy")
+        if isinstance(policy, dict) and any(
+            key in policy
+            for key in ("allocation", "account_id", "instance_id", "lifecycle", "gpu_selection", "queue_mode")
+        ):
+            return False
+        return True
+
     def _ensure_default(self) -> None:
         # Existing explicit accounts must remain untouched, but they do not
-        # prove that unscoped pre-v0.2 rows were repaired.  Materialize the
-        # deterministic default whenever a legacy row still lacks identity.
-        legacy = [
-            *[row for row in self._rows("credentials") if row.get("purpose") in {"colab", "drive"}],
-            *self._rows("jobs"),
-            *self._rows("leases"),
-            *self._rows("instances"),
+        # prove that unscoped pre-v0.2 rows were repaired. Materialize the
+        # deterministic default ONLY when unscoped pre-v0.2 Google credentials
+        # or legacy leases still lack identity; never treat modern queued/retried
+        # jobs (whose account_id is legitimately None before allocation) as legacy.
+        legacy_creds = [
+            row
+            for row in self._rows("credentials")
+            if (row.get("provider") or "google") == "google"
+            and row.get("purpose") in {"colab", "drive"}
+            and not row.get("revoked")
+            and row.get("account_id") in (None, "")
         ]
-        if not any(row.get("account_id") in (None, "") for row in legacy):
+        legacy_leases = [
+            row
+            for row in self._rows("leases")
+            if self._is_legacy_lease(row) and row.get("account_id") in (None, "")
+        ]
+        if not legacy_creds and not legacy_leases:
             return
         account_id = self.default_account_id(self.owner_id)
-        if self._get(account_id) is None:
+        existing = self._get(account_id)
+        if existing is not None and existing.get("removed"):
+            return
+        if existing is None:
             data = {
                 "account_id": account_id,
                 "alias": "Google账号",
@@ -149,8 +185,17 @@ class AccountService:
         # Migration is exact and local: it never exchanges or invents tokens.
         for kind in ("credentials", "jobs", "leases", "instances", "executions", "files"):
             for row in self._rows(kind):
-                if row.get("account_id") in (None, ""):
-                    self.repo.update(kind, row["id"], {"account_id": account_id}, self.owner_id)
+                if row.get("account_id") not in (None, ""):
+                    continue
+                if kind == "credentials" and (row.get("revoked") or row.get("purpose") == "_oauth_state"):
+                    continue
+                if kind == "jobs" and not self._is_legacy_job(row):
+                    continue
+                if kind == "leases" and not self._is_legacy_lease(row):
+                    continue
+                if kind in {"instances", "executions", "files"} and (row.get("provider") == "mock" or row.get("is_mock")):
+                    continue
+                self.repo.update(kind, row["id"], {"account_id": account_id}, self.owner_id)
 
     @staticmethod
     def _clean_text(value: Any, limit: int, default: str = "") -> str:

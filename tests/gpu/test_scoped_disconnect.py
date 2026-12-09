@@ -11,7 +11,9 @@ from app.db import Store
 from app.gpu.accounts import AccountService
 from app.gpu.google import GoogleService
 from app.gpu.repository import Repository
+from app.gpu.scheduler import Scheduler
 from app.security import encrypt_secret
+from app.users import UserService
 
 
 def _seed_two_accounts_sharing_client(repo: Repository, owner: str, *, client_id: str = "123-shared.apps.googleusercontent.com"):
@@ -166,3 +168,105 @@ def test_disconnect_blocked_when_other_account_delegates_drive(tmp_path, monkeyp
 
     service.disconnect(acc_b["account_id"], "disc-b")
     assert [acc["account_id"] for acc in service.list()] == [acc_a["account_id"]]
+
+
+def test_account_list_does_not_hijack_modern_queued_job_with_removed_default_slot(tmp_path, monkeypatch):
+    monkeypatch.delenv("STUDIO_OFFLINE_TEST", raising=False)
+    monkeypatch.delenv("GPU_GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GPU_GOOGLE_CLIENT_SECRET", raising=False)
+    revoke_calls: list[dict] = []
+    _patch_google_client(monkeypatch, revoke_calls)
+
+    store = Store("sqlite:///" + str(tmp_path / "hijack_removed.db"))
+    UserService(store).ensure_super_admin()
+    repo = Repository(store)
+    service, default_id, jake_id = _seed_two_accounts_sharing_client(repo, "owner")
+    service.disconnect(default_id, "disc-owner")
+
+    policy = {
+        "provider": "colab",
+        "account_id": jake_id,
+        "allocation": "auto",
+        "lifecycle": "save",
+        "queue_mode": "queue",
+    }
+    job, created = repo.create_job(
+        "owner",
+        {
+            "project_id": "proj-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.4.0",
+            "params": {},
+            "execution_policy": policy,
+        },
+        "idem-1",
+        admitted={"execution_policy": policy, "requested_account_id": jake_id},
+    )
+    assert created is True
+
+    listed = AccountService(repo, "owner").list()
+    assert [acc["account_id"] for acc in listed] == [jake_id]
+
+    reloaded = repo.get("jobs", job["id"], "owner")
+    assert reloaded is not None
+    assert reloaded.get("account_id") is None
+    assert reloaded.get("requested_account_id") == jake_id
+    assert Scheduler(repo)._compute_allowed(reloaded) is True
+
+
+def test_account_list_does_not_materialize_phantom_default_for_fresh_modern_account_and_retry(tmp_path):
+    store = Store("sqlite:///" + str(tmp_path / "hijack_fresh.db"))
+    UserService(store).ensure_super_admin()
+    repo = Repository(store)
+
+    main_account = AccountService(repo, "owner").create(
+        {"alias": "主账号", "enabled": True, "allow_allocation": True},
+        "create-main",
+    )
+    main_id = main_account["account_id"]
+    default_id = AccountService.default_account_id("owner")
+
+    policy = {
+        "provider": "colab",
+        "account_id": main_id,
+        "allocation": "auto",
+        "lifecycle": "save",
+        "queue_mode": "queue",
+    }
+    job, created = repo.create_job(
+        "owner",
+        {
+            "project_id": "proj-1",
+            "model_id": "minimax-h3-ref2v",
+            "workflow_key": "minimax-h3-ref2v",
+            "workflow_version": "1.4.0",
+            "params": {},
+            "execution_policy": policy,
+        },
+        "idem-fresh-1",
+        admitted={"execution_policy": policy, "requested_account_id": main_id},
+    )
+    assert created is True
+
+    listed = AccountService(repo, "owner").list()
+    assert [acc["account_id"] for acc in listed] == [main_id]
+    assert repo.get("accounts", default_id, "owner") is None
+
+    reloaded = repo.get("jobs", job["id"], "owner")
+    assert reloaded is not None
+    assert reloaded.get("account_id") is None
+    assert Scheduler(repo)._compute_allowed(reloaded) is True
+
+    # Simulate an existing job previously corrupted with default_id before retrying it.
+    repo.update("jobs", job["id"], {"state": "failed", "account_id": default_id}, "owner")
+    retried = repo.retry_attempt(job["id"], "owner", "retry-1")
+    assert retried.get("state") == "queued"
+    assert retried.get("account_id") is None
+
+    AccountService(repo, "owner").list()
+    retried_reloaded = repo.get("jobs", job["id"], "owner")
+    assert retried_reloaded is not None
+    assert retried_reloaded.get("account_id") is None
+    assert retried_reloaded.get("requested_account_id") == main_id
+    assert Scheduler(repo)._compute_allowed(retried_reloaded) is True

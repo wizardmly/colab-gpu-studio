@@ -958,3 +958,15 @@ test('App resets idempotencyKey safely, CreatePanel uses functional params updat
   }));
   assert.match(html, /<video[^>]+src="\/api\/assets\/vid-1\/download"[^>]+preload="metadata"/);
 });
+
+test('WorkflowGraphPreview follows theme variables and avoids hardcoded dark colors', () => {
+  const css = readFileSync('src/components/WorkflowGraphPreview.module.css', 'utf8');
+  assert.match(css, /background:\s*var\(--card\)/);
+  assert.match(css, /background:\s*var\(--bg\)/);
+  assert.match(css, /background:\s*var\(--overlay\)/);
+  assert.match(css, /color:\s*var\(--text\)/);
+  assert.doesNotMatch(css, /#101722|#0a101a|#eef3fb|#9eacc0/i);
+
+  const previewSrc = readFileSync('src/components/WorkflowGraphPreview.tsx', 'utf8');
+  assert.match(previewSrc, /event\.key === 'Escape'/);
+});

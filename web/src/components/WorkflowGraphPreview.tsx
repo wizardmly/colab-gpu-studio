@@ -148,6 +148,17 @@ export function WorkflowGraphPreview({ workflow, loadPreview, onClose }: Workflo
   const loadRef = useRef(loadPreview);
   loadRef.current = loadPreview;
   useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  useEffect(() => {
     let alive = true;
     setData(null); setError(''); setTab('ui'); setPan({ x: 0, y: 0, scale: 1 }); setSelected('');
     loadRef.current().then((next) => { if (alive) setData(next); }).catch((cause: unknown) => {

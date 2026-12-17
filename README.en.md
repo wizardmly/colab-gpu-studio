@@ -1,130 +1,107 @@
 **English** | [简体中文](README.md)
 
-> Current version: 0.3.1. Fixes #27, #29, #30 and #31. See [0.3.1](#031) and the [0.3.0 release notes](#030-release-notes) below and the [offline implementation notes](docs/OFFLINE_IMPLEMENTATION.md).
-
 # Colab GPU Studio
 
-A personal AI workspace that lets you run ComfyUI on Colab GPUs from your phone, for image generation and H3 video.
+Generate images, H3 videos and ACE Music tracks with ComfyUI on your phone or desktop. Your server hosts the React frontend and FastAPI service. Google Colab supplies the GPU. The job queue keeps running after you close the browser.
 
-The frontend is a React single-page app optimized for mobile touch controls, and the backend uses FastAPI. Your website, task queue, and past creations normally stay on your own VPS, without occupying a GPU. Only when you click “Generate” does the backend request a GPU from Google Colab. Once the job is done, it saves the results back and **immediately destroys the runtime by default (or keeps it briefly when Retain mode is selected), so your compute units (CU) are not wasted on an idle GPU**.
+This guide covers the default `main` branch. The `deploy` branch stays in sync with it. Use the current source for [quick deployment](#quick-deployment) or follow the [2 GB RAM / 20 GB disk VPS guide](deploy/README.md) (Chinese). Versions 0.3.1 and 0.3.0 at the end are historical upstream releases.
 
-## Downloads and Online Demo
+## Multi-user workspace
 
-- **Latest version**: [0.3.1 release](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) (source + release notes).
-- **Prebuilt multi-platform bundles**: the [0.3.1 release assets](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) ship Windows x86_64 / Linux x86_64 / macOS x64 / macOS arm64 / Android Termux packages. Desktop bundles include Python and dependencies; Termux installs its native dependencies online at first launch; checksums are in `SHA256SUMS.txt`.
-- **Read-only UI demo**: [Open the Cloudflare Workers demo](https://gpu-colab-studio-demo.tizenry.tech). Public demo password: `demo-readonly`.
-- The demo uses the **original 0.1.31-dev.8 frontend** with a separate Mock data snapshot. It does not connect to the production site, Google, or a real GPU, and does not consume CU. Generation, uploads, edits, deletion, and authorization are unavailable; download and self-host the full version for complete functionality.
-- [Demo details and more screenshots](docs/DEMO.md). The screenshots below were captured in a real browser on the live demo site; they are not design mockups.
+- The super administrator creates users, manages a shared pool of Google compute accounts and a common model and workflow catalog, and assigns accounts, CU budgets, runtime limits and concurrent instance limits per user. Administrators can review usage, request job cancellation and release idle instances.
+- Each user has separate projects, assets, jobs, outputs and an instance workbench. Job history and workbench diagnostics redact HTTP(S) and WS(S) URLs. Manage access to the underlying Google accounts and Drive separately.
+- Colab and Drive have separate authorizations. Connections survive server restarts and tokens can be refreshed. Administrators can reconnect an expired authorization individually. Disconnect an account or a single authorization. If revocation could affect other credentials on the same OAuth client, Studio disconnects locally only. Check the [remote revocation result](SECURITY.md#凭据与解绑).
 
-| Mobile creation page | Settings · Light theme |
-|---|---|
-| <img src="docs/demo/screenshots/mobile-create.png" width="280" alt="Mobile creation page: black-and-white interface and offline Mock workflow"> | <img src="docs/demo/screenshots/mobile-settings-light.png" width="280" alt="Settings page: light theme and offline mode"> |
+## Creation and gallery
 
-<details>
-<summary>View the desktop screenshot</summary>
+Switch between images, video and music in the grouped desktop sidebar. Mobile layouts adapt forms and navigation to smaller screens. Light and dark themes cover creation, jobs, the gallery and settings.
 
-![Desktop creation page](docs/demo/screenshots/desktop-create.png)
+- Filter the gallery by generated works, uploads or both. Share, download, rename or favorite images, videos and tracks from their cards. Select multiple items to favorite or delete them together.
+- Use the floating fullscreen control over the media in the viewer. Click an image or double-click a video to view it alone against a black background. Repeat the gesture to exit. You can also use an image as the first frame of a video.
+- Music cards share a uniform width in a single column. The global mini player keeps playing as you navigate. For tracks with reusable settings, choose “Create in the same style” to return to the creation form.
 
-</details>
+## Jobs, compute and workflows
 
-## 0.3.1
+- **Choose a GPU.** Use the workflow default, try a list of machines automatically or request a specific GPU. Automatic retries cover allocation failures by default. Change the retry limit, include runtime failures or turn retries off. You can edit runtime settings before a manual retry. Reselect any deleted input assets.
+- **Reuse instances.** Cache environments and weights on Drive and prewarm them on a CPU instance. The creation form defaults to smart retention with a 15-minute idle window for subsequent jobs. Idle time can still cost CU. You can choose release after completion and verify it in the instance center.
+- **Manage history.** Archive or restore finished jobs, or confirm permanent deletion. Clear the current project’s archive in batches of up to 200 eligible jobs, skipping protected records. Optionally remove the generated works’ local records and cached files. Uploaded references, Drive files and the CU ledger remain intact.
+- **Import workflows.** The wizard reads ComfyUI **API-format JSON** and walks you through model and parameter setup. Import blocks dangerous node types. Publication and execution check node allowlists. Manage built-in H3 style and motion LoRAs or upload your own to Drive.
 
-Small bug-fix release, no data migration.
+## Public links and signed-out viewing
 
-- **#29** Job list shows Chinese labels for every backend state (e.g. `waiting_for_capacity` → 等待算力), and the "in progress" count includes queued / waiting / allocating jobs.
-- **#30** If a job fails before a runtime is created, its instance is closed as released instead of staying "releasing" forever. File SQLite now uses WAL with a 30 s lock wait to reduce `OperationalError` (database is locked).
-- **#31** The offline workflow preview loads once per workflow instead of reloading on every page refresh, and text versions like `1.0.0` no longer return a 422.
-- **First start** On a fresh database the API and worker no longer race to create tables (`table already exists`); schema creation is serialized across processes.
-- **#27** Windows frontend tests convert the file URL with `fileURLToPath` (thanks @CyrusAuyeung, PR #28).
+Choose Share on a gallery card or detail page to create a `/s/<token>` link for a generated or uploaded image, video or track. Links last **7 days** by default. Choose 24 hours, 7 days, 30 days or no expiry. Saving settings keeps an active URL and restarts its lifetime. Reset the link, revoke it manually or delete the asset to invalidate the old URL. Deleting only the job preserves the work and its link.
 
-**Downloads**
+Anyone with the link can view the filename as the title, see the image or play the media, and read available lyrics without signing in. **Prompt visibility and the download button are off by default** and can be enabled independently. Media defaults to `inline`. Requests with `?download=1` return `403` when downloads are disabled. Playback still delivers the original bytes. Check filenames, lyrics and embedded metadata such as location before sharing.
 
-- [Colab-GPU-Studio-v0.3.1-windows-x86_64.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-windows-x86_64.zip)
-- [Colab-GPU-Studio-v0.3.1-linux-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-linux-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-macos-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-macos-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-macos-arm64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-macos-arm64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-android-termux.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-android-termux.zip)
-- [SHA256SUMS.txt](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/SHA256SUMS.txt)
+### Five safeguards for public Drive access
 
-## 0.3.0 Release Notes
+Defaults are in [`.env.example`](.env.example). Concurrency limits, rate limits, shared cache fills and the circuit breaker apply per API process.
 
-No new features in this release. It does two things: cleans up the code and fixes #24.
+1. **Reserved capacity.** `LOCAL_DRIVE_STREAM_MAX_CONCURRENCY` defaults to 8 slots. Public requests can use up to `PUBLIC_SHARE_DRIVE_MAX_CONCURRENCY` (default 2), capped at half the total. A single slot is reserved for signed-in users. Public requests wait up to 3 seconds by default (`PUBLIC_SHARE_DRIVE_TIMEOUT_S`).
+2. **Bounded rate limits.** `PUBLIC_SHARE_RATE_LIMIT_PER_MIN` allows 60 public requests per IP per minute by default. Actual Drive fetches have additional per-minute limits of 12 per IP (`PUBLIC_SHARE_DRIVE_IP_PER_MIN`) and 20 per link (`PUBLIC_SHARE_DRIVE_TOKEN_PER_MIN`). Excess requests receive `429`.
+3. **One cache fill per asset.** With a bounded Drive cache, concurrent public requests share one download when refilling the same evicted file. `PUBLIC_SHARE_DRIVE_BACKFILL_MAX_MB` defaults to 64 MiB. Set it to 0 to disable refills. Studio reserves space first, evicts eligible older outputs if needed and verifies the file before caching it. Oversized files or failed reservations fall back to streaming.
+4. **Public-only circuit breaker.** Studio pauses public Drive fetches after a Drive quota error or three consecutive upstream failures. The default cooldown is 60 seconds (`PUBLIC_SHARE_DRIVE_CIRCUIT_COOLDOWN_S`). Client disconnects, seeks that cancel a request and the default 300-second stream limit (`PUBLIC_SHARE_DRIVE_STREAM_MAX_SECONDS`) do not count as upstream failures.
+5. **Privacy and seeking.** Public responses set `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex, nofollow, noarchive`. Media bypasses GZip to preserve `206 Partial Content` responses to `Range` requests.
 
-**Defensive code cleanup** (about 1270 lines removed, 490 added)
+**Reverse proxy and keys.** Use HTTPS and trust forwarded client IPs only from known proxies (`FORWARDED_ALLOW_IPS`). Disable or redact access logs for `/s/*` and `/api/public/shares/*`. Preserve `Range`, `If-Range`, `Content-Range`, `ETag` and `If-None-Match`. Avoid proxy compression of media and shared caching. Keep `ENCRYPTION_KEY` stable and backed up offline. Losing it prevents decryption of existing share links and OAuth credentials.
 
-- The scheduler, instance, account, Drive and workbench services talk only to the real data layer; probing, fallback calls and compatibility branches for test doubles are gone.
-- Removed try/except blocks that only swallowed errors, repeated checks, impossible branches and unused options.
-- Authentication, per-user isolation, path checks, secret handling, and error handling around Colab, Drive and subprocess calls are kept.
+## VPS hot cache and Google Drive
 
-**#24 fixes** (based on and merged from @CyrusAuyeung's work in #25, thank you)
+With `GPU_STORAGE=drive`, `LOCAL_ARTIFACT_CACHE_MAX_MB` defaults to `0` in code (eviction disabled). The 2 GB / 20 GB setup script sets `4096` (4 GB) when unspecified. Above the limit, the watchdog evicts eligible local outputs with verified Drive copies in least recently used (LRU) order, targeting 80% of the limit by default. **Manually uploaded reference images are never evicted.** Allow extra disk space for uploads and protected files.
 
-- The runtime reports the actual GPU via nvidia-smi; jobs, instances and leases record the real model, and the UI shows "actual GPU" and "requested spec" separately.
-- With exactly one authorized Colab account, auto allocation binds that account first; cache prep and Drive sync use the right compute and Drive accounts.
-- Allocation failures distinguish "no GPU available (NO_RUNTIMES)" from other errors, and Google's raw error text is no longer shown.
-- Released or cleaning-up leases are never reallocated; a successful cleanup retry clears the temporary warning and keeps the original failure reason.
-- The Windows coordinator uses a cross-platform file lock, and timestamps always carry a time zone.
-
-**Testing**
-
-- 509 backend and 43 frontend tests pass; type check, production build and contract checks pass.
-- One real CUDA smoke test on a Colab L4: it detected an NVIDIA L4 and the runtime was released after the job.
-- Not yet verified: the Windows file lock has not been tried on a real Windows machine.
-
-Back up the database and `.env` before upgrading; no data migration is needed. Full notes (Chinese): [0.3.0 release notes](docs/RELEASE_NOTES_0.3.0.md).
-
-**Downloads**
-
-- [Colab-GPU-Studio-v0.3.0-windows-x86_64.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-windows-x86_64.zip)
-- [Colab-GPU-Studio-v0.3.0-linux-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-linux-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-macos-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-macos-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-macos-arm64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-macos-arm64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-android-termux.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-android-termux.zip)
-- [SHA256SUMS.txt](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/SHA256SUMS.txt)
-
-## Why Build This?
-
-1. **Saving CU comes first**: The ComfyUI environment and tens of gigabytes of large-model weights are cached in your Google Drive. Let an inexpensive CPU runtime handle the heavy lifting of downloading models and setting up the environment. The expensive GPU (T4 / L4) only does three things after startup: **restore the environment → sample the output → shut down and delete the instance immediately**.
-2. **Comfortable image and video creation on your phone**: No more struggling with dense ComfyUI node connections in a mobile browser or watching a Colab tab to prevent disconnections. The frontend automatically renders forms from each workflow, while queued jobs keep running in the background even after you close the browser.
-3. **One-click enablement in the browser**: built-in templates start as drafts; the Workflows page walks you through validation, license confirmation, weight locking, a real GPU smoke test and publishing, polling automatically and stopping at the failing step.
-4. **Four refined workflow templates included**: Built-in templates cover Krea+MOSS dual-sampling image generation, MOSS text-to-image, MiniMax H3 image-to-video with first and last frames, and MiniMax H3 multi-reference image-to-video (supporting up to 6 reference images, 8-step Turbo v1.1, 1.2x latent refinement, a seamless anime VAE, and multiple SFW LoRAs for motion, camera movement, and consistent visual style).
-
-> **Safety note**: a fresh install only enables the offline `demo-mock` workflow (no Google, no cost). The four real built-in workflows sit in the list as drafts; clicking "enable" and confirming the cost runs one real GPU smoke test (billed per minute) and publishes automatically once it passes. See [built-in workflows](docs/BUILTIN_WORKFLOWS.md).
+Previews and downloads automatically stream evicted works asynchronously from Drive in 64 KiB chunks. Single HTTP byte ranges receive `206` responses for seeking. Signed-in streaming does not refill the cache. Public links can trigger the refill described above. Keep the Drive originals and account authorization available.
 
 ## Built-in Workflows
 
+A fresh install enables only the offline `demo-mock` workflow. It makes no Google calls and costs no CU. Real workflows start as drafts. The activation wizard guides administrators through validation, license confirmation, weight locking, a real GPU smoke test and publication. **Real smoke tests and generation can cost CU.** Check budgets first.
+
 | Workflow | Version | Recommended GPU | Description |
 |---|---|---|---|
-| `krea2-moss-dual-t2i` | 1.0.0 / 1.1.1 | T4 HighRAM | 1.0.0 is the original template; 1.1.1 chains 4 publicly downloadable film/MJ texture LoRAs (1.1.0 referenced 7 LoRAs but shipped none of the weight files, so it has been retired) |
+| `krea2-moss-dual-t2i` | 1.0.0 / 1.1.1 / 1.3.0 | T4 HighRAM | Original dual sampling in 1.0.0, four public LoRAs in 1.1.1, and MJ-enhanced dual sampling with six public LoRAs, conditioning balance and five style presets in 1.3.0 |
 | `moss-image-sft-t2i` | 1.0.0 | T4 | Single-image text-to-image generation with OpenMOSS |
 | `minimax-h3-i2v` | 1.1.0 | L4 | Generate a short video with audio from a first frame and an optional last frame, with an 8-step acceleration LoRA |
 | `minimax-h3-ref2v` | 1.4.0 | L4 | Generate video with audio from up to 6 reference images; choose 4-step, 8-step, refinement, or 20-step modes, with a seamless anime VAE |
+| `ace-music-v1-flash` | 1.0.0 | L4 standard, T4 compatible | Generate songs or instrumentals up to 10 minutes long from a style description and optional lyrics |
 
 See the [built-in workflow guide](docs/BUILTIN_WORKFLOWS.md) for details and activation steps.
 
+### ACE Music V1 Flash
+
+Powered by [ACE Music](https://acemusic.ai)
+
+Describe the style, instruments and rhythm in `caption`. Enter the words in `lyrics`. For an instrumental, leave the lyrics blank or enter `[Instrumental]`. The duration limit defaults to 120 seconds and accepts 10 to 600 seconds. The model determines the actual length. Export as MP3 (default), lossless FLAC or PCM WAV. For multiple tracks, submit a batch with one job per track.
+
+Before activation, review the [ACE Music community license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE), particularly the terms on commercial use, hosted services, voice imitation and model training. Keep a visible, clickable [ACE Music](https://acemusic.ai) credit in music creation and playback interfaces.
+
+ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
 ## Quick Deployment
 
-### Option 1: One-command Docker Startup (Recommended for VPS Deployment)
+### VPS with 2 GB RAM and 20 GB disk
 
-Install Docker, Docker Compose, and Python first (Python is used to generate the initial random secrets):
+The [one-step setup script](deploy/setup_vps_2g20g.sh) uses the [2 GB / 20 GB Compose template](deploy/docker-compose.2g20g.yml) to limit container memory and rotate logs. **New configurations enable real GPU access and Drive.** Review the [deployment guide](deploy/README.md) first for rates, budgets, swap and Docker cleanup. Replace the example domain with your own.
 
 ```bash
-# 1. Generate your private .env configuration file (replace the domain with your own; leave it unchanged for local use)
-uv run python scripts/init_env.py --site-url https://your-domain
+git clone https://github.com/wizardmly/colab-gpu-studio.git
+cd colab-gpu-studio
+sudo bash deploy/setup_vps_2g20g.sh https://studio.example.com
+```
 
-# 2. Copy your own compose file (port/mount tweaks live here, so the git tree stays clean)
+### Standard Docker deployment
+
+Install Docker, Docker Compose and `uv`. Run these commands at the repository root. Replace the example domain with your HTTPS URL or use `http://127.0.0.1:8788` locally.
+
+```bash
+uv run python scripts/init_env.py --site-url https://studio.example.com
 cp docker-compose.example.yml docker-compose.yml
-
-# 3. Start the services (three containers: api / worker / watchdog)
 docker compose up -d --build
 ```
 
-> Only `docker-compose.example.yml` is tracked; your local `docker-compose.yml` is git-ignored, so changing ports or mounts no longer conflicts with `git pull`. `scripts/deploy.sh` creates it automatically when missing.
+The service binds to `127.0.0.1:8788` by default. Use Caddy or Nginx with HTTPS for public access. Back up `.env`, `docker-compose.yml` and the `studio-data` volume before upgrading. Running `docker compose down -v` deletes the data volume.
 
-By default, the service listens only on the local address `127.0.0.1:8788`. For public access, use Caddy or Nginx as a reverse proxy with HTTPS. All data is stored in the `studio-data` volume. **Do not accidentally run `docker compose down -v`, which deletes the data volume.**
+### Run locally
 
-### Option 2: Run Locally
-
-Requires Python 3.11+, `uv`, Node.js, and `npm`:
+Requires Python 3.11+, `uv`, Node.js (22 recommended) and npm.
 
 ```bash
 uv sync --extra test
@@ -142,11 +119,11 @@ uv run --env-file .env python -m app.worker worker
 uv run --env-file .env python -m app.worker watchdog
 ```
 
-After startup, open `http://127.0.0.1:8788`. The login password is the `STUDIO_PASSWORD` value in the newly generated `.env` file.
+After startup, open `http://127.0.0.1:8788`. Sign in with `STUDIO_ADMIN_USERNAME` (default `admin`) and the initial `STUDIO_PASSWORD` from `.env`.
 
 ## How Do I Connect My Own Google Colab Account to Run Real Models?
 
-To prevent secret leaks and unintended charges, real GPU access is disabled by default (`GPU_REAL_ENABLED=0`). Follow these steps in order to connect your own account:
+The standard initializer sets `GPU_REAL_ENABLED=0`. **The 2 GB / 20 GB setup script enables real GPU access when it creates a new configuration.** Check the estimated rate and budgets before use.
 
 1. **Connect Google OAuth**: Follow the [Google OAuth and Drive setup guide](docs/OAUTH_SETUP.md), import your Google Cloud Web client JSON in the web settings, and connect Colab and Drive separately.
 2. **Enable built-in workflows or import new ones**: Refer to the [built-in workflow guide](docs/BUILTIN_WORKFLOWS.md) and the [model and workflow review process](docs/WORKFLOW_REVIEW.md). Set `GPU_REAL_ENABLED=1`, configure budget limits, and review and enable the workflows.
@@ -157,28 +134,33 @@ See the [Chinese API guide](docs/API调用文档.md) for authentication, asset u
 
 ## Development and Testing
 
+Install dependencies with `uv sync --extra test` and `npm --prefix web ci` first. The `test:contract` script includes frontend unit tests. In Windows PowerShell, use `npm.cmd` in place of `npm` if needed.
+
 ```bash
 uv run pytest -q
-uv run ruff check api tests
+uv run ruff check api tests migrations
+npm --prefix web run typecheck
 npm --prefix web run test:contract
 npm --prefix web run build
 ```
 
-## Important Notes and Disclaimer
+### Offline acceptance checks
 
-- **Protect your secrets**: Never upload `.env`, databases, or Google OAuth client JSON files to a public repository or send them to others. The `ENCRYPTION_KEY` in `.env` decrypts OAuth tokens stored in the database. Keep an offline backup; if you lose it, you will need to authorize your accounts again.
-- **Google is the billing authority**: CU usage shown on the website is only an estimate calculated from past jobs. Check your Google Colab account for the actual number of compute units charged.
-- **Designed for personal use**: This project is intended for personal use and does not implement multi-tenant isolation. Do not deploy it directly as a public, multi-user SaaS service.
-- **License**: This project's code is open source under **GNU AGPL-3.0** (if you modify it and provide a service over a network, you must also make the complete modified source code available). ComfyUI, third-party nodes, model weights, and LoRAs used in workflows remain subject to their respective licenses (no model weight files are included in this repository).
+After installing dependencies, point `OFFLINE_CHROMIUM` at your local Chromium executable and run `uv run python scripts/verify_offline.py`. The script isolates service configuration, runs Ruff (`api tests`), backend tests, frontend contract tests and a build. It starts and stops two temporary Mock servers on `127.0.0.1` to test batches, failure retries and long lists. Logs and network audits go to `docs/offline-evidence/`. The script writes `verification-run.json` only after all checks pass.
 
-## Support the Community
+Dependency installation accesses package registries. Acceptance checks prohibit real Colab, OAuth, Drive and GPU calls. They cannot verify cloud credentials, model availability or resource release. See the [security notes](SECURITY.md).
 
-- [LINUX DO](https://linux.do)
+## Security, licenses and community
 
-Issues and pull requests are welcome to improve the project or share better workflows! If you find it useful, please consider giving it a Star.
+- Keep `.env`, databases, Google OAuth client JSON and service tokens private. Give each member a separate account and restrict administrator access to trusted operators. The UI estimates CU usage. Check Google Colab for actual charges.
+- The code is licensed under [GNU AGPL-3.0](LICENSE). When serving a modified version over a network, offer users its complete corresponding source. ComfyUI, third-party nodes, model weights and LoRAs retain their own licenses. The repository contains no model weights.
+- Issues and pull requests are welcome. Discuss workflows on [LINUX DO](https://linux.do).
 
-### Reproducible Offline Acceptance Checks (No Real GPU Startup)
+## Historical upstream releases and UI demo
 
-After installing dependencies, run `uv run python scripts/verify_offline.py`. This command isolates the configuration, runs backend tests, Ruff, frontend contract checks, and a frontend build. It also starts and stops two temporary Mock services to run browser tests for batches, retries after failure, and long lists. The browser origin must be the local address `127.0.0.1`; use `OFFLINE_CHROMIUM` to specify the Chromium executable. Test logs and network audits are saved in `docs/offline-evidence/`, and `verification-run.json` is written only after all checks pass.
+The upstream releases below include Windows, Linux, macOS and Android Termux downloads and `SHA256SUMS.txt`.
 
-`.github/workflows/offline.yml` provides CI configuration for the same command. Verification has currently been performed locally only, not in GitHub Actions. Dependency installation accesses package repositories, but real Colab, OAuth, Drive operations, and GPU calls are prohibited during acceptance checks. These checks do not establish that real cloud storage or models are usable.
+- [0.3.1 downloads](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) · [Release notes](docs/RELEASE_NOTES_0.3.1.md) · Fixes for job states, instance cleanup, offline previews and schema creation at first startup.
+- [0.3.0 downloads](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.0) · [Release notes](docs/RELEASE_NOTES_0.3.0.md) · Improvements to GPU identification, account binding and lease cleanup.
+
+The [read-only demo](https://gpu-colab-studio-demo.tizenry.tech) (public passcode `demo-readonly`) uses the 0.1.31-dev.8 frontend and separate Mock data without Google or a real GPU. See the [demo notes and screenshots](docs/DEMO.md).

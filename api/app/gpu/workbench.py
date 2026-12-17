@@ -18,6 +18,7 @@ from collections.abc import Mapping
 
 from ..common import APIError
 from ..gpu.manifest import bind_parameters, resolve_parameters
+from ..presenters import public_asset
 
 WORKBENCH_ACTIONS = frozenset(
     {
@@ -68,6 +69,9 @@ SENSITIVE_KEYS = frozenset(
         "editable_graph",
     }
 )
+
+
+_URL = re.compile(r"""(?:https?|wss?)://[^\s"'<>]+""", re.I)
 
 
 class WorkbenchError(APIError):
@@ -159,8 +163,12 @@ class WorkbenchService:
         return source.list(kind, owner)
 
     def _workflows(self, owner: str, *, include_drafts: bool = False):
-        rows = self.registry.workflows(owner) if self.registry is not None else self._rows("workflows", owner)
-        return [row for row in rows if include_drafts or row.get("state") == "published"]
+        from app.users import catalog_owner_for_user
+
+        catalog_owner = catalog_owner_for_user(self.repo, owner)
+        effective_drafts = include_drafts and catalog_owner == owner
+        rows = self.registry.workflows(catalog_owner) if self.registry is not None else self._rows("workflows", catalog_owner)
+        return [row for row in rows if effective_drafts or row.get("state") == "published"]
 
     @staticmethod
     def _workflow_identity(payload: Mapping):
@@ -241,7 +249,7 @@ class WorkbenchService:
         if isinstance(value, tuple):
             return [cls._safe_public_value(item) for item in value]
         if isinstance(value, str):
-            return re.sub(r"(?:https?|wss?)://[^\s\"'<>]+", "[REDACTED_URL]", value)
+            return _URL.sub("[REDACTED_URL]", value)
         return copy.deepcopy(value)
 
     @classmethod
@@ -303,7 +311,7 @@ class WorkbenchService:
         if isinstance(value, tuple):
             return [cls._safe_preview_graph(item) for item in value]
         if isinstance(value, str):
-            return re.sub(r"(?:https?|wss?)://[^\s\"'<>]+", "[REDACTED_URL]", value)
+            return _URL.sub("[REDACTED_URL]", value)
         return copy.deepcopy(value)
 
     @staticmethod
@@ -465,9 +473,12 @@ class WorkbenchService:
         manifest = workflow.get("manifest") if isinstance(workflow.get("manifest"), Mapping) else {}
         weight_files = self._public_weight_files(manifest)
         node_references = self._node_references(graph)
+        from app.users import catalog_owner_for_user
+
+        catalog_owner = catalog_owner_for_user(self.repo, owner)
         models = []
         model_row = None
-        for row in self._rows("models", owner):
+        for row in self._rows("models", catalog_owner):
             if row.get("model_id") != workflow.get("model_id"):
                 continue
             model_row = row
@@ -793,11 +804,11 @@ class WorkbenchService:
         return {"job": copy.deepcopy(self._find_job(owner, instance, payload))}
 
     def _safe_log(self, value):
-        text = str(value)
+        text = _URL.sub("[REDACTED_URL]", str(value)[:4000])
         for marker in ("token", "authorization", "password", "secret", "cookie"):
             if marker in text.lower():
                 return "[REDACTED]"
-        return re.sub(r"(?:https?|wss?)://[^\\s\\\"'<>]+", "[REDACTED_URL]", text[:4000])
+        return text
 
     def _action_read_safe_log(self, owner, instance, payload):
         self._mock_or_unverified(instance)
@@ -812,7 +823,11 @@ class WorkbenchService:
         for asset_id in job.get("output_asset_ids", []) if isinstance(job, Mapping) else []:
             for row in self._rows("assets", owner):
                 if row.get("id") == asset_id:
-                    assets.append(self._safe_public_value(row))
+                    preview = {
+                        key: value for key, value in public_asset(row).items()
+                        if not key.startswith("drive_") and key not in {"account_id", "credential_owner_id"}
+                    }
+                    assets.append(self._safe_public_value(preview))
         return {"job_id": job.get("id"), "artifacts": assets, "mock": self._is_mock(instance)}
 
     def _action_stop_current_job(self, owner, instance, payload):

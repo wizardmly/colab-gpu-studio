@@ -1,7 +1,18 @@
+import { usePhoneLayout } from '../pages/CreationSheet';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { GpuWorkflow } from '../lib/gpu-api';
 import { normalisePreviewGraph, previewFileName, type JsonRecord, type PreviewGraph } from './workflow-graph-preview-data';
 import styles from './WorkflowGraphPreview.module.css';
+
+function HashValue({ value }: { value: string }) {
+  const [label, setLabel] = useState('复制 SHA256');
+  if (!/^[a-f0-9]{64}$/i.test(value)) return <>{value}</>;
+  return <>{value.slice(0, 10)}…{value.slice(-6)} <button type="button" className="button ghost small" title={value}
+    onClick={async () => {
+      try { await navigator.clipboard.writeText(value); setLabel('已复制'); }
+      catch { setLabel('复制失败'); }
+    }}>{label}</button>{label === '复制失败' && <code>{value}</code>}</>;
+}
 
 export interface WorkflowGraphPreviewData {
   workflow_key: string;
@@ -137,6 +148,7 @@ function GraphCanvas({ graph, selected, onSelect, pan, setPan }: {
 }
 
 export function WorkflowGraphPreview({ workflow, loadPreview, onClose }: WorkflowGraphPreviewProps) {
+  const phone = usePhoneLayout();
   const [data, setData] = useState<WorkflowGraphPreviewData | null>(null);
   const [tab, setTab] = useState<Tab>('ui');
   const [pan, setPan] = useState<Pan>({ x: 0, y: 0, scale: 1 });
@@ -147,6 +159,17 @@ export function WorkflowGraphPreview({ workflow, loadPreview, onClose }: Workflo
   // 否则会在「读取中」和结果之间来回闪（#31）。
   const loadRef = useRef(loadPreview);
   loadRef.current = loadPreview;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
   useEffect(() => {
     let alive = true;
     setData(null); setError(''); setTab('ui'); setPan({ x: 0, y: 0, scale: 1 }); setSelected('');
@@ -159,8 +182,8 @@ export function WorkflowGraphPreview({ workflow, loadPreview, onClose }: Workflo
   const uiGraph = useMemo(() => data && data.ui_graph ? normalisePreviewGraph(data.ui_graph, 'ui') : null, [data]);
   const apiGraph = useMemo(() => data && data.api_graph ? normalisePreviewGraph(data.api_graph, 'api') : null, [data]);
   const activeGraph = tab === 'ui' ? uiGraph : apiGraph;
-  const activeNode = activeGraph?.nodes.find((node) => node.id === selected);
   const shownGraph = activeGraph || (tab === 'ui' ? apiGraph : uiGraph);
+  const activeNode = shownGraph?.nodes.find((node) => node.id === selected);
   const manifest = record(data?.manifest);
   const review = record(data?.review);
   const runtime = record(data?.runtime);
@@ -179,21 +202,21 @@ export function WorkflowGraphPreview({ workflow, loadPreview, onClose }: Workflo
         {!data && !error && <div className={styles.loading}>正在读取受审查图…</div>}
         {data && <>
           <div className={styles.tabs} role="tablist" aria-label="预览类型">
-            <button type="button" role="tab" aria-selected={tab === 'ui'} onClick={() => setTab('ui')}>UI workflow</button>
-            <button type="button" role="tab" aria-selected={tab === 'api'} onClick={() => setTab('api')}>API graph</button>
-            <button type="button" role="tab" aria-selected={tab === 'json'} onClick={() => setTab('json')}>只读 JSON</button>
+            <button type="button" role="tab" aria-selected={tab === 'ui'} onClick={() => setTab('ui')}>节点流程图</button>
+            <button type="button" role="tab" aria-selected={tab === 'api'} onClick={() => setTab('api')}>API 执行图</button>
+            <button type="button" role="tab" aria-selected={tab === 'json'} onClick={() => setTab('json')}>原始 JSON</button>
           </div>
           {tab === 'json' ? <pre className={styles.json}>{JSON.stringify(data, null, 2)}</pre> : <>
-            <div className={styles.toolbar}><span className="pill solid">只读</span><span className={styles.muted}>{tab === 'api' ? 'API graph 自动布局 · 结构预览' : uiGraph ? 'UI 节点布局 · 结构预览' : '没有 UI workflow，已回退 API graph'}</span><span className={styles.spacer} /><button type="button" className="button ghost small" onClick={() => setPan({ ...pan, scale: Math.min(2.4, pan.scale + 0.15) })}>放大</button><button type="button" className="button ghost small" onClick={() => setPan({ ...pan, scale: Math.max(0.45, pan.scale - 0.15) })}>缩小</button><button type="button" className="button ghost small" onClick={() => setPan({ x: 0, y: 0, scale: 1 })}>重置</button></div>
+            <div className={styles.toolbar}><span className="pill solid">只读</span><span className={styles.muted}>{tab === 'api' ? 'API 执行图 自动布局 · 结构预览' : uiGraph ? 'UI 节点布局 · 结构预览' : '未保存节点布局，已显示 API 执行图'}</span><span className={styles.spacer} /><button type="button" className="button ghost small" onClick={() => setPan({ ...pan, scale: Math.min(2.4, pan.scale + 0.15) })}>放大</button><button type="button" className="button ghost small" onClick={() => setPan({ ...pan, scale: Math.max(0.45, pan.scale - 0.15) })}>缩小</button><button type="button" className="button ghost small" onClick={() => setPan({ x: 0, y: 0, scale: 1 })}>重置</button></div>
             {shownGraph ? <GraphCanvas graph={shownGraph} selected={selected} onSelect={setSelected} pan={pan} setPan={setPan} /> : <div className={styles.empty}>该版本没有可展示的图数据。</div>}
             <div className={styles.detailGrid}>
-              <div><h3>参数</h3>{data.parameters?.length ? <dl className={styles.list}>{data.parameters.map((parameter, index) => <div key={String(parameter.key || parameter.id || index)}><dt>{String(parameter.label || parameter.name || parameter.key || `参数 ${index + 1}`)}</dt><dd>{valueText(parameter.default)}{parameter.type ? ` · ${String(parameter.type)}` : ''}{parameter.editable === false ? ' · 只读' : ' · 可编辑（受控工作台）'}</dd></div>)}</dl> : <p className={styles.muted}>没有公开参数。</p>}</div>
-              <div><h3>模型</h3>{data.models?.length ? <ul className={styles.modelList}>{data.models.map((model, index) => <li key={String(model.model_id || index)}><strong>{String(model.name || model.display_name || model.model_id || '未命名模型')}</strong><span>{String(model.model_id || '')}{model.is_mock ? ' · Mock' : ''}</span></li>)}</ul> : <p className={styles.muted}>{data.model_id || '没有模型清单。'}</p>}</div>
-              <div><h3>Manifest 权重清单</h3>{weightFiles.length ? <ul className={styles.modelList}>{weightFiles.map((weight, index) => { const metadata = record(weight.metadata); const availability = record(weight.availability); return <li key={String(weight.target || weight.filename || index)}><strong>{String(weight.filename || weight.target || `权重 ${index + 1}`)}</strong><span>{String(weight.repo_id || '来源未记录')} · {String(weight.target || '目标未记录')}</span><small>revision：{String(weight.revision || '未记录')}</small><small>sha256：{String(weight.sha256 || '未记录')}</small><small>{evidenceLabel(metadata)} · {evidenceLabel(availability)}</small></li>; })}</ul> : <p className={styles.muted}>Manifest 未保存权重清单。</p>}<p className={styles.muted}>ComfyUI revision：{String(manifest.comfyui_commit || '未记录')}</p></div>
-              <div><h3>节点引用</h3>{nodeReferences.length ? <ul className={styles.modelList}>{nodeReferences.map((node, index) => <li key={String(node.node_id || index)}><strong>#{String(node.node_id || index + 1)} · {String(node.class_type || '未知节点')}</strong><span>inputs：{valueText(node.inputs)}</span></li>)}</ul> : <p className={styles.muted}>没有保存的 API 节点引用。</p>}</div>
-              <div><h3>审查结果</h3><dl className={styles.list}><div><dt>工作流</dt><dd>{evidenceLabel(review.workflow)}</dd></div><div><dt>模型与许可</dt><dd>{evidenceLabel(review.model)}</dd></div><div><dt>节点允许清单</dt><dd>{evidenceLabel(review.nodes)}</dd></div><div><dt>GPU 冒烟</dt><dd>{evidenceLabel(review.smoke)}</dd></div></dl><p className={styles.muted}>GPU 检测：{evidenceLabel(gpuDetection)}；离线预览不启动实例或执行节点。</p></div>
-              <div><h3>运行边界</h3><p className={styles.muted}>{String(runtime.native_comfy_ui_label || '非原生 ComfyUI 在线 UI')}</p><p className={styles.muted}>此页面只读保存的审查快照，不代表在线 ComfyUI、真实 GPU 或权重已下载。</p></div>
-              <div><h3>节点详情</h3>{activeNode ? <><strong>{activeNode.label}</strong><p className={styles.muted}>{activeNode.type} · #{activeNode.id}</p><pre className={styles.nodeInputs}>{JSON.stringify(activeNode.inputs, null, 2)}</pre></> : <p className={styles.muted}>点选节点查看参数。</p>}</div>
+              <details open={true}><summary>参数</summary>{data.parameters?.length ? <dl className={styles.list}>{data.parameters.map((parameter, index) => <div key={String(parameter.key || parameter.id || index)}><dt>{String(parameter.label || parameter.name || parameter.key || `参数 ${index + 1}`)}</dt><dd>{valueText(parameter.default)}{parameter.type ? ` · ${String(parameter.type)}` : ''}{parameter.editable === false ? ' · 只读' : ' · 可编辑（受控工作台）'}</dd></div>)}</dl> : <p className={styles.muted}>没有公开参数。</p>}</details>
+              <details open={!phone}><summary>模型</summary>{data.models?.length ? <ul className={styles.modelList}>{data.models.map((model, index) => <li key={String(model.model_id || index)}><strong>{String(model.name || model.display_name || model.model_id || '未命名模型')}</strong><span>{String(model.model_id || '')}{model.is_mock ? ' · Mock' : ''}</span></li>)}</ul> : <p className={styles.muted}>{data.model_id || '没有模型清单。'}</p>}</details>
+              <details open={!phone}><summary>Manifest 权重清单</summary>{weightFiles.length ? <ul className={styles.modelList}>{weightFiles.map((weight, index) => { const metadata = record(weight.metadata); const availability = record(weight.availability); return <li key={String(weight.target || weight.filename || index)}><strong>{String(weight.filename || weight.target || `权重 ${index + 1}`)}</strong><span>{String(weight.repo_id || '来源未记录')} · {String(weight.target || '目标未记录')}</span><small>revision：{String(weight.revision || '未记录')}</small><small>sha256：<HashValue value={String(weight.sha256 || '未记录')} /></small><small>{evidenceLabel(metadata)} · {evidenceLabel(availability)}</small></li>; })}</ul> : <p className={styles.muted}>Manifest 未保存权重清单。</p>}<p className={styles.muted}>ComfyUI revision：{String(manifest.comfyui_commit || '未记录')}</p></details>
+              <details open={!phone}><summary>节点引用</summary>{nodeReferences.length ? <ul className={styles.modelList}>{nodeReferences.map((node, index) => <li key={String(node.node_id || index)}><strong>#{String(node.node_id || index + 1)} · {String(node.class_type || '未知节点')}</strong><span>inputs：{valueText(node.inputs)}</span></li>)}</ul> : <p className={styles.muted}>没有保存的 API 节点引用。</p>}</details>
+              <details open={!phone}><summary>审查结果</summary><dl className={styles.list}><div><dt>工作流</dt><dd>{evidenceLabel(review.workflow)}</dd></div><div><dt>模型与许可</dt><dd>{evidenceLabel(review.model)}</dd></div><div><dt>节点允许清单</dt><dd>{evidenceLabel(review.nodes)}</dd></div><div><dt>GPU 首次试跑验证</dt><dd>{evidenceLabel(review.smoke)}</dd></div></dl><p className={styles.muted}>GPU 检测：{evidenceLabel(gpuDetection)}；离线预览不启动实例或执行节点。</p></details>
+              <details open={!phone}><summary>运行边界</summary><p className={styles.muted}>{String(runtime.native_comfy_ui_label || '非原生 ComfyUI 在线 UI')}</p><p className={styles.muted}>此页面只读保存的审查快照，不代表在线 ComfyUI、真实 GPU 或权重已下载。</p></details>
+              <details open={true}><summary>节点详情</summary>{activeNode ? <><strong>{activeNode.label}</strong><p className={styles.muted}>{activeNode.type} · #{activeNode.id}</p><pre className={styles.nodeInputs}>{JSON.stringify(activeNode.inputs, null, 2)}</pre></> : <p className={styles.muted}>点选节点查看参数。</p>}</details>
             </div>
           </>}
         </>}

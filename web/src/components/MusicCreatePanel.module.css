@@ -1,0 +1,41 @@
+.empty, .editor, .settings {
+  display: flex; flex-direction: column; min-width: 0; gap: 12px; padding: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--bg); font-size: .9rem;
+}
+.empty { align-items: center; text-align: center; padding: 48px var(--panel); }
+.empty p { color: var(--text-2); line-height: 1.7; }
+.editor { align-self: stretch; }
+.editor textarea { background: var(--card); line-height: 1.65; }
+.editor textarea:last-of-type { flex: 1; min-height: 165px; }
+.editor :disabled, .settings :disabled { opacity: .48; cursor: not-allowed; }
+.chips, .foot, .heading, .row, .heading label, .advanced .abc { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.foot, .heading, .row { justify-content: space-between; }
+.heading { padding-top: 14px; border-top: 1px solid var(--line); }
+.heading label, .foot { font-size: .82rem; font-variant-numeric: tabular-nums; color: var(--text-2); }
+.heading input { appearance: none; position: relative; width: 34px; border-radius: 20px; background: var(--muted); border: none; }
+.heading input::after { content: ''; position: absolute; inset: 2px auto 2px 2px; width: 14px; border-radius: 50%; background: var(--bg); }
+.heading input:checked { background: var(--text); }
+.heading input:checked::after { left: 18px; }
+.foot [data-level=warning] { color: var(--warn); }
+.foot [data-level=error] { color: var(--danger); font-weight: 600; }
+.chips button, .options button {
+  padding: 6px 10px; background: var(--bg); color: var(--text-2); font-size: .8rem;
+  border: 1px solid var(--line); border-radius: 99px; white-space: nowrap;
+}
+.chips button:hover, .options button:hover { border-color: var(--text); }
+.settings { gap: 15px; }
+.settings label { display: grid; gap: 8px; min-width: 0; }
+.options { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 5px; }
+.options button { padding: 9px 2px; border-radius: 9px; }
+.options button[aria-pressed=true] { color: var(--bg); background: var(--text); border-color: var(--text); }
+.settings details { border-top: 1px solid var(--line); }
+.settings summary { padding: 14px 0 0; cursor: pointer; font-weight: 600; }
+.advanced { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding-top: 14px; }
+.advanced label:last-child { grid-column: 1 / -1; }
+@media (max-width: 767.98px) {
+  .chips button { padding: 8px; }
+  .options button { min-height: 42px; }
+}
+@media (max-width: 370px) {
+  .options { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

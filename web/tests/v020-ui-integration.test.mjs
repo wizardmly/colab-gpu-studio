@@ -23,8 +23,10 @@ test('create page delegates lifecycle controls to RuntimeSelection', () => {
   assert.match(create, /value=\{runtimeChoice\}/);
   assert.match(create, /onChange=\{onRuntimeChoiceChange\}/);
   assert.match(selection, /RuntimeLifecycle = 'save' \| 'batch' \| 'smart' \| 'retain'/);
-  assert.match(selection, /id="runtime-lifecycle"/);
-  assert.match(selection, /id="retain-idle-minutes"/);
+  assert.match(selection, /id=\{`\$\{idPrefix\}-lifecycle`\}|id="runtime-lifecycle"/);
+  assert.match(selection, /id=\{retainId\}|id="retain-idle-minutes"/);
+  assert.match(selection, /idPrefix = 'runtime'/);
+  assert.match(selection, /'retain-idle-minutes'/);
   assert.match(selection, /retainIdleMinutes/);
   assert.doesNotMatch(create, /id="batch-mode-select"/);
 });

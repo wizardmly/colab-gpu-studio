@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  acceptGpuWorkflowSmoke, apiMessage, getGpuComputeSpecs, getGoogleAccounts, getReferenceAssets, getWorkflowActivation,
+  acceptGpuWorkflowSmoke, assetUrl, apiMessage, getGpuComputeSpecs, getGoogleAccounts, getReferenceAssets, getWorkflowActivation,
   publishGpuWorkflow, realSmokeGpuWorkflow, reviewGpuModel, reviewGpuWorkflow, uploadAsset, validateGpuWorkflow, getGpuJob,
   type ActivationInput, type ComputeSpec, type GalleryAsset, type GpuWorkflow, type WorkflowActivation,
 } from '../lib/gpu-api';
@@ -25,10 +25,14 @@ function runtimeText(minutes: number | null): string {
 
 function smokeStateText(state: string, minutes: number | null): string {
   const limit = minutes === null ? '' : `，最长 ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} 分钟`;
-  if (state === 'queued' || state === 'pending') return `冒烟任务已在队列中${limit}`;
-  if (state === 'running') return `冒烟任务正在运行${limit}`;
-  if (state === 'completed' || state === 'succeeded' || state === 'success') return '冒烟任务已完成，可直接验收';
-  return `冒烟任务状态：${state}`;
+  if (state === 'queued' || state === 'pending') return `首次试跑验证任务已在队列中${limit}`;
+  if (state === 'running') return `首次试跑验证任务正在运行${limit}`;
+  if (state === 'completed' || state === 'succeeded' || state === 'success') return '首次试跑验证已完成，可确认结果';
+  return `首次试跑验证任务状态：${state}`;
+}
+
+function trialLabel(text: string) {
+  return text.replace(/冒烟/g, '首次试跑验证');
 }
 
 export function WorkflowActivationPanel({
@@ -53,7 +57,8 @@ export function WorkflowActivationPanel({
   const [busy, setBusy] = useState(false);
   const [consent, setConsent] = useState(false);
   const [accountId, setAccountId] = useState('');
-  const [spec, setSpec] = useState<ComputeSpec | null>(null);
+  const [specs, setSpecs] = useState<ComputeSpec[]>([]);
+  const [gpuSelection, setGpuSelection] = useState<'workflow' | 'auto'>('workflow');
   const [specsLoaded, setSpecsLoaded] = useState(false);
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [assets, setAssets] = useState<GalleryAsset[]>([]);
@@ -64,6 +69,10 @@ export function WorkflowActivationPanel({
   const fileRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const onWatchRef = useRef(onWatch);
   onWatchRef.current = onWatch;
+  const workflowSpec = workflow.manifest?.compute_spec;
+  const requestedKey = gpuSelection === 'workflow' && workflowSpec && typeof workflowSpec === 'object'
+    ? workflowSpec as Record<string, unknown> : null;
+  const spec = selectEligibleColabGpuSpec(specs, requestedKey);
 
   const isCurrent = useCallback((token: number) => aliveRef.current && executionRef.current === token, []);
 
@@ -141,7 +150,7 @@ export function WorkflowActivationPanel({
 
       if (getActivationStep(snapshot, 'real_smoke')?.done !== true) {
         if (hasExistingSmoke(snapshot)) {
-          say('发现已有冒烟任务，继续读取服务端进度，不会重新提交。', token);
+          say('发现已有首次试跑验证任务，继续读取服务端进度，不会重新提交。', token);
           if (!isSmokeCompleted(snapshot)) {
             const resumed = await waitForSmoke(snapshot, token);
             if (!resumed) return;
@@ -152,10 +161,10 @@ export function WorkflowActivationPanel({
           const missing = missingActivationInputs(required, inputs);
           if (missing.length) throw new Error(`请先上传：${missing.join('、')}`);
           if (!consent) throw new Error('请先确认会真实开 GPU 并产生费用');
-          if (!projectId) throw new Error('请先在顶栏选择项目。冒烟只会记在当前项目里，不会自动改用别的项目。');
-          if (!accountId || !spec) throw new Error('当前账号没有可用的 GPU 规格，请先授权 Colab');
+          if (!projectId) throw new Error('请先在顶栏选择项目。首次试跑验证只会记在当前项目里，不会自动改用别的项目。');
+          if (!accountId || !spec) throw new Error('当前账号无法申请所选 GPU 配置，请检查机器列表或选择自动尝试');
           const minutes = getSmokeRuntimeMinutes(snapshot);
-          say(minutes === null ? '正在提交真实 GPU 冒烟…' : `正在提交真实 GPU 冒烟，最长 ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} 分钟`, token);
+          say(minutes === null ? '正在提交真实 GPU 首次试跑验证…' : `正在提交真实 GPU 首次试跑验证，最长 ${Number.isInteger(minutes) ? minutes : minutes.toFixed(1)} 分钟`, token);
           const smokeBody = activationSmokeParams(required, inputs);
           await realSmokeGpuWorkflow(
             workflow.id,
@@ -165,9 +174,9 @@ export function WorkflowActivationPanel({
               params: smokeBody.params,
               asset_ids: smokeBody.assetIds,
               account_id: accountId,
-              spec,
+              gpu_selection: gpuSelection,
             },
-            smokeIdempotencyKey(workflow.id, projectId, smokeBody.assetIds),
+            smokeIdempotencyKey(workflow.id, projectId, smokeBody.assetIds, terminalSmokeJobId(snapshot)),
           );
           if (!isCurrent(token)) return;
           snapshot = await refresh(token);
@@ -178,11 +187,11 @@ export function WorkflowActivationPanel({
       }
 
       if (!isSmokeCompleted(snapshot)) {
-        throw new Error(snapshot.smoke?.error_message || '冒烟未通过，详见任务详情');
+        throw new Error(snapshot.smoke?.error_message || '首次试跑验证未通过，详见任务详情');
       }
       if (shouldAcceptSmoke(snapshot)) {
-        if (!snapshot.smoke?.job_id) throw new Error('找不到可验收的冒烟任务');
-        say('正在验收冒烟输出…', token);
+        if (!snapshot.smoke?.job_id) throw new Error('找不到可验收的首次试跑验证任务');
+        say('正在确认试跑结果…', token);
         await acceptGpuWorkflowSmoke(workflow.id, snapshot.smoke.job_id);
         if (!isCurrent(token)) return;
         snapshot = await refresh(token);
@@ -203,7 +212,7 @@ export function WorkflowActivationPanel({
       runningRef.current = false;
       if (isCurrent(token)) setBusy(false);
     }
-  }, [accountId, busy, consent, inputs, isCurrent, onDone, projectId, refresh, say, spec, waitForSmoke, workflow.id]);
+  }, [accountId, busy, consent, gpuSelection, inputs, isCurrent, onDone, projectId, refresh, say, spec, waitForSmoke, workflow.id]);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -217,11 +226,11 @@ export function WorkflowActivationPanel({
           setSpecsLoaded(true);
           if (isSmokePolling(snapshot)) {
             setBusy(true);
-            say('已恢复服务端冒烟进度…', token);
+            say('已恢复首次试跑验证进度…', token);
             try { await waitForSmoke(snapshot, token); }
             finally { if (isCurrent(token)) setBusy(false); }
           } else if (isSmokeCompleted(snapshot)) {
-            say('已找到已完成的冒烟任务，可直接验收', token);
+            say('已找到已完成的首次试跑验证任务，可直接验收', token);
           }
           return;
         }
@@ -235,11 +244,11 @@ export function WorkflowActivationPanel({
         if (request.provider !== 'colab') {
           throw new Error('没有已启用且已连接 Colab 的账号，无法读取真实 GPU 规格');
         }
-        const eligible = selectEligibleColabGpuSpec(await getGpuComputeSpecs('colab', request.accountId));
+        const available = await getGpuComputeSpecs('colab', request.accountId);
         if (!isCurrent(token)) return;
-        if (!eligible) throw new Error('当前账号没有可用的真实 GPU 规格（已过滤 CPU/TPU）');
+        if (!selectEligibleColabGpuSpec(available)) throw new Error('当前账号没有可用的真实 GPU 规格（已过滤 CPU/TPU）');
         setAccountId(request.accountId);
-        setSpec(eligible);
+        setSpecs(available);
       } catch (err) {
         if (isCurrent(token)) setError(apiMessage(err));
       } finally {
@@ -311,69 +320,74 @@ export function WorkflowActivationPanel({
   return (
     <div className={styles.activationPanel}>
       <p className="muted small">
-        这一步会真实分配 GPU 跑一次冒烟（{runtimeText(runtimeLimit)}，按实际用量计费）。通过后自动发布并设为当前版本。发布是单独的一步，不会在冒烟排队时一直空转。
+        首次试跑验证会使用真实 GPU（{runtimeText(runtimeLimit)}，按实际用量计费）。通过后自动发布并设为当前版本。
       </p>
       <p className="muted small">
         {projectId
-          ? `新的冒烟任务记在当前项目「${projectTitle || '当前项目'}」里，可以在这个项目的任务页看到。`
+          ? `首次试跑验证任务会记在当前项目「${projectTitle || '当前项目'}」里，可以在这个项目的任务页看到。`
           : '还没有选中项目。请先用顶栏切换到要归档这次启用的项目，不会自动改用列表里的第一个项目。'}
       </p>
       {smokeElsewhere ? (
         <div className={styles.notice}>
-          <p className="small">已有冒烟任务记在另一个项目里，所以当前项目的任务页看不到它。继续验收不会再提交一次。</p>
+          <p className="small">已有首次试跑验证任务记在另一个项目里，所以当前项目的任务页看不到它。继续验收不会再提交一次。</p>
           {onUseProject ? <button className="button secondary small" type="button" onClick={() => onUseProject(smokeProjectId)}>打开那个项目的任务</button> : null}
         </div>
       ) : null}
       {data?.blockers.length && !existingSmoke ? (
         <div className={styles.notice}>
-          {data.blockers.map((item) => <p key={item} className="small">{item}</p>)}
+          {data.blockers.map((item) => <p key={item} className="small">{trialLabel(item)}</p>)}
         </div>
       ) : null}
       {needsNewSmoke && requiredInputs.length ? (
         <div className={styles.stack}>
-          <p className="small">这个工作流的冒烟需要图片。没有填必填项时不会提交，也不会跳过校验。</p>
-          {requiredInputs.map((input) => (
-            <div className={styles.paramField} key={input.key}>
-              <div className={styles.paramLabel}>
-                <label htmlFor={`activation-${input.key}`}>{input.label}{input.required ? '（必填）' : '（可选）'}</label>
+          <p className="small">这个工作流的首次试跑验证需要图片。没有填必填项时不会提交，也不会跳过校验。</p>
+          {requiredInputs.map((input) => {
+            const selected = assets.find(asset => asset.id === inputs[input.key]);
+            return (
+              <div className={styles.paramField} key={input.key}>
+                <div className={styles.paramLabel}>
+                  <label htmlFor={`activation-${input.key}`}>{input.label}{input.required ? '（必填）' : '（可选）'}</label>
+                </div>
+                <div className={styles.fileControl}>
+                  <select id={`activation-${input.key}`} value={inputs[input.key] || ''} onChange={(event) => setInputs((current) => ({ ...current, [input.key]: event.target.value }))}>
+                    <option value="">{input.required ? '请选择或上传图片' : '不使用'}</option>
+                    {assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.filename || asset.id}</option>)}
+                  </select>
+                  <button className="button secondary small" type="button" disabled={uploading === input.key} onClick={() => fileRefs.current[input.key]?.click()}>
+                    {uploading === input.key ? '上传中…' : '上传'}
+                  </button>
+                  <input
+                    ref={(node) => { fileRefs.current[input.key] = node; }}
+                    hidden
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp"
+                    onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (file) void uploadFor(input, file);
+                      event.target.value = '';
+                    }}
+                  />
+                </div>
+                {selected && <img className={styles.activationPreview} src={assetUrl(selected, true)}
+                  alt={selected.filename || input.label} />}
+                {input.description ? <span className={styles.hint}>{input.description}</span> : null}
               </div>
-              <div className={styles.fileControl}>
-                <select id={`activation-${input.key}`} value={inputs[input.key] || ''} onChange={(event) => setInputs((current) => ({ ...current, [input.key]: event.target.value }))}>
-                  <option value="">{input.required ? '请选择或上传图片' : '不使用'}</option>
-                  {assets.map((asset) => <option key={asset.id} value={asset.id}>{asset.filename || asset.id}</option>)}
-                </select>
-                <button className="button secondary small" type="button" disabled={uploading === input.key} onClick={() => fileRefs.current[input.key]?.click()}>
-                  {uploading === input.key ? '上传中…' : '上传'}
-                </button>
-                <input
-                  ref={(node) => { fileRefs.current[input.key] = node; }}
-                  hidden
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    if (file) void uploadFor(input, file);
-                    event.target.value = '';
-                  }}
-                />
-              </div>
-              {input.description ? <span className={styles.hint}>{input.description}</span> : null}
-            </div>
-          ))}
+            );
+          })}
           {missing.length ? <p className={styles.errorText}>还缺：{missing.join('、')}</p> : null}
         </div>
       ) : null}
       <ol className={styles.activationSteps}>
         {(data?.steps || []).map((step) => (
           <li key={step.key} data-state={step.done ? 'done' : step.failed ? 'failed' : step.running ? 'running' : step.next ? 'next' : 'todo'}>
-            <span>{step.label}</span>
+            <span>{trialLabel(step.label)}</span>
             <span className="pill" data-state={step.done ? 'active' : undefined}>
               {step.done ? '已完成' : step.failed ? '失败' : step.running ? '进行中' : '待执行'}
             </span>
           </li>
         ))}
       </ol>
-      {error ? <p className={styles.errorText}>{error}</p> : null}
+      {error ? <p className={styles.errorText}>{trialLabel(error)}</p> : null}
       {log.length ? (
         <details className="foldable" open>
           <summary>执行记录</summary>
@@ -382,6 +396,15 @@ export function WorkflowActivationPanel({
           </div>
         </details>
       ) : null}
+      {needsNewSmoke ? <div className={styles.paramField}>
+        <label htmlFor="activation-gpu-selection">GPU 配置</label>
+        <select id="activation-gpu-selection" value={gpuSelection} disabled={busy} onChange={(event) => setGpuSelection(event.target.value as 'workflow' | 'auto')}>
+          <option value="workflow">工作流默认配置</option>
+          <option value="auto">不指定，按机器列表自动尝试</option>
+        </select>
+        <p className="muted small">{gpuSelection === 'auto' ? '按机器列表顺序申请，当前配置无法分配时尝试下一项，每项尝试一次。' : '只申请工作流指定的 GPU 配置。'}</p>
+        {specsLoaded && accountId && !spec ? <p className={styles.errorText}>当前账号无法申请工作流指定的 GPU 配置，可选择按机器列表自动尝试。</p> : null}
+      </div> : null}
       {needsNewSmoke ? (
         <label className={styles.checkline}>
           <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
@@ -391,8 +414,8 @@ export function WorkflowActivationPanel({
       {historyError ? <p role="alert" className={styles.errorText}>{historyError}</p> : null}
       {history ? <section aria-label="持久任务详情"><JobHistoryDetails job={history} /></section> : null}
       <div className="actions">
-        {terminalSmokeJobId(data) ? <button className="button secondary" type="button" disabled={historyBusy} onClick={() => {
-          const jobId = terminalSmokeJobId(data);
+        {data?.smoke?.job_id ? <button className="button secondary" type="button" disabled={historyBusy} onClick={() => {
+          const jobId = data.smoke?.job_id;
           if (!jobId) return;
           if (onOpenJob) { onOpenJob(jobId, smokeProjectId || projectId); return; }
           const token = executionRef.current;
@@ -406,10 +429,10 @@ export function WorkflowActivationPanel({
         <button
           className="button"
           type="button"
-          disabled={busy || !specsLoaded || (needsNewSmoke && (!consent || missing.length > 0 || !projectId))}
+          disabled={busy || !specsLoaded || (needsNewSmoke && (!consent || missing.length > 0 || !projectId || !spec))}
           onClick={() => void runAll()}
         >
-          {busy ? '执行中…' : data?.done ? '重新检查' : existingSmoke ? '继续验收并启用' : '一键跑通并启用'}
+          {busy ? '执行中…' : data?.done ? '重新检查' : existingSmoke ? '确认试跑结果并启用' : '一键试跑并启用'}
         </button>
         <button className="button secondary" type="button" onClick={() => {
           executionRef.current += 1;

@@ -3,12 +3,26 @@ export type V020Provider = 'mock' | 'colab';
 export type GpuAllocation = 'auto' | 'existing';
 export type GpuLifecycle = 'save' | 'batch' | 'smart' | 'retain';
 export type RetentionMode = 'save' | 'retain' | 'smart';
+export type QueueMode = 'queue' | 'new_instance';
+export type GpuSelectionMode = 'workflow' | 'auto' | 'specific';
+export type FailureRetryMode = 'none' | 'alloc' | 'all';
+
+export interface GpuSpecKey {
+  variant: 'VARIANT_GPU';
+  accelerator: string;
+  shape: 'SHAPE_STANDARD' | 'SHAPE_HIGHMEM';
+}
 
 /** New execution policy fields are optional so legacy job payloads remain readable. */
 export interface GpuExecutionPolicyV020 {
   provider: V020Provider;
   max_runtime_minutes: number;
   allocation?: GpuAllocation;
+  gpu_selection?: GpuSelectionMode;
+  requested_spec?: GpuSpecKey | null;
+  queue_mode?: QueueMode;
+  failure_retry?: FailureRetryMode;
+  failure_retry_max?: number;
   account_id?: string | null;
   instance_id?: string | null;
   lifecycle?: GpuLifecycle;
@@ -46,6 +60,7 @@ export interface GoogleAccount {
   alias: string;
   state: GoogleAccountState;
   enabled: boolean;
+  allow_allocation?: boolean;
   email_masked?: string | null;
   drive_account_id?: string | null;
   drive_account_alias?: string | null;
@@ -65,6 +80,7 @@ export interface GoogleAccount {
 export interface GoogleAccountCreateRequest {
   alias: string;
   enabled?: boolean;
+  allow_allocation?: boolean;
   drive_account_id?: string | null;
   allowed_project_ids?: string[];
   scheduling_policy?: string;
@@ -74,6 +90,7 @@ export interface GoogleAccountCreateRequest {
 export interface GoogleAccountUpdateRequest {
   alias?: string;
   enabled?: boolean;
+  allow_allocation?: boolean;
   drive_account_id?: string | null;
   allowed_project_ids?: string[];
   scheduling_policy?: string;
@@ -180,8 +197,15 @@ export interface GpuJobSafetyFields {
   instance_label?: string | null;
   instance_state?: GpuInstanceState | null;
   gpu_reported?: string | null;
-  retained_until?: string | null;
+  retained_until?: string | number | null;
+  idle_deadline_at?: string | number | null;
+  retention_mode?: string | null;
   runtime_deleted?: boolean | null;
   stage?: string | null;
   actual_units?: number | null;
+  alloc_retry_count?: number | null;
+  alloc_retry_at?: number | null;
+  queue_state?: string | null;
+  queue_gpu?: string | null;
+  queue_message?: string | null;
 }

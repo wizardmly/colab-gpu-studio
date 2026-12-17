@@ -1,132 +1,107 @@
 **简体中文** | [English](README.en.md)
 
-> 当前版本 0.3.1：修复 #27、#29、#30、#31。详见下方 [0.3.1 更新](#031-更新) 和 [0.3.0 发布说明](#030-发布说明)；离线/Mock 验收记录见 [离线实施记录](docs/OFFLINE_IMPLEMENTATION.md)。
-
 # Colab GPU Studio
 
-用手机就能调 Colab GPU 跑 ComfyUI 的个人 AI 工作台（出图 + H3 视频）。
+在手机或电脑上用 ComfyUI 生成图片、H3 视频和 ACE Music 音乐。React 前端和 FastAPI 服务运行在自己的服务器上，Google Colab 提供 GPU。任务提交后由后台队列执行，关掉浏览器也能继续运行。
 
-前端是针对手机触控优化的 React 单页，后端是 FastAPI。平时网页、任务队列、历史作品都存在你自己的小鸡（VPS）上，完全不占 GPU；只有你点下“生成”的那一刻，后端才会去向 Google Colab 申请 GPU，跑完把成品存回来，**默认立刻销毁 runtime（也可按需开启短期保留复用），绝不让你的计算单元（CU）空转白扣费**。
+本文以默认分支 `main` 为准，`deploy` 分支与其保持同步。请使用当前源码进行[快速部署](#快速部署)，或按 [2 GB 内存 / 20 GB 磁盘 VPS 指南](deploy/README.md) 安装。文末的 0.3.1 和 0.3.0 是上游历史版本。
 
-## 下载与在线演示
+## 多用户工作台
 
-- **最新版本**：[0.3.1 Release](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1)（源码 + 更新说明）。
-- **预编译多平台独立包**：[0.3.1 Release 附件](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) 提供 Windows x86_64 / Linux x86_64 / macOS x64 / macOS arm64 / Android Termux 五个包；桌面包内置 Python 和依赖，Termux 包首次启动需联网安装原生依赖；SHA-256 见附件里的 `SHA256SUMS.txt`。
-- **只读界面演示**：[打开 Cloudflare Workers 演示站](https://gpu-colab-studio-demo.tizenry.tech)。公开演示密码：`demo-readonly`。
-- 演示站使用 **0.1.31-dev.8 原版前端**，展示独立的 Mock 数据快照，不连接生产站、Google 或真实 GPU，不消耗 CU。生成、上传、修改、删除和授权均不可用；完整功能请下载后自行部署。
-- [演示说明与更多截图](docs/DEMO.md)。以下截图来自线上演示站的实际浏览器，不是设计稿。
+- 超级管理员创建用户，维护共享 Google 算力账号池、模型和工作流目录，按用户分配可用账号、CU 预算、运行时长和并发实例上限。管理员可以查看用量、请求停止任务并释放空闲实例。
+- 项目、素材、任务、作品与实例工作台按用户隔离。任务历史和工作台诊断日志会脱敏 HTTP(S) 与 WS(S) URL。共享 Google 账号和 Drive 的访问权限仍需单独管理。
+- Colab 与 Drive 分别授权，服务重启后可恢复连接并刷新令牌。授权失效时，管理员可单独重连。解绑按账号或单项授权处理，若远端撤销可能影响同一 OAuth 客户端的其他凭据，则只在本地解绑。请核对[远端撤销结果](SECURITY.md#凭据与解绑)。
 
-| 手机创作页 | 设置 · 浅色主题 |
-|---|---|
-| <img src="docs/demo/screenshots/mobile-create.png" width="280" alt="手机创作页：黑白界面与离线模拟工作流"> | <img src="docs/demo/screenshots/mobile-settings-light.png" width="280" alt="设置页：浅色主题与离线模式"> |
+## 创作与作品库
 
-<details>
-<summary>查看桌面截图</summary>
+桌面端在左侧分组导航中切换图片、视频和音乐，手机端使用适配小屏的表单与导航。创作、任务、作品库和设置均支持浅色与深色主题。
 
-![桌面创作页](docs/demo/screenshots/desktop-create.png)
+- 在作品库切换「生成作品」「上传素材」或「全部」。图片、视频和音乐卡片都能分享、下载、重命名和收藏，多选后可批量收藏或删除。
+- 在大图查看器中，用画面上的悬浮按钮切换全屏。单击图片或双击视频，可在纯黑背景上单独查看媒体，再次操作即可退出。还可把图片作为视频首帧继续创作。
+- 音乐采用单列等宽卡片。全局迷你播放器支持跨页面播放，有可复用参数的曲目可点「同风格再创作」返回创作页。
 
-</details>
+## 任务、算力与工作流
 
-## 0.3.1 更新
+- **选择 GPU**。沿用工作流规格、按列表自动尝试或指定机型。默认仅在申请失败时自动重试，可调整上限、纳入运行异常或关闭重试。手动重试前可修改运行参数，已删除的输入素材需重新选择。
+- **复用实例**。可在 Drive 缓存环境和权重，用 CPU 实例预热。创作页默认智能保留，空闲窗口为 15 分钟，方便后续任务复用。空闲仍可能消耗 CU，也可选任务结束后释放，并在实例中心确认结果。
+- **清理队列**。已结束的任务可归档、恢复或二次确认后永久删除。「清空已归档」每次最多删除当前项目的 200 条可删记录，跳过受保护任务。可同时移除生成作品的本站记录与本地缓存，上传的参考素材、Drive 文件与 CU 账本保留。
+- **导入工作流**。向导解析 ComfyUI **API 格式 JSON**，引导配置模型与参数。导入时拦截危险节点，发布和执行时检查节点白名单。H3 视频支持管理内置及上传到 Drive 的风格、动作 LoRA。
 
-小修复版本，不需要数据迁移。
+## 公开分享与免登录视听
 
-- **#29 任务列表状态**：`waiting_for_capacity` 等后端状态现在显示中文（如「等待算力」），「进行中」计数也把排队、等算力、分配中的任务算进去。
-- **#30 失败后实例一直「释放中」**：任务在创建运行时之前就失败时，实例直接收尾为「已释放」，不再停在「释放中」。同时 SQLite 改用 WAL 并把锁等待放宽到 30 秒，减少并发写入时的 `OperationalError`（database is locked）。
-- **#31 工作流离线预览来回闪**：预览只在切换工作流时读取一次，不再随页面刷新反复重读；版本号是 `1.0.0` 这类字符串时也能正常打开，不再报「请求格式错误」。
-- **首次启动建表冲突**：启动器同时拉起 API 和 worker，全新数据库上两边一起建表时可能报 `table already exists` 退出，现在建表跨进程串行。
-- **#27 Windows 前端测试**：测试入口用 `fileURLToPath` 转换路径（感谢 @CyrusAuyeung，PR #28）。
+在生成作品或上传素材的卡片、详情页点「分享」，为图片、视频或音乐创建 `/s/<token>` 链接。默认 **7 天**有效，可选 24 小时、7 天、30 天或永久。保存设置会保留有效链接并从保存时重新计时。重置链接、手动撤销或删除素材会使旧链接失效。只删任务、保留作品时，分享仍有效。
 
-完整说明见 [0.3.1 更新说明](docs/RELEASE_NOTES_0.3.1.md)。
+拿到链接的人无需登录即可查看以文件名为标题的页面，浏览图片、播放音视频并阅读已有歌词。**提示词和下载按钮默认关闭**，可分别开启。媒体默认以 `inline` 返回，未开放下载时请求 `?download=1` 会收到 `403`。播放仍会传输原文件字节，请先检查文件名、歌词及文件内嵌的位置等元数据。
 
-**下载**
+### 五层公网回源防护
 
-- [Colab-GPU-Studio-v0.3.1-windows-x86_64.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-windows-x86_64.zip)
-- [Colab-GPU-Studio-v0.3.1-linux-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-linux-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-macos-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-macos-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-macos-arm64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-macos-arm64.tar.gz)
-- [Colab-GPU-Studio-v0.3.1-android-termux.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/Colab-GPU-Studio-v0.3.1-android-termux.zip)
-- [SHA256SUMS.txt](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.1/SHA256SUMS.txt)
+以下默认值见 [`.env.example`](.env.example)。并发、限流、回填合并与熔断均按 API 进程生效。
 
-## 0.3.0 发布说明
+1. **独立并发额度**。`LOCAL_DRIVE_STREAM_MAX_CONCURRENCY` 默认 8 路，公网子额度 `PUBLIC_SHARE_DRIVE_MAX_CONCURRENCY` 默认 2 路，最多占总数的一半。仅有 1 路时留给登录用户。公网等待槽位默认最多 3 秒（`PUBLIC_SHARE_DRIVE_TIMEOUT_S`）。
+2. **有界限流**。`PUBLIC_SHARE_RATE_LIMIT_PER_MIN` 默认每 IP 每分钟允许 60 次公开请求。实际 Drive 回源另按 IP 和分享链接分别计数，`PUBLIC_SHARE_DRIVE_IP_PER_MIN` 默认 12，`PUBLIC_SHARE_DRIVE_TOKEN_PER_MIN` 默认 20。超限返回 `429`。
+3. **合并回填**。启用有上限的 Drive 热缓存后，公网对同一已淘汰文件的并发回填只发起一次下载。`PUBLIC_SHARE_DRIVE_BACKFILL_MAX_MB` 默认 64 MiB，设为 0 可关闭。回填前预留空间，必要时淘汰符合条件的旧成品，校验通过后才写入缓存。文件过大或无法预留空间时改为流式读取。
+4. **公网专属熔断**。遇到 Drive 配额限制或连续三次上游故障时，暂停公网回源，默认冷却 60 秒（`PUBLIC_SHARE_DRIVE_CIRCUIT_COOLDOWN_S`）。客户端断连、拖动进度条取消旧请求或达到默认 300 秒的流时限（`PUBLIC_SHARE_DRIVE_STREAM_MAX_SECONDS`）不计为上游故障。
+5. **隐私与分段播放**。公开响应设置 `Referrer-Policy: no-referrer` 和 `X-Robots-Tag: noindex, nofollow, noarchive`。媒体绕过 GZip，保留 `Range` 请求的 `206 Partial Content` 响应。
 
-这一版没有加新功能，主要做两件事：清理代码，修复 #24。
+**反向代理与密钥**。使用 HTTPS，仅信任已知代理转发的客户端 IP（`FORWARDED_ALLOW_IPS`）。关闭或脱敏 `/s/*` 和 `/api/public/shares/*` 的访问日志，保留 `Range`、`If-Range`、`Content-Range`、`ETag` 和 `If-None-Match`，避免代理压缩媒体或共享缓存。保持 `ENCRYPTION_KEY` 稳定并离线备份，丢失后无法解密已有分享链接和 OAuth 凭据。
 
-**清理防御性代码**（约删 1270 行、加 490 行）
+## VPS 热缓存与 Google Drive
 
-- 调度器、实例、账号、Drive、工作台只对接真实数据层，删掉为测试替身准备的探测、回退调用和兼容分支。
-- 删掉只吞错误、不做补救的 try/except，以及重复校验、不会发生的分支和没人用的配置项。
-- 登录认证、用户隔离、路径检查、密钥处理，以及调用 Colab、Drive、子进程时的错误处理都保留。
+在 `GPU_STORAGE=drive` 下，`LOCAL_ARTIFACT_CACHE_MAX_MB` 的代码默认值为 `0`（关闭淘汰）。2G20G 安装脚本在未设置时写入 `4096`（4 GB）。超限后，watchdog 按最近最少使用（LRU）顺序淘汰已有可验证 Drive 副本且符合清理条件的本地成品，默认目标为上限的 80%。**手工上传的参考图始终不参与淘汰**，请为上传素材和受保护文件另留空间。
 
-**修复 #24**（参考并合入了 @CyrusAuyeung 在 #25 中的实现，谢谢）
-
-- 运行时用 nvidia-smi 上报实际 GPU，任务、实例和租约记录真实型号，界面分开显示“实际 GPU”和“申请规格”。
-- 只有一个已授权 Colab 账号时，自动分配会先绑定这个账号；缓存准备和 Drive 同步用对的计算号和 Drive 号。
-- 分配失败区分“没有空闲 GPU（NO_RUNTIMES）”和其他错误，不再把 Google 原始报错显示出来。
-- 已释放或正在清理的租约不会被再次分配；清理重试成功后清掉临时提示，保留原始失败原因。
-- Windows 协调端改用跨平台文件锁，时间戳统一带时区。
-
-**测试情况**
-
-- 后端 509 项、前端 43 项测试通过，类型检查、生产构建和契约检查通过。
-- 在真实 Colab L4 上跑了一次 CUDA 冒烟：识别到 NVIDIA L4，任务结束后运行时正常释放。
-- 还没验证：Windows 文件锁没有在 Windows 真机上试过。
-
-升级前请备份数据库和 `.env`，不需要数据迁移。完整说明见 [0.3.0 更新说明](docs/RELEASE_NOTES_0.3.0.md)。
-
-**下载**
-
-- [Colab-GPU-Studio-v0.3.0-windows-x86_64.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-windows-x86_64.zip)
-- [Colab-GPU-Studio-v0.3.0-linux-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-linux-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-macos-x86_64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-macos-x86_64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-macos-arm64.tar.gz](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-macos-arm64.tar.gz)
-- [Colab-GPU-Studio-v0.3.0-android-termux.zip](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/Colab-GPU-Studio-v0.3.0-android-termux.zip)
-- [SHA256SUMS.txt](https://github.com/TizenryA/colab-gpu-studio/releases/download/v0.3.0/SHA256SUMS.txt)
-
-## 为什么做这个？
-
-1. **省 CU 是第一生产力**：ComfyUI 环境和几十 GB 的大模型权重全部缓存在你的 Google Drive 里。下模型、装环境这种脏活累活交给便宜的 CPU runtime 去干；贵的 GPU（T4 / L4）开机只做三件事：**还原环境 → 采样出片 → 马上关机删实例**。
-2. **手机上也能舒服捏图/跑视频**：不用在手机浏览器里死磕密密麻麻的 ComfyUI 节点连线，也不用一直盯着 Colab 标签页防断连。前端会根据工作流自动渲染表单，关掉浏览器后台照样排队跑。
-3. **网页上一键启用，不用敲命令**：内置模板以草稿形式存在，工作流页点「一键启用」按五步向导走完校验、模型许可、权重锁定、真实 GPU 冒烟和发布，冒烟阶段自动轮询，失败会停在那一步告诉你原因。
-4. **自带 4 套打磨好的工作流模板**：开箱内置 Krea+MOSS 双采出图、MOSS 文生图、MiniMax H3 首尾帧图生视频、MiniMax H3 多参考图生视频（支持最多 6 张参考图、8步 Turbo v1.1、1.2x 潜空间精修、二次元无缝 VAE 及多款 SFW 动作/运镜/画风锁定 LoRA）。
-
-> **安全提示**：新安装默认只开启 `demo-mock` 离线演示（不连 Google、不扣点数）。内置的 4 套真实工作流会以“草稿”形式躺在工作流列表里；点「一键启用」并勾选费用确认后，它会真实开一次 GPU 做冒烟（按分钟计费），通过后才自动发布。详细步骤见[内置工作流说明](docs/BUILTIN_WORKFLOWS.md)。
+已淘汰作品在预览或下载时自动从 Drive 以 64 KiB 分块异步读取，支持单段 HTTP Range 请求和 `206` 响应，方便拖动播放进度。登录用户的流式读取不自动回填，公开分享按上述条件尝试回填。请保留 Drive 原件和有效授权。
 
 ## 内置工作流一览
 
+首次安装仅启用 `demo-mock` 离线演示，不连接 Google，也不消耗 CU。真实工作流以草稿形式提供。管理员在「一键启用」向导中依次完成校验、许可确认、权重锁定、真实 GPU 冒烟和发布。**真实冒烟与生成可能消耗 CU**，请先检查预算。
+
 | 工作流 | 版本 | 推荐显卡 | 说明 |
 |---|---|---|---|
-| `krea2-moss-dual-t2i` | 1.0.0 / 1.1.1 | T4 HighRAM | 1.0.0 原模版；1.1.1 全链串联 4 个可直接下载的胶片与 MJ 质感 LoRA（1.1.0 曾引用 7 个但未随包下发任何 LoRA 权重，已废弃） |
+| `krea2-moss-dual-t2i` | 1.0.0 / 1.1.1 / 1.3.0 | T4 HighRAM | 1.0.0 纯双采；1.1.1 串联 4 支公开 LoRA；1.3.0 MJ 增强双采（6 支公开胶片/MJ/质感 LoRA + 条件平衡 + 5 档风格一键切换） |
 | `moss-image-sft-t2i` | 1.0.0 | T4 | OpenMOSS 单张文生图 |
 | `minimax-h3-i2v` | 1.1.0 | L4 | 首帧（可选尾帧）生成有声短视频，带 8 步加速 LoRA |
 | `minimax-h3-ref2v` | 1.4.0 | L4 | 最多 6 张参考图生成有声视频，可选 4步/8步/精修/20步 与二次元无缝 VAE |
+| `ace-music-v1-flash` | 1.0.0 | L4 标准内存，兼容 T4 | 根据风格描述和可选歌词生成歌曲或纯音乐，最长 10 分钟 |
 
 详细说明与启用步骤见 [内置工作流说明](docs/BUILTIN_WORKFLOWS.md)。
 
+### ACE Music V1 Flash 音乐生成
+
+Powered by [ACE Music](https://acemusic.ai)
+
+在 `caption` 中描述曲风、乐器和节奏，在 `lyrics` 中填写歌词。生成纯音乐时，歌词可留空或填写 `[Instrumental]`。时长上限默认 120 秒，可设为 10 到 600 秒，实际时长由模型决定。默认导出 MP3，也可选无损 FLAC 或 WAV。每个任务只生成一首，多首请分成多个任务批量提交。
+
+启用前请阅读 [ACE Music 社区许可](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)，特别留意商业使用、对外托管、声音模仿和模型训练的限制。部署或改造创作、播放界面时，请保留清晰可点击的 [ACE Music](https://acemusic.ai) 署名。
+
+ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
 ## 快速部署
 
-### 方式一：Docker 一键启动（推荐 VPS 部署）
+### 2 GB 内存 / 20 GB 磁盘 VPS
 
-需要先装好 Docker、Docker Compose 和 Python（用于生成初始随机密钥）：
+[一键部署脚本](deploy/setup_vps_2g20g.sh) 使用 [2G20G Compose 模板](deploy/docker-compose.2g20g.yml) 限制容器内存并轮转日志。**首次生成配置会启用真实 GPU 和 Drive**。请先阅读[部署指南](deploy/README.md)，确认费率、预算、Swap 和 Docker 清理行为，并将示例域名替换为自己的域名。
 
 ```bash
-# 1. 生成你的私密 .env 配置文件（把域名换成你自己的，本地玩就不改）
-uv run python scripts/init_env.py --site-url https://你的域名
+git clone https://github.com/wizardmly/colab-gpu-studio.git
+cd colab-gpu-studio
+sudo bash deploy/setup_vps_2g20g.sh https://studio.example.com
+```
 
-# 2. 复制一份属于自己的编排文件（改端口/挂载都在这份里，不会弄脏 git 工作区）
+### 常规 Docker 部署
+
+安装 Docker、Docker Compose 和 `uv`，在仓库根目录运行以下命令。请把示例域名换成自己的 HTTPS 地址，或在本地用 `http://127.0.0.1:8788`。
+
+```bash
+uv run python scripts/init_env.py --site-url https://studio.example.com
 cp docker-compose.example.yml docker-compose.yml
-
-# 3. 启动服务（包含 api / worker / watchdog 三个容器）
 docker compose up -d --build
 ```
 
-> 仓库里只跟踪 `docker-compose.example.yml`，本地的 `docker-compose.yml` 已在 `.gitignore` 里，改端口或挂载不会再和 `git pull` 打架。`scripts/deploy.sh` 也会在缺失时自动复制一份。
+服务默认绑定 `127.0.0.1:8788`。公网访问请通过 Caddy 或 Nginx 配置 HTTPS。升级前备份 `.env`、`docker-compose.yml` 和 `studio-data` 卷。`docker compose down -v` 会删除数据卷。
 
-服务默认只监听本机 `127.0.0.1:8788`，公网访问建议用 Caddy 或 Nginx 反代并套上 HTTPS。数据全部存在 `studio-data` 卷里，**千万别手滑敲 `docker compose down -v` 把数据卷删了**。
+### 本地运行
 
-### 方式二：本地直接跑
-
-需要 Python 3.11+、`uv`、Node.js 和 `npm`：
+需要 Python 3.11+、`uv`、Node.js（建议 22）和 npm。
 
 ```bash
 uv sync --extra test
@@ -144,11 +119,11 @@ uv run --env-file .env python -m app.worker worker
 uv run --env-file .env python -m app.worker watchdog
 ```
 
-启动后打开 `http://127.0.0.1:8788`，登录密码在刚生成的 `.env` 文件里的 `STUDIO_PASSWORD` 字段。
+启动后打开 `http://127.0.0.1:8788`，使用 `.env` 中的 `STUDIO_ADMIN_USERNAME`（默认 `admin`）和初始密码 `STUDIO_PASSWORD` 登录。
 
 ## 怎么接自己的 Google Colab 跑真实模型？
 
-为了防止密钥泄露和乱扣费，本项目默认关闭真实 GPU（`GPU_REAL_ENABLED=0`）。接入你自己的账号只需要按顺序走一遍：
+常规初始化脚本默认关闭真实 GPU（`GPU_REAL_ENABLED=0`）。**2G20G 脚本首次创建配置时会开启真实 GPU**，请先核对估算费率和预算。
 
 1. **绑定 Google OAuth**：按 [Google OAuth 与 Drive 配置](docs/OAUTH_SETUP.md) 在网页设置里导入你的 Google Cloud Web 客户端 JSON，分别点击连接 Colab 和 Drive。
 2. **启用内置工作流或导入新工作流**：参考 [内置工作流说明](docs/BUILTIN_WORKFLOWS.md) 和 [模型与工作流审查流程](docs/WORKFLOW_REVIEW.md)，开启 `GPU_REAL_ENABLED=1`、填好预算限额，审核并启用工作流。
@@ -159,28 +134,33 @@ uv run --env-file .env python -m app.worker watchdog
 
 ## 开发与测试
 
+先运行 `uv sync --extra test` 和 `npm --prefix web ci` 安装依赖。`test:contract` 包含前端单元测试。Windows PowerShell 中可将 `npm` 换为 `npm.cmd`。
+
 ```bash
 uv run pytest -q
-uv run ruff check api tests
+uv run ruff check api tests migrations
+npm --prefix web run typecheck
 npm --prefix web run test:contract
 npm --prefix web run build
 ```
 
-## 注意事项与免责声明
+### 离线验收
 
-- **管好你的密钥**：千万不要把 `.env`、数据库、Google OAuth 客户端 JSON 传到公开仓库或发给别人。`.env` 里的 `ENCRYPTION_KEY` 是用来解密数据库里 OAuth 令牌的，建议离线备份一份，丢了就得重新授权。
-- **计费以 Google 为准**：网页上的 CU 消耗只是根据历史任务算出来的估算值，实际扣多少计算单元请以 Google Colab 后台为准。
-- **个人自用定位**：本项目是为个人自用设计的，没做多租户隔离，别直接拿去当公开的多人 SaaS 站开。
-- **许可证**：本项目代码采用 **GNU AGPL-3.0** 许可证开源（修改后通过网络对外提供服务同样须开源修改后的完整源码）；工作流里用到的 ComfyUI、第三方节点、模型权重与 LoRA 各自遵循它们原本的许可证（仓库内不含任何模型权重文件）。
+安装依赖后，将 `OFFLINE_CHROMIUM` 指向本机 Chromium 可执行文件，运行 `uv run python scripts/verify_offline.py`。脚本隔离业务配置，执行 Ruff（`api tests`）、后端测试、前端契约测试和构建，并启动和关闭两套 `127.0.0.1` 临时 Mock 服务，检查批次、失败重试和长列表。日志与网络审计写入 `docs/offline-evidence/`，全部通过后才生成 `verification-run.json`。
 
-## 支持社区
+安装依赖需要访问软件包仓库。验收阶段禁止真实 Colab、OAuth、Drive 和 GPU 调用，无法据此确认云端凭据、模型或资源释放状态。详见[安全说明](SECURITY.md)。
 
-- [LINUX DO](https://linux.do)
+## 安全、许可与社区
 
-欢迎大家提 Issue、发 PR 一起完善功能或分享更好用的工作流！如果觉得有用，欢迎点个 Star 支持一下~
+- 不要公开 `.env`、数据库、Google OAuth 客户端 JSON 或服务令牌。每位成员使用独立账户，仅向可信人员开放管理权限。页面显示的 CU 为估算值，实际扣费以 Google Colab 为准。
+- 项目代码采用 [GNU AGPL-3.0](LICENSE)。通过网络提供修改后的服务时，应向用户提供对应的完整源代码。ComfyUI、第三方节点、模型权重和 LoRA 各自遵循原许可，仓库不含模型权重。
+- 欢迎提交 Issue、PR 或在 [LINUX DO](https://linux.do) 交流工作流。
 
-### 可重复离线验收（不启动真实 GPU）
+## 上游历史版本与界面演示
 
-依赖安装完成后运行 `uv run python scripts/verify_offline.py`。该命令隔离配置，执行后端测试、Ruff、前端契约及构建，并自行启动/关闭两套临时 Mock 服务，运行批次、失败重试及长列表浏览器测试。浏览器来源必须为本机 `127.0.0.1`；可通过 `OFFLINE_CHROMIUM` 指定 Chromium 可执行文件。测试日志与网络审计保存在 `docs/offline-evidence/`，仅所有检查通过后写入 `verification-run.json`。
+以下是上游历史发布包。各版本的 Release 附件提供 Windows、Linux、macOS 和 Android Termux 下载及 `SHA256SUMS.txt`。
 
-`.github/workflows/offline.yml` 提供同一命令的 CI 配置；当前仅本地执行验证，尚未在 GitHub Actions 上运行。依赖安装会访问软件包仓库，但验收阶段禁止真实 Colab、OAuth、Drive 业务及 GPU 调用。此验收不证明真实云存储或模型可用。
+- [0.3.1 下载](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.1) · [更新说明](docs/RELEASE_NOTES_0.3.1.md) · 修复任务状态、实例收尾、离线预览和首次启动建表冲突。
+- [0.3.0 下载](https://github.com/TizenryA/colab-gpu-studio/releases/tag/v0.3.0) · [更新说明](docs/RELEASE_NOTES_0.3.0.md) · 改进实际 GPU 识别、账号绑定与租约清理。
+
+[只读演示站](https://gpu-colab-studio-demo.tizenry.tech)（公开密码 `demo-readonly`）使用 0.1.31-dev.8 前端和独立 Mock 数据，不连接 Google 或真实 GPU。见[演示说明与截图](docs/DEMO.md)。

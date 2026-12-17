@@ -1,24 +1,32 @@
+import { useDialogDismiss } from './ui';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, RefreshCw, Square, Timer, Wrench } from 'lucide-react';
-import { apiMessage, getGpuInstance, setInstanceRetention, stopInstance } from '../lib/gpu-api';
+import { ApiError, apiMessage, getGpuInstance, setInstanceRetention, stopInstance } from '../lib/gpu-api';
 import type { GpuInstance } from './AccountDirectory';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
 import styles from './v020.module.css';
 
-type Filter = 'all' | 'active' | 'retained' | 'history';
-type Action = 'retain' | 'stop';
+type Filter = 'current' | 'active' | 'retained' | 'history';
+type Action = 'retain' | 'unretain' | 'stop';
 type Detail = GpuInstance & {
   jobs?: Array<Record<string, unknown>>;
   events?: Array<Record<string, unknown>>;
+};
+
+const emptyMessages: Record<Filter, { title: string; description: string }> = {
+  current: { title: '当前没有实例', description: '提交任务后，服务端分配的实例会显示在这里。' },
+  active: { title: '当前没有活动实例', description: '分配中、运行中和保留中的实例会显示在这里。' },
+  retained: { title: '当前没有保留实例', description: '已保留且可继续使用的机器会显示在这里。' },
+  history: { title: '还没有历史实例', description: '实例确认释放后，会保存在这里。' },
 };
 
 export interface InstanceCenterProps {
   instances?: GpuInstance[];
   onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
-  onRefresh?: () => void;
+  onRefresh?: () => void | Promise<void>;
 }
 
 let keySequence = 0;
@@ -50,34 +58,45 @@ function label(instance: GpuInstance): string {
 function stateLabel(value?: string): string {
   return ({
     requested: '请求中', allocating: '分配中', ready: '就绪', busy: '运行中',
-    retained_idle: '保留空闲', releasing: '释放中', deleted: '已删除',
+    retained_idle: '保留空闲', releasing: '释放中', deleted: '已释放',
     unknown: '未知', cleanup_pending: '待清理', quarantined: '已隔离',
   } as Record<string, string>)[String(value || '')] || value || '状态未知';
 }
 
 function isHistory(instance: GpuInstance): boolean {
-  return ['deleted', 'unknown', 'cleanup_pending', 'quarantined'].includes(String(instance.state || '').toLowerCase());
+  return String(instance.state || '').toLowerCase() === 'deleted';
 }
 
 function isActive(instance: GpuInstance): boolean {
   return ['requested', 'allocating', 'ready', 'busy', 'retained_idle', 'releasing'].includes(String(instance.state || '').toLowerCase());
 }
 
-function errorText(cause: unknown): string {
-  return apiMessage(cause);
+function isRetained(instance: GpuInstance): boolean {
+  const state = String(instance.state || '').toLowerCase();
+  return isActive(instance) && state !== 'releasing' && (
+    state === 'retained_idle'
+    || instance.retention_mode === 'retain'
+    || instance.retention_mode === 'smart'
+    || instance.retained_until != null
+  );
+}
+
+function clampIdleMinutes(value: number): number {
+  return Math.max(0, Math.min(30, Math.trunc(value) || 0));
 }
 
 export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, onRefresh }: InstanceCenterProps) {
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = useState<Filter>('current');
   const [selectedId, setSelectedId] = useState('');
   const [detail, setDetail] = useState<Detail | null>(null);
   const [workbench, setWorkbench] = useState<GpuInstance | null>(null);
   const currentWorkbench = workbench ? instances.find((item) => instanceId(item) === instanceId(workbench)) || workbench : null;
-  const [confirm, setConfirm] = useState<{ action: Action; instance: GpuInstance } | null>(null);
+  const [confirm, setConfirm] = useState<{ action: Action; id: string } | null>(null);
   const [retainMinutes, setRetainMinutes] = useState(15);
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
+  const dismissBackdrop = useDialogDismiss(Boolean(confirm), Boolean(busy), () => { setConfirm(null); setError(''); });
   const keyRef = useRef<Record<string, string>>({});
 
   const rows = useMemo(() => {
@@ -96,13 +115,14 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     }
   }, [rows, selectedId]);
 
-  const activeCount = rows.filter((instance) => isActive(instance) && !isHistory(instance)).length;
-  const retainedCount = rows.filter((instance) => instance.state === 'retained_idle').length;
+  const currentCount = rows.filter((instance) => !isHistory(instance)).length;
+  const retainedCount = rows.filter(isRetained).length;
+  const historyCount = rows.length - currentCount;
   const filtered = rows.filter((instance) => {
-    if (filter === 'active') return isActive(instance) && !isHistory(instance);
-    if (filter === 'retained') return instance.state === 'retained_idle' || instance.retained_until != null;
+    if (filter === 'active') return isActive(instance);
+    if (filter === 'retained') return isRetained(instance);
     if (filter === 'history') return isHistory(instance);
-    return true;
+    return !isHistory(instance);
   });
 
   function keyFor(action: Action, id: string) {
@@ -121,7 +141,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       setDetail(result);
       setStatus('实例详情已刷新。');
     } catch (cause) {
-      setError(errorText(cause)); setStatus('详情读取未确认，请重试。');
+      setError(apiMessage(cause)); setStatus('详情读取未确认，请重试。');
     }
   }
 
@@ -138,20 +158,27 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
 
   async function submitAction() {
     if (!confirm || busy) return;
-    const { action, instance } = confirm;
-    const id = instanceId(instance);
-    if (!id) return;
+    const { action, id } = confirm;
+    const instance = rows.find((row) => instanceId(row) === id);
+    if (!instance) {
+      setError('实例已不在列表中，请刷新后重新选择。');
+      setConfirm(null);
+      onRefresh?.();
+      return;
+    }
     setBusy(`${action}:${id}`); setError(''); setStatus('正在等待服务端确认…');
     try {
-      if (action === 'retain') {
+      if (action !== 'stop') {
         const version = typeof instance.version === 'number' && Number.isFinite(instance.version) ? instance.version : 0;
         const result = await setInstanceRetention(id, {
-          retention_mode: 'retain',
-          idle_minutes: Math.max(0, Math.min(1440, retainMinutes)),
+          retention_mode: action === 'retain' ? 'retain' : 'save',
+          idle_minutes: action === 'retain' ? clampIdleMinutes(retainMinutes) : 0,
           expected_version: version,
         }, keyFor(action, id)) as unknown as GpuInstance;
         clearKey(action, id);
-        updateAfterWrite(result, '实例已确认进入保留策略。');
+        updateAfterWrite(result, action === 'retain'
+          ? '实例已确认进入保留策略。'
+          : '已取消保留策略：若任务正在运行，完成后将自动释放机器；若当前空闲将立即进入释放。');
       } else {
         const result = await stopInstance(id, keyFor(action, id)) as unknown as GpuInstance;
         clearKey(action, id);
@@ -159,9 +186,15 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       }
       setConfirm(null);
     } catch (cause) {
-      // Keep the same key and confirmation open: retrying is safe and is not
-      // presented as success until the backend returns a result.
-      setError(errorText(cause)); setStatus('操作未确认；再次重试会复用同一幂等键。');
+      setError(apiMessage(cause));
+      if (action !== 'stop' && cause instanceof ApiError && cause.status === 409) {
+        clearKey(action, id);
+        setStatus('正在刷新实例列表…');
+        await onRefresh?.();
+        setStatus('请核对最新实例状态后重试。');
+      } else {
+        setStatus('操作尚未确认，直接重试不会重复扣费或重复创建。');
+      }
     } finally { setBusy(null); }
   }
 
@@ -178,40 +211,47 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
 
   return <section className={styles.center} aria-label="实例中心">
     <div className={styles.sectionHeader}>
-      <div><p className={styles.eyebrow}>资源管理</p><h2>实例中心</h2><p className={styles.muted}>查看真实实例状态；停止和保留均以服务端返回为准。</p></div>
+      <h2>实例中心</h2>
       <button type="button" className={styles.iconButton} aria-label="刷新实例" onClick={onRefresh}><RefreshCw size={18} aria-hidden /></button>
     </div>
     {status && <p className={styles.status} role="status">{status}</p>}
     {error && <p className={styles.error} role="alert">{error}</p>}
-    <div className={styles.summaryRow} aria-label="实例统计">
-      <div className={styles.summaryCell}><span className={styles.muted}>全部</span><b>{rows.length}</b></div>
-      <div className={styles.summaryCell}><span className={styles.muted}>活动</span><b>{activeCount}</b></div>
-      <div className={styles.summaryCell}><span className={styles.muted}>保留</span><b>{retainedCount}</b></div>
-    </div>
     <div className={styles.toolbar}>
       <div className={styles.filterGroup} role="group" aria-label="实例筛选">
-        {([['all', '全部'], ['active', '活动'], ['retained', '保留'], ['history', '历史']] as const).map(([value, text]) => <button key={value} type="button" className={styles.filterButton} aria-pressed={filter === value} onClick={() => setFilter(value)}>{text}</button>)}
+        {([
+          ['current', '当前', currentCount], ['active', '活动', rows.filter(isActive).length],
+          ['retained', '保留', retainedCount], ['history', '历史', historyCount],
+        ] as const).map(([value, text, count]) => (
+          <button key={value} type="button" className={styles.filterButton} data-count={count}
+            aria-label={`${text} ${count}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>{text}</button>
+        ))}
       </div>
     </div>
-    {!filtered.length ? <div className={styles.empty}><strong>{rows.length ? '当前筛选没有实例' : '还没有实例'}</strong><span>{rows.length ? '切换筛选查看其他状态。' : '提交任务后，服务端分配的实例会显示在这里。'}</span></div> : <div className={styles.instanceMeta}>
+    {!filtered.length ? <div className={styles.empty}>
+      <strong>{emptyMessages[filter].title}</strong>
+      <span>{emptyMessages[filter].description}</span>
+      {filter === 'current' && historyCount > 0 && <button type="button" className={styles.buttonSecondary} onClick={() => setFilter('history')}>查看历史实例</button>}
+    </div> : <div className={styles.instanceMeta}>
       {filtered.map((instance) => {
         const id = instanceId(instance);
         const isSelected = selectedId === id;
-        const canMutate = !isHistory(instance) && instance.state !== 'releasing';
+        const canMutate = isActive(instance) && String(instance.state || '').toLowerCase() !== 'releasing';
+        const currentTask = instance.current_job_id ? shortId(instance.current_job_id) : '空闲';
         return <article className={styles.instanceCard} key={id}>
           <div className={styles.cardTop}><div className={styles.minWidth}><h3 title={id}>{label(instance)}</h3><p className={styles.muted}>{instance.account_alias_snapshot || (instance.account_id ? `账号 ${shortId(instance.account_id)}` : '账号未确认')} · {instance.provider || '运行时未确认'}</p></div><span className={`${styles.badge} ${instance.state === 'ready' || instance.state === 'busy' || instance.state === 'retained_idle' ? styles.good : ''}`}>{stateLabel(instance.state)}</span></div>
           <div className={styles.detailGrid}>
             <div className={styles.metaCell}><span>GPU</span><b>{gpuLabel(instance)}</b></div>
             <div className={styles.metaCell}><span>实例 ID</span><b title={id}>{shortId(id)}</b></div>
-            <div className={styles.metaCell}><span>当前任务</span><b title={instance.current_job_id || ''}>{instance.current_job_id ? shortId(instance.current_job_id) : '空闲'}</b></div>
+            <div className={styles.metaCell}><span>当前任务</span><b title={instance.current_job_id || ''}>{isHistory(instance) ? '已结束' : currentTask}</b></div>
             <div className={styles.metaCell}><span>保留截止</span><b>{formatTime(instance.retained_until || instance.idle_deadline_at)}</b></div>
           </div>
           <div className={styles.cardActions}>
             <button type="button" className={styles.buttonSecondary} onClick={() => void openDetail(instance)}><ChevronDown size={15} aria-hidden />{isSelected ? '刷新详情' : '查看详情'}</button>
-            {onContinue && canMutate && <button type="button" className={styles.button} onClick={() => onContinue(instance)}>续用</button>}
-            {onOpenWorkbench && <button type="button" className={styles.buttonSecondary} onClick={() => chooseWorkbench(instance)}><Wrench size={15} aria-hidden />{canMutate ? '工作台' : '工作台历史'}</button>}
-            {canMutate && <button type="button" className={styles.buttonSecondary} disabled={busy === `retain:${id}`} onClick={() => setConfirm({ action: 'retain', instance })}><Timer size={15} aria-hidden />保留</button>}
-            {canMutate && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} onClick={() => setConfirm({ action: 'stop', instance })}><Square size={14} aria-hidden />停止</button>}
+            {onContinue && canMutate && <button type="button" className={styles.buttonSecondary} onClick={() => onContinue(instance)}>续用</button>}
+            {onOpenWorkbench && <button type="button" className={styles.debugLink} onClick={() => chooseWorkbench(instance)}><Wrench size={15} aria-hidden />{canMutate ? '实例调试面板（高级）' : '查看调试历史'}</button>}
+            {canMutate && <button type="button" className={styles.buttonSecondary} disabled={busy === `retain:${id}`} onClick={() => setConfirm({ action: 'retain', id })}><Timer size={15} aria-hidden />{isRetained(instance) && '延长'}保留</button>}
+            {canMutate && isRetained(instance) && <button type="button" className={styles.buttonSecondary} disabled={busy === `unretain:${id}`} onClick={() => setConfirm({ action: 'unretain', id })}>取消保留</button>}
+            {canMutate && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} onClick={() => setConfirm({ action: 'stop', id })}><Square size={14} aria-hidden />停止</button>}
           </div>
           {isSelected && detail && <div className={styles.detailPanel} aria-label={`${label(instance)}详情`}>
             <div className={styles.detailHeader}><strong>实例详情</strong><span className={styles.muted}>版本 {String(detail.version ?? '—')} · 创建于 {formatTime(detail.created_at)}</span></div>
@@ -223,6 +263,6 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
         </article>;
       })}
     </div>}
-    {confirm && <div className={styles.sheetBackdrop} role="presentation"><div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="instance-confirm-title"><h3 id="instance-confirm-title">{confirm.action === 'stop' ? '确认停止实例？' : '确认保留实例？'}</h3><p className={styles.muted}>{confirm.action === 'stop' ? '服务端会将实例标记为释放中；远端删除完成前不会显示为已删除。' : '实例会保持可续用状态，并按服务端策略在空闲后释放。'}</p>{confirm.action === 'retain' && <label className={styles.field}>空闲保留分钟数<input type="number" min={0} max={30} value={retainMinutes} onChange={(event) => setRetainMinutes(Number(event.target.value) || 0)} /></label>}{error && <p className={styles.error} role="alert">{error}</p>}<div className={styles.sheetActions}><button type="button" className={styles.buttonSecondary} onClick={() => { if (!busy) setConfirm(null); }}>取消</button><button type="button" className={confirm.action === 'stop' ? styles.buttonDanger : styles.button} disabled={Boolean(busy)} onClick={() => void submitAction()}>{busy ? '提交中…' : confirm.action === 'stop' ? '确认停止' : '确认保留'}</button></div></div></div>}
+    {confirm && <div className={styles.sheetBackdrop} role="presentation" onClick={dismissBackdrop}><div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="instance-confirm-title"><h3 id="instance-confirm-title">{confirm.action === 'stop' ? '确认停止实例？' : confirm.action === 'unretain' ? '确认取消保留实例？' : '确认保留实例？'}</h3><p className={styles.muted}>{confirm.action === 'stop' ? '停止请求提交后，实例进入释放中，远端释放完成后显示为已释放。' : confirm.action === 'unretain' ? '取消保留不会中断当前运行中的任务：运行结束后将按默认策略释放机器；若机器当前处于空闲保留，则会立即进入释放。' : '实例会保持可续用状态，并按服务端策略在空闲后释放。'}</p>{confirm.action === 'retain' && <label className={styles.field}>空闲保留分钟数<input type="number" min={0} max={30} value={retainMinutes} onChange={(event) => setRetainMinutes(clampIdleMinutes(Number(event.target.value)))} /></label>}{error && <p className={styles.error} role="alert">{error}</p>}<div className={styles.sheetActions}><button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => { setConfirm(null); setError(''); }}>取消</button><button type="button" className={confirm.action === 'stop' ? styles.buttonDanger : styles.button} disabled={Boolean(busy)} onClick={() => void submitAction()}>{busy ? '提交中…' : confirm.action === 'stop' ? '确认停止' : confirm.action === 'unretain' ? '确认取消保留' : '确认保留'}</button></div></div></div>}
   </section>;
 }

@@ -15,7 +15,7 @@ import mimetypes
 import os
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 
 import httpx
@@ -174,7 +174,7 @@ class AtelierConnector:
         return value
 
     @staticmethod
-    def _upload_limit() -> int:
+    def upload_limit() -> int:
         raw = os.environ.get("ATELIER_MAX_UPLOAD_BYTES")
         if raw is None:
             return _DEFAULT_MAX_UPLOAD_BYTES
@@ -291,9 +291,22 @@ class AtelierConnector:
         expected_size: int,
     ) -> dict[str, Any]:
         asset_id = self._segment(str(asset.get("id", "")), "asset_id")
-        response = self._raw_request("GET", f"/api/assets/{asset_id}/download")
-        actual_size = len(response.content)
-        actual_sha256 = hashlib.sha256(response.content).hexdigest()
+        path = f"/api/assets/{asset_id}/download"
+        actual_size, digest = 0, hashlib.sha256()
+        try:
+            with self.client.stream("GET", self._url(path), follow_redirects=False) as response:
+                if 300 <= response.status_code < 400:
+                    raise AtelierSecurityError("Atelier redirect refused for download")
+                if response.status_code >= 400:
+                    raise AtelierHTTPError(response.status_code, "GET", path)
+                for chunk in response.iter_bytes(64 * 1024):
+                    actual_size += len(chunk)
+                    if actual_size > expected_size:
+                        raise AtelierIntegrityError("Atelier download exceeds expected size")
+                    digest.update(chunk)
+        except httpx.TransportError as exc:
+            raise AtelierConnectorError("Atelier download failed") from exc
+        actual_sha256 = digest.hexdigest()
         if actual_size != expected_size or actual_sha256 != expected_sha256:
             raise AtelierIntegrityError(
                 f"download verification failed for asset {asset_id}: "
@@ -329,17 +342,22 @@ class AtelierConnector:
             return verified
         return None
 
-    def export_asset(self, project_id: str, filename: str, content: bytes) -> dict[str, Any]:
+    def export_asset(self, project_id: str, filename: str, content: bytes | BinaryIO) -> dict[str, Any]:
         """Upload one controlled job artifact, idempotently and with read-back verification."""
         project_id = self._segment(project_id, "project_id")
         filename = self._filename(filename)
-        if not isinstance(content, (bytes, bytearray, memoryview)):
-            raise TypeError("content must be bytes-like")
-        content = bytes(content)
-        if len(content) > self._upload_limit():
+        if isinstance(content, (bytearray, memoryview)):
+            content = bytes(content)
+        size = len(content) if isinstance(content, bytes) else content.seek(0, os.SEEK_END)
+        if size > self.upload_limit():
             raise AtelierSecurityError("artifact exceeds ATELIER_MAX_UPLOAD_BYTES")
-        sha256 = hashlib.sha256(content).hexdigest()
-        duplicate = self._find_verified_duplicate(project_id, filename, sha256, len(content))
+        if isinstance(content, bytes):
+            sha256 = hashlib.sha256(content).hexdigest()
+        else:
+            content.seek(0)
+            sha256 = hashlib.file_digest(content, "sha256").hexdigest()
+            content.seek(0)
+        duplicate = self._find_verified_duplicate(project_id, filename, sha256, size)
         if duplicate is not None:
             return duplicate
 
@@ -355,7 +373,7 @@ class AtelierConnector:
         except httpx.TimeoutException as exc:
             # A timed-out response may mean Atelier committed the upload.  Query
             # and verify it before ever considering another POST.
-            recovered = self._find_verified_duplicate(project_id, filename, sha256, len(content))
+            recovered = self._find_verified_duplicate(project_id, filename, sha256, size)
             if recovered is not None:
                 recovered["deduplicated"] = True
                 recovered["recovered_after_timeout"] = True
@@ -369,9 +387,9 @@ class AtelierConnector:
             raise AtelierConnectorError("Atelier upload receipt must be an object")
         if receipt.get("project_id") not in (None, project_id):
             raise AtelierIntegrityError("Atelier upload receipt has the wrong project")
-        if receipt.get("sha256") != sha256 or receipt.get("size") != len(content):
+        if receipt.get("sha256") != sha256 or receipt.get("size") != size:
             raise AtelierIntegrityError("Atelier upload receipt sha256/size does not match local content")
-        verified = self._download_verified(receipt, sha256, len(content))
+        verified = self._download_verified(receipt, sha256, size)
         verified["project_id"] = project_id
         verified["deduplicated"] = False
         return verified

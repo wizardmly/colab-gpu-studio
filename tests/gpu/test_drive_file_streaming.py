@@ -150,11 +150,19 @@ def test_file_upload_recovers_persisted_session_after_interruption(tmp_path):
     assert state['init'] == before
 
 
-def test_file_upload_rejects_symlink_before_transport(tmp_path):
+def test_file_upload_rejects_symlink_before_transport(tmp_path, monkeypatch):
     source = tmp_path / 'data'
     source.write_bytes(b'data')
     link = tmp_path / 'link'
-    link.symlink_to(source)
+    try:
+        link.symlink_to(source)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # Windows without Developer Mode requires a privilege to create symlinks.
+        link.write_bytes(b'data')
+        is_symlink = type(link).is_symlink
+        monkeypatch.setattr(type(link), "is_symlink", lambda path: path == link or is_symlink(path))
     repo = Repository(Store('sqlite://'))
     storage = storage_for(repo, source, lambda _: pytest.fail('unexpected transport'))
     with pytest.raises(DriveError):

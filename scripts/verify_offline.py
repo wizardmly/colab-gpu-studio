@@ -77,9 +77,10 @@ def main():
     for name in ('verification-run.json','network-audit.json','normal-network-audit.json','fault-network-audit.json'):
         (OUT/name).unlink(missing_ok=True)
     run([sys.executable,'-m','ruff','check','api','tests'],env,OUT/'ruff.log')
-    run([sys.executable,'-m','pytest','-q'],env,OUT/'pytest.log')
-    run(['npm','--prefix','web','run','test:contract'],env,OUT/'frontend-contract.log')
-    run(['npm','--prefix','web','run','build'],env,OUT/'frontend-build.log')
+    run([sys.executable,'-m','pytest','-q'],{**env,'STUDIO_OFFLINE_AUDIT':str(OUT/'network-audit.json')},OUT/'pytest.log')
+    npm = 'npm.cmd' if os.name == 'nt' else 'npm'
+    run([npm,'--prefix','web','run','test:contract'],env,OUT/'frontend-contract.log')
+    run([npm,'--prefix','web','run','build'],env,OUT/'frontend-build.log')
     browser_group(False,['offline_browser_check'],env)
     browser_group(True,['offline_attempt_browser_check','offline_list_browser_check'],env)
     audit_files=['network-audit.json','normal-network-audit.json','fault-network-audit.json']

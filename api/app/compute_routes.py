@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, Request
 
 from .common import APIError, admin, current_user, get_store, ok
+from .gpu import managed
 from .gpu.colab import GoogleColabProvider
 from .gpu.compute import GpuConfig
 from .gpu.google import GoogleService
@@ -13,14 +14,16 @@ router = APIRouter(prefix="/api/gpu")
 
 
 def _require_account(repo, owner_id: str, account_id: str | None, *, require_allocation: bool = True) -> dict | None:
-    """Resolve an explicit account without allowing owner or state fallback."""
+    """Resolve an explicit own or admin-assigned pool account without silent fallback."""
     if account_id in (None, ""):
         return None
     if not isinstance(account_id, str):
         raise APIError("ACCOUNT_INVALID", "account_id必须为字符串", 422)
-    account = repo.get("accounts", account_id, owner_id)
+    from .users import resolve_account_for_user
+
+    account = resolve_account_for_user(repo, owner_id, account_id)
     if not account:
-        raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或不属于当前用户", 404)
+        raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或未分配给当前用户", 404)
     if account.get("enabled", True) is False or account.get("disabled", False) is True:
         raise APIError("ACCOUNT_DISABLED", "指定的Google账号已停用", 409)
     if require_allocation and account.get("allow_allocation", True) is False:
@@ -65,10 +68,11 @@ def cuda_smoke(body: dict, request: Request, user=Depends(current_user), st=Depe
         if previous.get("body_hash") != digest(raw):
             raise APIError("IDEMPOTENCY_CONFLICT", "幂等键已用于其他参数", 409)
         return ok({"id": previous["id"], "job_id": previous["id"], "state": previous["state"]}, request, 202)
-    google = GoogleService(repo, user["id"], account_id=account_id)
-    if not google.status()["colab"]["connected"]:
-        raise APIError("GOOGLE_NOT_CONNECTED", "请先完成个人 Colab OAuth 授权")
-    specs = GoogleColabProvider(repo, user["id"], account_id=account_id).list_specs()
+    with managed(GoogleService(repo, user["id"], account_id=account_id)) as google:
+        if not google.status()["colab"]["connected"]:
+            raise APIError("GOOGLE_NOT_CONNECTED", "请先完成个人 Colab OAuth 授权")
+    with managed(GoogleColabProvider(repo, user["id"], account_id=account_id)) as provider:
+        specs = provider.list_specs()
     eligible = [
         s
         for s in specs

@@ -3,7 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#000000" />
+    <script>
+      const root = document.documentElement;
+      let theme = 'dark';
+      try { theme = localStorage.getItem('studio-theme') || theme; } catch {}
+      root.dataset.theme = theme;
+    </script>
+    <style>
+      :root { color-scheme: dark; background: Canvas; }
+      :root[data-theme="light"] { color-scheme: light; }
+      :root[data-theme="system"] { color-scheme: light dark; }
+    </style>
     <title>Colab GPU Studio</title>
   </head>
   <body>

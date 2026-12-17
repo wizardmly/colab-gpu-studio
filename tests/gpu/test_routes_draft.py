@@ -1,21 +1,19 @@
 """Atelier 新旧任务契约隔离；测试只运行 Mock，不访问收费 GPU。"""
 
 import copy
-import time
 
 import pytest
 from app.config import settings
 from app.db import Store
 from app.main import app
-from app.security import sign_session
+from app.user_routes import issue_session_token
+from app.users import UserService
 from fastapi.testclient import TestClient
 
 
 @pytest.fixture
 def gpu_client(tmp_path, monkeypatch):
     st = Store("sqlite:///" + str(tmp_path / "gpu-api.db"))
-    user = st.create("users", "bootstrap", {"username": "gpu-admin", "role": "admin"})
-    project = st.create("projects", user["id"], {"title": "GPU验收项目"})
     app.state.store = st
     monkeypatch.setattr(settings, "data_dir", tmp_path / "media")
     monkeypatch.setenv("GPU_REAL_ENABLED", "0")
@@ -25,10 +23,10 @@ def gpu_client(tmp_path, monkeypatch):
     from cryptography.fernet import Fernet
 
     monkeypatch.setattr(settings, "encryption_key", Fernet.generate_key().decode())
+    user = UserService(st).ensure_super_admin()
+    project = st.create("projects", user["id"], {"title": "GPU验收项目"})
     with TestClient(app) as c:
-        token = sign_session(
-            {"uid": user["id"], "role": "admin", "iat": int(time.time()), "exp": time.time() + 3600}
-        )
+        token = issue_session_token(user)
         c.headers["Authorization"] = "Bearer " + token
         yield c, st, user, project, {}
 
@@ -283,3 +281,116 @@ def test_attempt_endpoint_is_same_job_and_idempotent(gpu_client):
         assert response.status_code==202
         assert response.json()['data']['id']==job['id']
     assert client.get(url).status_code==200
+
+
+def test_job_list_projects_only_presenter_fields_and_details_filter_by_job(gpu_client, monkeypatch):
+    from app.gpu.repository import Repository
+    from app.presenters import public_job
+
+    client, store, user, project, _ = gpu_client
+    repo = Repository(store)
+    owner = user["id"]
+    snapshot = {
+        "workflow_smoke": True, "resolved_params": {"mode": "fast"},
+        "manifest": {"compute_spec": {"key": {"accelerator": "T4"}}},
+        "input_files": [{"content_b64": "X" * 400000}],
+    }
+    job = repo.create("jobs", owner, {"snapshot": snapshot, "state": "running"}, project["id"])
+    repo.create("jobs", owner, {"snapshot": snapshot}, "elsewhere")
+    repo.create("jobs", "other", {"snapshot": snapshot}, project["id"])
+    for kind in ("events", "executions"):
+        for uid, jid, value in ((owner, job["id"], "yes"), (owner, "other", "no"), ("other", job["id"], "no")):
+            repo.create(kind, uid, {"job_id": jid, "state": value})
+        assert not repo.list(kind, owner, job_ids=[])
+    from sqlalchemy import event
+
+    plans = []
+
+    def explain(conn, cursor, sql, params, *args):
+        if sql.startswith("SELECT") and "json_extract(data, '$.job_id')" in sql:
+            plans.extend(row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
+
+    event.listen(store.engine, "before_cursor_execute", explain)
+    original = Repository.list
+
+    def checked(self, kind, *args, **kwargs):
+        if kind == "jobs":
+            assert kwargs.get("include_snapshot") is False
+        elif kind in {"events", "executions"}:
+            assert set(kwargs["job_ids"]) == {job["id"]}
+        return original(self, kind, *args, **kwargs)
+
+    monkeypatch.setattr(Repository, "list", checked)
+    result = client.get("/api/gpu/jobs", params={"project_id": project["id"]})
+    assert result.json()["data"] == [public_job(job)]
+    url = f"/api/gpu/jobs/{job['id']}"
+    detail = client.get(url).json()["data"]
+    for path, key in [("/events", "events"), ("/attempts", "attempts")]:
+        assert [row["state"] for row in client.get(url + path).json()["data"]] == ["yes"]
+        assert [row["state"] for row in detail[key]] == ["yes"]
+    for kind in ("events", "executions"):
+        assert any(f"ix_gpu_{kind}_owner_job" in step for step in plans), plans
+
+
+@pytest.mark.parametrize("length", ["not-a-number", "-1", "1_000"])
+def test_invalid_content_length_returns_400(gpu_client, length):
+    client, *_ = gpu_client
+    response = client.get("/api/health", headers={"Content-Length": length})
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_CONTENT_LENGTH"
+    assert response.json()["request_id"] == response.headers["X-Request-ID"]
+
+
+def test_rename_keeps_atelier_binding_and_outputs_skip_deleted_and_foreign(gpu_client):
+    from app.gpu.repository import Repository
+
+    client, store, user, project, _ = gpu_client
+    pid, owner = project["id"], user["id"]
+    store.update("projects", pid, {"atelier_project_id": "linked"}, owner)
+    renamed = client.patch(f"/api/gpu/projects/{pid}", json={"title": "renamed"})
+    assert renamed.json()["data"]["atelier_project_id"] == "linked"
+    rows = [store.create("assets", uid, {"filename": "a.png"}, pid) for uid in (owner, owner, "other")]
+    job = Repository(store).create("jobs", owner, {"output_asset_ids": [a["id"] for a in rows]}, pid)
+    store.delete("assets", rows[0]["id"], owner)
+    response = client.get(f"/api/gpu/jobs/{job['id']}/outputs")
+    assert [row["id"] for row in response.json()["data"]] == [rows[1]["id"]]
+
+
+def test_upload_saves_off_event_loop_and_streams_checksum(gpu_client, monkeypatch):
+    import asyncio
+    from pathlib import Path
+
+    from app import main
+
+    client, store, user, project, _ = gpu_client
+    original = main.save_asset_stream
+    called = []
+
+    def save(*args):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        assert callable(args[3].read)
+        called.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(main, "save_asset_stream", save)
+    monkeypatch.setattr(Path, "read_bytes", lambda _: pytest.fail("checksum must stream"))
+    response = client.post("/api/assets", data={"project_id": project["id"]}, files={"file": ("demo.mp3", b"ID3audio")})
+    assert response.status_code == 201 and called == [True]
+    assert store.get("assets", response.json()["data"]["id"], user["id"])
+
+
+def test_internal_error_logs_request_id_without_exception_body(caplog):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.main import internal_error
+
+    request = SimpleNamespace(state=SimpleNamespace(request_id="trace-id"))
+    try:
+        raise RuntimeError("access_token=private")
+    except RuntimeError as exc:
+        result = asyncio.run(internal_error(request, exc))
+    assert result.status_code == 500
+    assert "trace-id" in caplog.text and "RuntimeError" in caplog.text
+    assert "private" not in caplog.text and b"private" not in result.body

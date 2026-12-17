@@ -207,3 +207,49 @@ def test_delete_requires_owner_and_get_404_confirmation():
     assert paths == [("GET", "/v1beta/runtimes/atelier-runtime-1")]
     with pytest.raises(Exception, match="归属"):
         provider.delete({"runtime_name": "runtimes/other", "runtime_id": "other", "owner_id": "other-owner"})
+
+@pytest.mark.parametrize("kind", ["provider", "drive", "executor"])
+def test_google_adapters_open_http_only_on_demand_and_respect_client_ownership(monkeypatch, kind):
+    from app.gpu.drive import DriveStorage
+    from app.gpu.mcp import MCPGPUExecutor
+
+    repo = MemoryRepository()
+    adapter, args = {
+        "provider": (GoogleColabProvider, (repo, "owner-1")),
+        "drive": (DriveStorage, ({"id": "job", "owner_id": "owner-1"}, repo)),
+        "executor": (MCPGPUExecutor, (repo, "owner-1")),
+    }[kind]
+    clients = []
+    factory = httpx.Client
+
+    def create(**kwargs):
+        client = factory(transport=httpx.MockTransport(lambda _: httpx.Response(200)), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "Client", create)
+    with adapter(*args) as unused:
+        assert unused._client is None
+    unused.close()
+    assert not clients
+    with adapter(*args) as owned:
+        owned.client.get("https://example.invalid")
+        assert owned.google.client is owned.client and clients == [owned.client]
+        old_google = owned.google
+    owned.close()
+    assert clients[0].is_closed
+    with owned:
+        assert owned.client is clients[1] and not owned.client.is_closed
+        assert owned.google is not old_google and owned.google.client is owned.client
+        assert owned.client.get("https://example.invalid").status_code == 200
+    assert clients[1].is_closed
+    with create() as injected:
+        with adapter(*args, client=injected) as borrowed:
+            assert borrowed.client is injected and borrowed.google.client is injected
+            borrowed_google = borrowed.google
+        borrowed.close()
+        assert not injected.is_closed
+        with adapter(*args, google=borrowed_google) as injected_google:
+            assert injected_google.google is borrowed_google
+            assert injected_google.client is clients[-1]
+        assert injected_google.google is borrowed_google and not injected.is_closed

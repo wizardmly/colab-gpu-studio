@@ -6,6 +6,7 @@ import {
   getActivationStep,
   getSmokeRuntimeMinutes,
   hasExistingSmoke,
+  isActiveSmokeState,
   isSmokeCompleted,
   isSmokePolling,
   shouldCreateSmoke,
@@ -31,14 +32,20 @@ test('step decisions always use the refreshed activation snapshot', () => {
   assert.equal(getActivationStep(next, 'real_smoke')?.done, false);
 });
 
-test('queued and running smoke jobs are resumable and must not create another job', () => {
-  for (const state of ['queued', 'running']) {
+for (const state of [
+  'queued', 'validating', 'waiting_for_capacity', 'allocating', 'preparing',
+  'loading', 'running', 'uploading', 'cleaning_up', 'cleanup_pending', 'pending',
+]) {
+  test(`resume and poll ${state} smoke without creating or accepting another job`, () => {
+    assert.equal(isActiveSmokeState(state), true);
     const current = snapshot({ smoke: { job_id: `job-${state}`, state } });
     assert.equal(hasExistingSmoke(current), true);
     assert.equal(isSmokePolling(current), true);
     assert.equal(shouldCreateSmoke(current), false);
-  }
-});
+    assert.equal(shouldAcceptSmoke(current), false);
+    assert.equal(terminalSmokeJobId(current), null);
+  });
+}
 
 test('completed smoke is accepted directly without creating a paid job', () => {
   const current = snapshot({

@@ -3,6 +3,11 @@
 type Rule = { test: RegExp; label: string; hint: string };
 
 const RULES: Rule[] = [
+  { test: /^caption$/i, label: '音乐风格与编曲描述', hint: '描述曲风、乐器、节奏和情绪。' },
+  { test: /^lyrics$/i, label: '歌词', hint: '用 [Verse] 和 [Chorus] 标注主歌和副歌。' },
+  { test: /^output_format$/i, label: '输出格式', hint: '' },
+  { test: /^use_abc$/i, label: 'ABC 乐谱规划', hint: '' },
+  { test: /^loop_depth$/i, label: '思考深度', hint: '' },
   { test: /negative/i, label: '负向提示词', hint: '写下不想出现的内容，例如「模糊、多余的手指」。' },
   { test: /(^|_)seed$/i, label: '随机种子', hint: '种子和参数都相同，结果就相近；填 -1 表示每次随机。' },
   { test: /(^|_)steps?$/i, label: '采样步数', hint: '步数越多细节越好，但更慢、更费 CU。' },
@@ -10,7 +15,7 @@ const RULES: Rule[] = [
   { test: /sampler(_name)?$/i, label: '采样器', hint: '出图的算法，拿不准就保持默认。' },
   { test: /scheduler$/i, label: '调度器', hint: '配合采样器使用，拿不准就保持默认。' },
   { test: /denoise$/i, label: '重绘强度', hint: '越高改动越大，越低越接近原图。' },
-  { test: /(^|_)(duration|seconds|length)$/i, label: '视频时长（秒）', hint: '时间越长越费 CU、越慢。' },
+  { test: /(^|_)(duration|seconds|length)$/i, label: '时长（秒）', hint: '时间越长越费 CU、越慢。' },
   { test: /(^|_)fps$/i, label: '帧率', hint: '每秒多少帧，越高越流畅。' },
   { test: /(lora).*(strength|weight)|(strength|weight).*lora/i, label: 'LoRA 强度', hint: '越大风格越明显；0 表示不用。' },
   { test: /(^|_)mode$/i, label: '运行模式', hint: '' },

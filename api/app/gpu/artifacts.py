@@ -68,7 +68,10 @@ class LocalArtifactStore:
             raise ArtifactError("invalid artifact identity or size")
         if not 0 < size_bytes <= self.max_size or not re.fullmatch("[a-f0-9]{64}", sha256):
             raise ArtifactError("invalid size or sha256")
-        if mime not in {"video/mp4", "video/webm", "image/png", "image/jpeg", "image/webp", "image/gif", "application/json"}:
+        if mime not in {
+            "video/mp4", "video/webm", "image/png", "image/jpeg", "image/webp", "image/gif",
+            "audio/mpeg", "audio/wav", "audio/flac", "application/json",
+        }:
             raise ArtifactError("unsupported artifact type")
         if Path(filename).name != filename or len(filename) > 140:
             raise ArtifactError("invalid filename")

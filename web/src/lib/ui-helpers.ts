@@ -44,6 +44,16 @@ export function shown(value: unknown) {
   return value === null || value === undefined || value === '' ? '未知' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
+export function formatBytes(value: unknown): string {
+  if (value === 0) return '0 B';
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
 export function formatCu(value: unknown, isMock: boolean = false): string {
   if (value === null || value === undefined || value === '') return '0.00 CU';
   const num = Number(value);

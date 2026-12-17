@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import time
 
 from fastapi import APIRouter, Depends, Request
 
@@ -176,12 +177,13 @@ def _invalidate_states_direct(repo: Repository, owner_id: str, account_id: str |
                 account_id == default_id and state_account in (None, "")
             )
         if affected:
-            repo.update("credentials", state["id"], {"used_at": GoogleService(repo, owner_id).clock()}, owner_id)
+            repo.update("credentials", state["id"], {"used_at": time.time()}, owner_id)
 
 
 def _invalidate_states(repo: Repository, owner_id: str, account_id: str | None, rows: list[dict], shared: bool) -> None:
     if not shared and account_id is not None:
-        GoogleService(repo, owner_id, account_id=account_id).invalidate_oauth_states(owner_id, account_id=account_id)
+        with GoogleService(repo, owner_id, account_id=account_id) as google:
+            google.invalidate_oauth_states(owner_id, account_id=account_id)
         return
     _invalidate_states_direct(repo, owner_id, account_id, rows, shared)
 
@@ -193,6 +195,7 @@ def get_google_config(
     user=Depends(current_user),
     st=Depends(get_store),
 ):
+    admin(user)
     account_id = _account_id(None, query=account_id)
     repo = Repository(st)
     if account_id is not None:

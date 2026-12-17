@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from .common import APIError, current_user, get_store, ok
 from .gpu.repository import Repository
 from .job_history import job_timing_details, job_timings, safe_history_value, safe_log
-from .presenters import public_job
+from .presenters import PUBLIC_JOB_SNAPSHOT_FIELDS, public_job
 
 router = APIRouter(prefix="/api/gpu")
 
@@ -30,7 +30,7 @@ def _get(repo, kind: str, record_id: str, owner: str):
 
 
 def _events(repo, owner: str, job_id: str):
-    rows = [row for row in repo.list("events", owner) if row.get("job_id") == job_id]
+    rows = repo.list("events", owner, job_ids=[job_id])
     return sorted(rows, key=lambda row: str(row.get("created_at") or ""))
 
 
@@ -56,8 +56,16 @@ def _public_asset(asset: dict) -> dict:
     return result
 
 
-def _history_job(repo, owner: str, job: dict, assets: dict[str, dict], *, now: float | None = None) -> dict:
-    events = _events(repo, owner, job["id"])
+def _history_job(
+    repo,
+    owner: str,
+    job: dict,
+    assets: dict[str, dict],
+    *,
+    now: float | None = None,
+    job_events: list[dict] | None = None,
+) -> dict:
+    events = job_events if job_events is not None else _events(repo, owner, job["id"])
     public = safe_history_value(public_job(job))
     error = None
     if job.get("error_code") or job.get("error_message"):
@@ -88,10 +96,21 @@ def instance_history(instance_id: str, request: Request, user=Depends(current_us
     instance = _get(repo, "instances", instance_id, owner)
     if not isinstance(instance, dict):
         raise APIError("NOT_FOUND", "实例不存在或不属于当前用户", 404)
-    jobs = [row for row in repo.list("jobs", owner) if row.get("instance_id") == instance_id]
+    rows = repo.list("jobs", owner, include_snapshot=False, snapshot_fields=PUBLIC_JOB_SNAPSHOT_FIELDS)
+    jobs = [row for row in rows if row.get("instance_id") == instance_id]
     jobs.sort(key=lambda row: str(row.get("updated_at") or row.get("created_at") or ""), reverse=True)
     asset_ids = {asset_id for job in jobs for asset_id in (job.get("output_asset_ids") or []) if isinstance(asset_id, str)}
-    assets = {asset_id: asset for asset_id in asset_ids for asset in repo.list("assets", owner) if asset.get("id") == asset_id}
+    assets: dict[str, dict] = {}
+    if asset_ids:
+        store_rows = {row["id"]: row for row in st.list("assets", owner)}
+        assets = {aid: store_rows[aid] for aid in asset_ids if aid in store_rows}
+    events_by_job: dict[str, list[dict]] = {}
+    for ev in repo.list("events", owner, job_ids=[job["id"] for job in jobs]):
+        jid = ev.get("job_id")
+        if jid:
+            events_by_job.setdefault(jid, []).append(ev)
+    for ev_list in events_by_job.values():
+        ev_list.sort(key=lambda row: str(row.get("created_at") or ""))
     now = time.time()
     return ok({
         "instance_id": instance_id,
@@ -99,7 +118,10 @@ def instance_history(instance_id: str, request: Request, user=Depends(current_us
         "source": "persisted_job_history",
         "live_runtime": False,
         "remote_actions": False,
-        "jobs": [_history_job(repo, owner, job, assets, now=now) for job in jobs],
+        "jobs": [
+            _history_job(repo, owner, job, assets, now=now, job_events=events_by_job.get(job["id"], []))
+            for job in jobs
+        ],
     }, request)
 
 

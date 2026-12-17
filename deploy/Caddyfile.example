@@ -1,0 +1,11 @@
+# 复制到 /etc/caddy/Caddyfile 后把 studio.example.com 替换为你自己的域名，再执行 systemctl reload caddy
+studio.example.com {
+    encode zstd gzip
+
+    # 允许 256 MiB 文件及 1 MiB 表单开销
+    request_body {
+        max_size 270MB
+    }
+
+    reverse_proxy 127.0.0.1:8788
+}

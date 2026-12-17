@@ -8,6 +8,7 @@ import time
 
 from .config import settings
 from .db import Store
+from .gpu.cache_gc import cache_gc_stale, run_cache_gc
 from .gpu.scheduler import Scheduler
 
 log = logging.getLogger("studio.worker")
@@ -30,10 +31,16 @@ def main():
     signal.signal(signal.SIGINT, stop)
     store = Store(settings.database_url)
     last_ccu_tick = 0.0
+    next_cache_check = 0.0
     while running:
         try:
             scheduler = Scheduler(store)
             result = scheduler.watchdog() if args.mode == "watchdog" else scheduler.tick()
+            if args.mode == "watchdog":
+                try:
+                    scheduler.keepalive_retained_instances()
+                except Exception as exc:  # noqa: BLE001 - best-effort warm keepalive
+                    log.warning("keepalive tick failed: %s", type(exc).__name__)
             if args.mode == "worker" and os.getenv("STUDIO_ATELIER_ENABLED", "0") == "1":
                 from .atelier_routes import auto_export_tick
 
@@ -45,12 +52,7 @@ def main():
                     from .gpu.ccu import tick_ccu
                     from .gpu.repository import Repository
 
-                    repo = Repository(store)
-                    owner_ids = sorted(
-                        {str(account["owner_id"]) for account in repo.list("accounts") if account.get("owner_id")}
-                    )
-                    for owner_id in owner_ids:
-                        tick_ccu(repo, owner_id)
+                    tick_ccu(Repository(store))
                 except Exception as exc:  # noqa: BLE001 - never stop the queue for accounting
                     log.warning("ccu tick failed: %s", type(exc).__name__)
             if result.get("advanced"):
@@ -58,6 +60,13 @@ def main():
         except Exception as exc:
             # Exception bodies and provider HTTP responses can contain credentials.
             log.error("worker tick failed: %s", type(exc).__name__)
+        if time.monotonic() >= next_cache_check:
+            next_cache_check = time.monotonic() + settings.local_artifact_cache_evict_interval_s
+            try:
+                if args.mode == "watchdog" or cache_gc_stale():
+                    run_cache_gc(store)
+            except Exception as exc:
+                log.warning("cache collection failed: %s", type(exc).__name__)
         if args.once:
             break
         time.sleep(max(0.1, args.interval))

@@ -74,8 +74,8 @@ def test_callback_uses_state_owner_database_client(monkeypatch, tmp_path):
         seen.update(dict(httpx.QueryParams(request.content.decode())))
         return httpx.Response(200, json={"access_token": "access", "refresh_token": "refresh", "expires_in": 3600})
 
-    service.client = httpx.Client(transport=httpx.MockTransport(handler))
-    service.callback("code", started["state"])
+    with httpx.Client(transport=httpx.MockTransport(handler)) as transport:
+        GoogleService(repo, "admin", client=transport).callback("code", started["state"])
     assert seen["client_id"] == CLIENT_ID
     assert seen["client_secret"] == "db-secret"
 

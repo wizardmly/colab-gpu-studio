@@ -79,7 +79,7 @@ export function GoogleOAuthSetup({ onConfigured }: { onConfigured: () => void })
       const next = await saveGoogleClientConfig(body);
       if (saveId !== saveRequest.current || targetRequestId !== configRequest.current) return;
       setConfig(next); setClientId(''); setClientSecret(''); setWebClient(null); setConfirmed(false);
-      setNotice('应用配置已加密保存。下一步点击“连接 Google Colab”和“连接 Google Drive”完成本人授权；不会自动开 GPU。');
+      setNotice('应用配置已加密保存。请在账号区域点击“连接 Google 账号”，依次完成 Colab 和 Drive 授权。');
       onConfigured();
     } catch (cause) {
       if (saveId === saveRequest.current && targetRequestId === configRequest.current) setError(apiMessage(cause));
@@ -100,7 +100,7 @@ export function GoogleOAuthSetup({ onConfigured }: { onConfigured: () => void })
       <li>在“API 和服务 → 库”启用 Google Drive API，并按 Colab 官方文档启用 Colab API。</li>
       <li>配置 Google Auth Platform：应用名称、受众选“外部”；测试模式把自己的 Google 邮箱加入测试用户。</li>
       <li>在“客户端”创建 OAuth 客户端，类型选“Web 应用”，填入下方回调地址，下载客户端 JSON。</li>
-      <li>在这里导入 JSON 并保存，再点击下面两个 Google 连接按钮，使用有 Colab 权益的账户授权。</li>
+      <li>在这里导入 JSON 并保存，再到账号区域点击“连接 Google 账号”，使用有 Colab 权益的账号依次连接 Colab 与 Drive。</li>
     </ol>
     <label className="field">授权回调地址<input aria-label="Google OAuth 回调地址" readOnly value={callback} onFocus={(event) => event.target.select()} /></label>
     <button className="button secondary" type="button" onClick={async () => { try { await navigator.clipboard.writeText(callback); setNotice('已复制回调地址'); } catch { setNotice('请点击回调地址输入框，全选后复制'); } }}>复制回调地址</button>
@@ -110,7 +110,7 @@ export function GoogleOAuthSetup({ onConfigured }: { onConfigured: () => void })
       <label className="button secondary">选择 Google 客户端 JSON<input data-testid="google-client-file" hidden type="file" accept="application/json,.json" onChange={async (event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!file) return; try { if (file.size > 65536) throw new Error('客户端 JSON 文件过大'); const value: unknown = JSON.parse(await file.text()); if (!value || typeof value !== 'object' || !('web' in value)) throw new Error('请选择 Web 应用客户端 JSON，不是桌面客户端或服务账号密钥'); setWebClient(value as Record<string, unknown>); setClientId(''); setClientSecret(''); setNotice('已读取文件，尚未保存'); setError(''); } catch (cause) { setWebClient(null); setError(apiMessage(cause)); } }} /></label>
       {!webClient && <><label className="field">或手动填写 Client ID<input autoComplete="off" autoCapitalize="none" spellCheck={false} value={clientId} onChange={(event) => setClientId(event.target.value)} /></label><label className="field">Client Secret<input type="password" autoComplete="new-password" value={clientSecret} onChange={(event) => setClientSecret(event.target.value)} /></label></>}
       <label className={styles.oauthConfirm}><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} /><span>这是我自己的 Google 应用，确认加密保存到本站后端。</span></label>
-      <button className="button" type="button" disabled={busy || !confirmed || (!webClient && (!clientId || !clientSecret))} onClick={() => void save()}>{busy ? '保存中…' : '保存 OAuth 应用配置'}</button>
+      <button className="button secondary" type="button" disabled={busy || !confirmed || (!webClient && (!clientId || !clientSecret))} onClick={() => void save()}>{busy ? '保存中…' : '保存 OAuth 应用配置'}</button>
     </div></details>
     {error && <p className="status error" role="alert">{error}</p>}{notice && <p className="status" role="status">{notice}</p>}
   </section>;

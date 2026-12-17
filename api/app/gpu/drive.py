@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
 import time
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 
+from app import offline
+from app.common import APIError
 from app.security import decrypt_secret, encrypt_secret
+from app.storage import DriveBinding, drive_disconnected
 
-from .google import GoogleError, GoogleService
+from .accounts import AccountService
+from .colab import _GoogleAdapter
+from .google import TOKEN_URL, GoogleError, GoogleService
 
 
 class DriveError(GoogleError):
@@ -36,9 +46,159 @@ _ALLOWED_ROOTS = {"workflows", "outputs", "inputs", "registry", "presets"}
 _RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 _GOOGLE_UPLOAD_HOSTS = {"www.googleapis.com", "content.googleapis.com"}
 _RANGE_RE = re.compile(r"bytes\s*=\s*\d+-(\d+)", re.IGNORECASE)
+MEDIA_CHUNK = 64 * 1024
+_MEDIA_URL = "https://www.googleapis.com/drive/v3/files/"
+_BACKOFF = (0.5, 1.5)
 
 
-class DriveStorage:
+def _hide_media_urls(record: logging.LogRecord) -> bool:
+    # HTTPX logs the full request URL at INFO even when callers never log exceptions.
+    return not (isinstance(record.args, tuple) and any(
+        isinstance(arg, httpx.URL) and (str(arg).startswith(_MEDIA_URL) or str(arg) == TOKEN_URL)
+        for arg in record.args
+    ))
+
+
+logging.getLogger("httpx").addFilter(_hide_media_urls)
+
+
+def media_error(status: int = 502, body: bytes = b"") -> APIError:
+    if status == 401:
+        return APIError("DRIVE_AUTH_REQUIRED", "Google Drive 授权已失效或权限不足，请在「设置 → Google 账号」重新授权", 409)
+    if status in (404, 410):
+        return APIError("DRIVE_ASSET_NOT_FOUND", "该作品在 Google Drive 中已不存在或已被删除", 404)
+    if status == 429 or (status == 403 and any(reason in body.lower() for reason in (b"ratelimit", b"quotaexceeded"))):
+        return APIError("DRIVE_RATE_LIMITED", "Google Drive 访问触发临时限流，请稍后重试", 503, True)
+    if status == 403:
+        return APIError("DRIVE_ACCESS_DENIED", "当前 Google Drive 账号无权访问该作品文件", 403)
+    return APIError("DRIVE_UPSTREAM_UNAVAILABLE", "暂时无法从 Google Drive 读取作品，请稍后重试",
+                    504 if status == 504 else 502, True)
+
+
+def _check_online(injected: bool):
+    if offline.enabled() and not injected:
+        raise APIError("DRIVE_OFFLINE_BLOCKED", "当前处于离线测试模式，无法从 Google Drive 读取归档作品", 503)
+
+
+def media_access(repo, binding: DriveBinding, *, head=False, rejected_token=None):
+    owner, account = binding.credential_owner_id, binding.drive_account_id
+    row = repo.get("accounts", account or AccountService.default_account_id(owner), owner)
+    if (account and not row) or (row and (row.get("removed") or row.get("disconnecting"))):
+        raise drive_disconnected()
+    try:
+        with GoogleService(repo, owner, account_id=account) as google:
+            if not google.status()["drive"]["connected"]:
+                raise media_error(401)
+            if not head:
+                if rejected_token is None:
+                    return google.access_token("drive")
+                return google.access_token("drive", rejected_token=rejected_token)
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, httpx.HTTPError):
+        raise media_error(401) from None
+
+
+def _media_request(client, binding, token, byte_range=None):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", binding.drive_file_id):
+        raise media_error()
+    headers = {"Authorization": "Bearer " + token, "Accept-Encoding": "identity"}
+    if byte_range:
+        headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+    return client.build_request("GET", _MEDIA_URL + binding.drive_file_id, params={"alt": "media"}, headers=headers)
+
+
+def _media_length(response, size, byte_range=None):
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise media_error()
+    if response.status_code == 206:
+        if not byte_range:
+            raise media_error()
+        start, end = byte_range
+        if response.headers.get("content-range") != f"bytes {start}-{end}/{size}":
+            raise media_error()
+        size = end - start + 1
+    if response.headers.get("content-length", str(size)) != str(size):
+        raise media_error()
+    return size
+
+
+@asynccontextmanager
+async def open_drive_media(repo, binding: DriveBinding, byte_range=None, *, async_transport=None, async_client_factory=None, retry_transient=True):
+    """Own the upstream connection from the status probe through downstream disconnect."""
+    _check_online(async_transport is not None or async_client_factory is not None)
+    token = await asyncio.to_thread(media_access, repo, binding)
+    client = async_client_factory() if async_client_factory else httpx.AsyncClient(
+        transport=async_transport, timeout=20, follow_redirects=False)
+    refreshed, retries = False, 0
+    try:
+        while True:
+            request = _media_request(client, binding, token, byte_range)
+            response = await client.send(request, stream=True, follow_redirects=False)
+            try:
+                status = response.status_code
+                if status in (200, 206):
+                    length = _media_length(response, binding.size, byte_range)
+                    yield response, length
+                    return
+                if status == 403:
+                    raise media_error(status, await anext(response.aiter_bytes(8192), b""))
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await response.aclose()
+            if status == 401 and not refreshed:
+                token = await asyncio.to_thread(media_access, repo, binding, rejected_token=token)
+                refreshed = True
+            elif retry_transient and status in (429, 502, 503, 504) and retries < len(_BACKOFF):
+                await asyncio.sleep(_BACKOFF[retries])
+                retries += 1
+            else:
+                raise media_error(status)
+    except httpx.TimeoutException:
+        raise media_error(504) from None
+    except (httpx.HTTPError, OSError, ValueError):
+        raise media_error() from None
+    finally:
+        with anyio.CancelScope(shield=True):
+            await client.aclose()
+
+
+def download_verified(repo, binding: DriveBinding, target: BinaryIO, *, max_bytes=None, transport=None):
+    """Only expose the caller-owned scratch file/buffer after size and SHA256 both match."""
+    if max_bytes is not None and binding.size > max_bytes:
+        raise APIError("ASSET_TOO_LARGE", "作品超过本次读取的大小限制", 413)
+    _check_online(transport is not None)
+    token = media_access(repo, binding)
+    try:
+        with httpx.Client(transport=transport, timeout=20, follow_redirects=False) as client:
+            for attempt in range(2):
+                request = _media_request(client, binding, token)
+                response = client.send(request, stream=True, follow_redirects=False)
+                try:
+                    if response.status_code == 401 and not attempt:
+                        token = media_access(repo, binding, rejected_token=token)
+                        continue
+                    if response.status_code != 200:
+                        body = next(response.iter_bytes(8192), b"") if response.status_code == 403 else b""
+                        raise media_error(response.status_code, body)
+                    _media_length(response, binding.size)
+                    digest, size = hashlib.sha256(), 0
+                    for chunk in response.iter_bytes(MEDIA_CHUNK):
+                        size += len(chunk)
+                        if size > binding.size:
+                            raise media_error()
+                        digest.update(chunk)
+                        target.write(chunk)
+                    if size != binding.size or digest.hexdigest() != binding.sha256:
+                        raise media_error()
+                    return
+                finally:
+                    response.close()
+    except httpx.TimeoutException:
+        raise media_error(504) from None
+    except (httpx.HTTPError, OSError, ValueError):
+        raise media_error() from None
+
+
+class DriveStorage(_GoogleAdapter):
     """Persist files below ``AI-Studio/<owner>/<business-key>`` on Drive.
 
     The business key, rather than a scheduler job dictionary or transient job
@@ -73,15 +233,18 @@ class DriveStorage:
         self.compute_account_id = self.job.get("account_id") if account_id is None else account_id
         if not self.store or not self.owner_id:
             raise DriveError("DriveStorage需要Repository和owner_id")
+        from app.users import credential_owner_for_account
+
+        self.account_owner_id = credential_owner_for_account(store, self.owner_id, raw_account_id, drive=True) or self.owner_id
         self.account_id = self._resolve_storage_account_id(raw_account_id)
-        self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
-        self._owns_client = client is None
-        self.google = google or GoogleService(store, self.owner_id, account_id=self.account_id, client=self.client)
+        self.credential_owner_id = credential_owner_for_account(store, self.owner_id, self.account_id, drive=True) or self.account_owner_id
+        super().__init__(client, timeout, google, self.credential_owner_id)
         self.base_url = base_url.rstrip("/")
         self.upload_url = upload_url.rstrip("/")
         self.max_retries = max(1, min(int(max_retries), 5))
         self.sleeper = sleeper
         self._owner_folder_id: str | None = None
+        self._cache_owner_folder_id: str | None = None
         self._root_folder_id: str | None = None
 
     def _request(
@@ -177,18 +340,18 @@ class DriveStorage:
             raise DriveError("Drive目录创建响应无效")
         return folder_id
 
-    def _repo_files(self) -> list[dict]:
-        return self.store.list("files", self.owner_id)
+    def _repo_files(self, owner_id: str | None = None) -> list[dict]:
+        return self.store.list("files", self.owner_id if owner_id is None else owner_id)
 
     def _resolve_storage_account_id(self, candidate: str | None) -> str | None:
         from .accounts import AccountService
 
-        return AccountService(self.store, self.owner_id).resolve_drive_account_id(candidate)
+        return AccountService(self.store, self.account_owner_id).resolve_drive_account_id(candidate)
 
     def _legacy_account_id(self) -> str:
         from .accounts import AccountService
 
-        return AccountService.default_account_id(self.owner_id)
+        return AccountService.default_account_id(self.credential_owner_id)
 
     def _is_legacy_account(self) -> bool:
         """Whether this storage represents the pre-account default identity."""
@@ -202,9 +365,10 @@ class DriveStorage:
         return row_account == self.account_id
 
     def _remember_root(self, remote_id: str) -> None:
+        root_owner = self.credential_owner_id
         rows = [
             row
-            for row in self._repo_files()
+            for row in self._repo_files(root_owner)
             if row.get("kind") == "drive_root" and self._account_matches(row)
         ]
         data = {
@@ -218,19 +382,19 @@ class DriveStorage:
         if self.account_id is not None:
             data["account_id"] = self.account_id
         if rows:
-            self.store.update("files", rows[0]["id"], data, self.owner_id)
+            self.store.update("files", rows[0]["id"], data, root_owner)
             return
         root_scope = "legacy" if self._is_legacy_account() else self.account_id
-        record_id = hashlib.sha256(f"drive-root:{self.owner_id}:{root_scope}".encode()).hexdigest()
+        record_id = hashlib.sha256(f"drive-root:{root_owner}:{root_scope}".encode()).hexdigest()
         try:
-            self.store.create("files", self.owner_id, data, record_id=record_id)
+            self.store.create("files", root_owner, data, record_id=record_id)
         except ValueError:
             pass  # recorded by a concurrent request; the remote root is the same
 
     def _root_folder(self) -> str:
         if self._root_folder_id:
             return self._root_folder_id
-        for row in self._repo_files():
+        for row in self._repo_files(self.credential_owner_id):
             if row.get("kind") == "drive_root" and self._account_matches(row):
                 remote_id = row.get("remote_id") or row.get("root_id")
                 if isinstance(remote_id, str) and remote_id:
@@ -268,17 +432,147 @@ class DriveStorage:
         return parent
 
     def model_cache(self) -> dict:
-        """Folder id plus a short-lived drive.file token for the runtime's model cache.
+        """Folder id plus a short-lived drive.file token for the shared model cache.
 
-        The cache lives at ``AI-Studio/<owner>/models`` in the user's Drive.  The
-        token is handed to the trusted worker only, never stored or logged.
+        Models and runtime environment archives live under the pool/account owner's
+        namespace (``AI-Studio/<credential_owner_id>/models``) so every user shares
+        warm weights and env caches without duplicating gigabytes on Drive.
         """
-        if self._owner_folder_id is None:
-            self._owner_folder_id = self._folder(self.owner_id, self._root_folder())
+        if self._cache_owner_folder_id is None:
+            self._cache_owner_folder_id = self._folder(self.credential_owner_id, self._root_folder())
+        try:
+            token = self.google.access_token("drive", min_ttl_seconds=1800)
+        except TypeError:
+            token = self.google.access_token("drive")
         return {
-            "folder_id": self._folder("models", self._owner_folder_id),
-            "runtime_folder_id": self._folder("runtime-cache", self._owner_folder_id),
-            "access_token": self.google.access_token("drive"),
+            "folder_id": self._folder("models", self._cache_owner_folder_id),
+            "runtime_folder_id": self._folder("runtime-cache", self._cache_owner_folder_id),
+            "access_token": token,
+        }
+
+    def _list_folder_files(self, folder_id: str, *, page_size: int = 200) -> list[dict]:
+        q = f"'{self._q(folder_id)}' in parents and trashed = false and mimeType != '{FOLDER_MIME}'"
+        response = self._request(
+            "GET",
+            self.base_url + "/files",
+            params={
+                "q": q,
+                "pageSize": str(page_size),
+                "fields": "files(id,name,size,md5Checksum,appProperties)",
+            },
+        )
+        files = self._ensure_ok(response, "缓存目录列表").get("files") or []
+        return [f for f in files if isinstance(f, dict)]
+
+    def _find_owner_folder_readonly(self) -> str | None:
+        if self._cache_owner_folder_id:
+            return self._cache_owner_folder_id
+        root_id = self._root_folder_id
+        if not root_id:
+            for row in self._repo_files(self.credential_owner_id):
+                if row.get("kind") == "drive_root" and self._account_matches(row):
+                    remote_id = row.get("remote_id") or row.get("root_id")
+                    if isinstance(remote_id, str) and remote_id:
+                        root_id = remote_id
+                        break
+        if not root_id:
+            root_id = self._find_folder("AI-Studio", "root")
+        if not root_id:
+            return None
+        return self._find_folder(self.credential_owner_id, root_id)
+
+    def inspect_model_cache(
+        self, weights: list[dict], *, comfy_commit: str | None = None
+    ) -> dict:
+        """Read-only check of which reviewed weight files & env archives exist in Drive."""
+        cleaned = [
+            w for w in weights
+            if isinstance(w, dict) and isinstance(w.get("target"), str) and w.get("target") and not w.get("lora")
+        ]
+        owner_folder = self._find_owner_folder_readonly()
+        models_folder = self._find_folder("models", owner_folder) if owner_folder else None
+        runtime_folder = self._find_folder("runtime-cache", owner_folder) if owner_folder else None
+        env_folder = self._find_folder("env", runtime_folder) if runtime_folder else None
+
+        env_files = self._list_folder_files(env_folder, page_size=100) if env_folder else []
+        commit_prefix = f"comfy-{comfy_commit[:12]}-" if isinstance(comfy_commit, str) and len(comfy_commit) >= 12 else None
+        matching_envs = [
+            f for f in env_files
+            if (f.get("appProperties") or {}).get("sha256")
+            and int(f.get("size") or 0) > 0
+            and (commit_prefix is None or str(f.get("name") or "").startswith(commit_prefix))
+        ]
+        env_portable = any("-portable-" in str(f.get("name") or "") for f in matching_envs)
+
+        folder_cache: dict[tuple[str, ...], str | None] = {(): models_folder}
+        files_cache: dict[str, list[dict]] = {}
+
+        def resolve_dir(parts: tuple[str, ...]) -> str | None:
+            if parts in folder_cache:
+                return folder_cache[parts]
+            parent_id = resolve_dir(parts[:-1])
+            found = self._find_folder(parts[-1], parent_id) if parent_id else None
+            folder_cache[parts] = found
+            return found
+
+        items = []
+        cached_count = 0
+        cached_bytes = 0
+        total_bytes = 0
+        for item in cleaned:
+            target = str(item["target"])
+            parts = Path(target).parts
+            dir_parts, filename = parts[:-1], parts[-1]
+            expected_size = int(item["size"]) if item.get("size") is not None else None
+            expected_sha = item.get("sha256")
+            if expected_size is not None:
+                total_bytes += expected_size
+            dir_id = resolve_dir(dir_parts)
+            matched = None
+            if dir_id:
+                entries = files_cache.get(dir_id)
+                if entries is None:
+                    entries = self._list_folder_files(dir_id)
+                    files_cache[dir_id] = entries
+                for entry in entries:
+                    if entry.get("name") != filename:
+                        continue
+                    props = entry.get("appProperties") or {}
+                    stored_size = int(entry.get("size") or 0)
+                    if not props.get("sha256") or stored_size <= 0:
+                        continue
+                    if expected_sha and props.get("sha256") != expected_sha:
+                        continue
+                    if expected_size is not None and stored_size != expected_size:
+                        continue
+                    if props.get("size") not in (None, str(stored_size)):
+                        continue
+                    matched = entry
+                    break
+            is_cached = matched is not None
+            if is_cached:
+                cached_count += 1
+                cached_bytes += int(matched.get("size") or expected_size or 0)
+            items.append(
+                {
+                    "target": target,
+                    "filename": item.get("filename") or filename,
+                    "size": expected_size,
+                    "cached": is_cached,
+                    "drive_file_id": matched.get("id") if matched else None,
+                }
+            )
+        return {
+            "drive_account_id": self.account_id,
+            "env_cached": bool(matching_envs),
+            "env_portable": env_portable,
+            "env_archive_count": len(matching_envs),
+            "cached_count": cached_count,
+            "total_count": len(items),
+            "cached_bytes": cached_bytes,
+            "total_bytes": total_bytes,
+            "all_cached": len(items) > 0 and cached_count == len(items),
+            "items": items,
         }
 
     def lora_folder(self) -> str:
@@ -561,6 +855,15 @@ class DriveStorage:
             raise DriveError(f"Drive可恢复上传失败（HTTP {response.status_code}）")
         raise DriveError("Drive可恢复上传未完成")
 
+    def _upload_metadata(self, key: str) -> dict:
+        return {
+            "provider": "drive",
+            "account_id": self.account_id,
+            "credential_owner_id": self.credential_owner_id,
+            "storage_key": key,
+            "uploaded_at": time.time(),
+        }
+
     def put_file(self, key: str, source: Path, mime: str) -> dict:
         """Upload a file in bounded chunks; persist encrypted resumable capability."""
         normalized = self._normalize_key(key)
@@ -569,7 +872,7 @@ class DriveStorage:
         with database.upload_lock(identity) as acquired:
             if not acquired:
                 raise DriveError('Drive file upload busy; retry same key')
-            return self._put_file_locked(normalized, source, mime)
+            return {**self._put_file_locked(normalized, source, mime), **self._upload_metadata(normalized)}
 
     def _put_file_locked(self, key, source, mime):
         normalized = self._normalize_key(key)
@@ -714,6 +1017,7 @@ class DriveStorage:
         local = self._local_match(self._repo_files(), key_hash, sha256, self.account_id)
         if local:
             return {
+                **self._upload_metadata(normalized),
                 "id": local.get("remote_id") or local.get("remote_file_id"),
                 "name": local.get("name", posixpath.basename(normalized)),
                 "size": int(local.get("size", len(raw))),
@@ -737,7 +1041,7 @@ class DriveStorage:
             raise DriveError("Drive上传后校验失败")
         self._save_file_record(normalized, key_hash, sha256, mime, record, len(raw))
         result["verified"] = True
-        return result
+        return {**result, **self._upload_metadata(normalized)}
 
     def _media_download(self, file_id: str, max_expectedbytes: int) -> tuple[int, str] | None:
         token = self.google.access_token("drive")
@@ -801,10 +1105,6 @@ class DriveStorage:
             return False
         downloaded = self._media_download(record["id"], limit)
         return downloaded == (len(raw), expected_hash)
-
-    def close(self) -> None:
-        if self._owns_client:
-            self.client.close()
 
 
 __all__ = ["DriveError", "DriveStorage"]

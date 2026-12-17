@@ -37,15 +37,19 @@ class Repo:
     def get(self, kind, record_id, owner_id=None):
         return next((row for row in self.rows.get(kind, []) if row.get("id") == record_id and (owner_id is None or row.get("owner_id") == owner_id)), None)
 
-    def list(self, kind, owner_id=None, project_id=None):
-        return [row for row in self.rows.get(kind, []) if owner_id is None or row.get("owner_id") == owner_id]
+    def list(self, kind, owner_id=None, project_id=None, *, job_ids=None, **kwargs):
+        return [
+            row for row in self.rows.get(kind, [])
+            if (owner_id is None or row.get("owner_id") == owner_id)
+            and (job_ids is None or row.get("job_id") in job_ids)
+        ]
 
 
 def test_history_is_owner_scoped_persisted_only_and_redacts_error_logs():
     app = FastAPI()
     app.add_exception_handler(APIError, api_error_handler)
     app.state.repo = Repo()
-    app.state.store = object()
+    app.state.store = app.state.repo
     app.dependency_overrides[current_user] = lambda: {"id": "owner", "role": "user"}
     app.include_router(router)
 
@@ -74,7 +78,7 @@ def test_history_requires_the_instance_to_belong_to_the_current_owner():
     app = FastAPI()
     app.add_exception_handler(APIError, api_error_handler)
     app.state.repo = Repo()
-    app.state.store = object()
+    app.state.store = app.state.repo
     app.dependency_overrides[current_user] = lambda: {"id": "other", "role": "user"}
     app.include_router(router)
 

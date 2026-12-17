@@ -6,9 +6,12 @@ import hashlib
 import json
 import os
 import uuid
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 from app.common import APIError
+
+from . import managed
 
 # Keep this algorithm byte-for-byte compatible with migration 0003.
 DEFAULT_ACCOUNT_NAMESPACE = uuid.NAMESPACE_URL
@@ -72,6 +75,14 @@ class AccountService:
         # Account records use the account id as their row id.
         return self.repo.get("accounts", account_id, self.owner_id)
 
+    @contextmanager
+    def _mutation_lock(self):
+        database = getattr(self.repo, "store", None)
+        with database.admission_lock() if database is not None else nullcontext(True) as acquired:
+            if not acquired:
+                raise APIError("ACCOUNT_BUSY", "算力账号正在更新，请稍后重试", 503, True)
+            yield
+
     def _operation(self, key: str | None, body: Any) -> dict | None:
         if not key:
             return None
@@ -108,20 +119,56 @@ class AccountService:
             raise
         return result
 
+    @staticmethod
+    def _is_legacy_lease(row: dict) -> bool:
+        return bool(
+            (row.get("owner_job_id") or row.get("current_job_id"))
+            and not row.get("request_id")
+            and row.get("created_epoch") is None
+        )
+
+    @staticmethod
+    def _is_legacy_job(row: dict) -> bool:
+        if row.get("provider") == "mock":
+            return False
+        if row.get("requested_account_id") or row.get("requested_instance_id"):
+            return False
+        if row.get("attempt_retry_keys") or row.get("state") in {"queued", "validating", "waiting_for_capacity"}:
+            return False
+        policy = row.get("execution_policy")
+        if isinstance(policy, dict) and any(
+            key in policy
+            for key in ("allocation", "account_id", "instance_id", "lifecycle", "gpu_selection", "queue_mode")
+        ):
+            return False
+        return True
+
     def _ensure_default(self) -> None:
         # Existing explicit accounts must remain untouched, but they do not
-        # prove that unscoped pre-v0.2 rows were repaired.  Materialize the
-        # deterministic default whenever a legacy row still lacks identity.
-        legacy = [
-            *[row for row in self._rows("credentials") if row.get("purpose") in {"colab", "drive"}],
-            *self._rows("jobs"),
-            *self._rows("leases"),
-            *self._rows("instances"),
+        # prove that unscoped pre-v0.2 rows were repaired. Materialize the
+        # deterministic default ONLY when unscoped pre-v0.2 Google credentials
+        # or legacy leases still lack identity; never treat modern queued/retried
+        # jobs (whose account_id is legitimately None before allocation) as legacy.
+        legacy_creds = [
+            row
+            for row in self._rows("credentials")
+            if (row.get("provider") or "google") == "google"
+            and row.get("purpose") in {"colab", "drive"}
+            and not row.get("revoked")
+            and row.get("account_id") in (None, "")
         ]
-        if not any(row.get("account_id") in (None, "") for row in legacy):
+        legacy_leases = [
+            row
+            for row in self._rows("leases")
+            if self._is_legacy_lease(row) and row.get("account_id") in (None, "")
+        ]
+        if not legacy_creds and not legacy_leases:
             return
         account_id = self.default_account_id(self.owner_id)
-        if self._get(account_id) is None:
+        existing = self._get(account_id)
+        if existing is not None and existing.get("removed"):
+            return
+        if existing is None:
             data = {
                 "account_id": account_id,
                 "alias": "Google账号",
@@ -140,8 +187,17 @@ class AccountService:
         # Migration is exact and local: it never exchanges or invents tokens.
         for kind in ("credentials", "jobs", "leases", "instances", "executions", "files"):
             for row in self._rows(kind):
-                if row.get("account_id") in (None, ""):
-                    self.repo.update(kind, row["id"], {"account_id": account_id}, self.owner_id)
+                if row.get("account_id") not in (None, ""):
+                    continue
+                if kind == "credentials" and (row.get("revoked") or row.get("purpose") == "_oauth_state"):
+                    continue
+                if kind == "jobs" and not self._is_legacy_job(row):
+                    continue
+                if kind == "leases" and not self._is_legacy_lease(row):
+                    continue
+                if kind in {"instances", "executions", "files"} and (row.get("provider") == "mock" or row.get("is_mock")):
+                    continue
+                self.repo.update(kind, row["id"], {"account_id": account_id}, self.owner_id)
 
     @staticmethod
     def _clean_text(value: Any, limit: int, default: str = "") -> str:
@@ -157,14 +213,15 @@ class AccountService:
             return None, None
         self._ensure_default()
         target = self._get(target_id)
-        if not target:
+        if not target or target.get("removed") or target.get("disconnecting"):
             raise APIError("NOT_FOUND", "绑定的Drive账号不存在或不属于当前用户", 404)
         resolved_id = str(target.get("account_id") or target.get("id"))
         if target.get("drive_account_id"):
             raise APIError("VALIDATION_ERROR", "不支持链式绑定Drive账号，请直接绑定拥有Drive授权的账号", 422)
         from .google import GoogleService
 
-        drive_status = GoogleService(self.repo, self.owner_id, account_id=resolved_id).status().get("drive") or {}
+        with GoogleService(self.repo, self.owner_id, account_id=resolved_id) as google:
+            drive_status = google.status().get("drive") or {}
         if not drive_status.get("connected"):
             raise APIError("DRIVE_ACCOUNT_UNAVAILABLE", "目标账号尚未连接Google Drive，无法作为共享存储盘", 409)
         return resolved_id, target
@@ -185,15 +242,16 @@ class AccountService:
     def _status(self, account_id: str, enabled: bool, drive_account_id: str | None = None) -> tuple[str, dict[str, dict], str | None]:
         from .google import GoogleService
 
-        google = GoogleService(self.repo, self.owner_id, account_id=account_id)
-        authorization = google.status()
+        with GoogleService(self.repo, self.owner_id, account_id=account_id) as google:
+            authorization = google.status()
         drive_alias = None
         if isinstance(drive_account_id, str) and drive_account_id.strip() and drive_account_id.strip() != account_id:
             target = self._get(drive_account_id.strip())
             if target:
                 target_id = str(target.get("account_id") or target.get("id"))
                 drive_alias = self._clean_text(target.get("alias"), 80, "主账号")
-                target_drive = GoogleService(self.repo, self.owner_id, account_id=target_id).status().get("drive") or {}
+                with GoogleService(self.repo, self.owner_id, account_id=target_id) as google:
+                    target_drive = google.status().get("drive") or {}
                 authorization["drive"] = {
                     **target_drive,
                     "delegated_to": target_id,
@@ -215,12 +273,13 @@ class AccountService:
             return "connected", authorization, drive_alias
         return "not_connected", authorization, drive_alias
 
-    def _public(self, row: dict) -> dict:
+    def _public(self, row: dict, *, pool_wide_instances: bool = False) -> dict:
         account_id = str(row.get("account_id") or row.get("id"))
         raw_drive_id = row.get("drive_account_id")
         drive_account_id = raw_drive_id.strip() if isinstance(raw_drive_id, str) and raw_drive_id.strip() and raw_drive_id.strip() != account_id else None
         status, authorization, drive_alias = self._status(account_id, row.get("enabled", True) is not False, drive_account_id)
-        instances = [item for item in self._rows("instances") if item.get("account_id") == account_id]
+        all_instances = self.repo.list("instances") if pool_wide_instances else self._rows("instances")
+        instances = [item for item in all_instances if item.get("account_id") == account_id]
         result = {
             "account_id": account_id,
             "alias": self._clean_text(row.get("alias"), 80, "未命名账号"),
@@ -242,14 +301,58 @@ class AccountService:
                 result[key] = row[key]
         return {key: value for key, value in result.items() if key in self.PUBLIC_FIELDS}
 
-    def list(self) -> list[dict]:
+    def list(self, *, pool_wide_instances: bool = False) -> list[dict]:
         self._ensure_default()
-        return [self._public(row) for row in self._rows("accounts")]
+        return [
+            self._public(row, pool_wide_instances=pool_wide_instances)
+            for row in self._rows("accounts")
+            if not row.get("removed") and row.get("provider") != "mock" and not row.get("is_mock")
+        ]
+
+    @classmethod
+    def list_for_member(cls, repo, user_id: str) -> list[dict]:
+        """Return sanitized read-only pool accounts assigned to a non-admin user."""
+        from app.users import accessible_accounts
+
+        rows = accessible_accounts(repo, user_id)
+        own_instances = repo.list("instances", user_id)
+        result = []
+        for row in rows:
+            if row.get("enabled", True) is False:
+                continue
+            acct_owner = str(row.get("owner_id") or user_id)
+            service = cls(repo, acct_owner)
+            account_id = str(row.get("account_id") or row.get("id"))
+            raw_drive_id = row.get("drive_account_id")
+            drive_account_id = (
+                raw_drive_id.strip()
+                if isinstance(raw_drive_id, str) and raw_drive_id.strip() and raw_drive_id.strip() != account_id
+                else None
+            )
+            status, authorization, _ = service._status(account_id, True, drive_account_id)
+            my_instances = [item for item in own_instances if item.get("account_id") == account_id]
+            result.append(
+                {
+                    "account_id": account_id,
+                    "alias": cls._clean_text(row.get("alias"), 80, "共享算力账号"),
+                    "enabled": True,
+                    "allow_allocation": bool(row.get("allow_allocation", False)),
+                    "status": status,
+                    "authorization": {purpose: {"connected": status.get("connected", False)}
+                                      for purpose, status in authorization.items()},
+                    "instance_count": len(my_instances),
+                    "active_instance_count": sum(
+                        item.get("state") in cls.ACTIVE_INSTANCE_STATES for item in my_instances
+                    ),
+                    "shared_pool": acct_owner != user_id,
+                }
+            )
+        return result
 
     def require(self, account_id: str) -> dict:
         self._ensure_default()
         row = self._get(account_id)
-        if not row:
+        if not row or row.get("removed"):
             raise APIError("NOT_FOUND", "Google账号不存在或不属于当前用户", 404)
         return row
 
@@ -266,20 +369,23 @@ class AccountService:
         if not alias:
             raise APIError("VALIDATION_ERROR", "账号别名不能为空", 422)
         account_id = str(uuid.uuid4())
-        drive_account_id, _ = self._validate_drive_account(body.get("drive_account_id"), self_account_id=account_id)
         data = {
             "account_id": account_id,
             "alias": alias,
             "enabled": body.get("enabled", True) is not False,
             "allow_allocation": bool(body.get("allow_allocation", False)),
-            "drive_account_id": drive_account_id,
             "projects": [self._clean_text(item, 128) for item in body.get("projects", [])] if isinstance(body.get("projects", []), list) else [],
             "workflows": [self._clean_text(item, 128) for item in body.get("workflows", [])] if isinstance(body.get("workflows", []), list) else [],
             "budget": body.get("budget") if isinstance(body.get("budget"), dict) else {},
             "strategy": self._clean_text(body.get("strategy"), 32, "manual"),
         }
-        self.repo.create("accounts", self.owner_id, data, record_id=account_id)
-        return self._save_operation(idempotency_key, body, self._public(data), operation="create")
+        with self._mutation_lock():
+            existing = self._operation(idempotency_key, body)
+            if existing is not None:
+                return existing
+            data["drive_account_id"], _ = self._validate_drive_account(body.get("drive_account_id"), self_account_id=account_id)
+            self.repo.create("accounts", self.owner_id, data, record_id=account_id)
+            return self._save_operation(idempotency_key, body, self._public(data), operation="create")
 
     def update(self, account_id: str, body: dict, idempotency_key: str | None = None) -> dict:
         self.require(account_id)
@@ -301,45 +407,90 @@ class AccountService:
             raise APIError("VALIDATION_ERROR", "projects必须为数组", 422)
         if "workflows" in patch and not isinstance(patch["workflows"], list):
             raise APIError("VALIDATION_ERROR", "workflows必须为数组", 422)
-        if "drive_account_id" in patch:
-            patch["drive_account_id"], _ = self._validate_drive_account(patch["drive_account_id"], self_account_id=account_id)
-        updated = self.repo.update("accounts", account_id, patch, self.owner_id)
-        return self._save_operation(idempotency_key, {"account_id": account_id, **body}, self._public(updated), operation="update")
+        with self._mutation_lock():
+            existing = self._operation(idempotency_key, {"account_id": account_id, **body})
+            if existing is not None:
+                return existing
+            current = self.require(account_id)
+            if current.get("disconnecting"):
+                raise APIError("ACCOUNT_BUSY", "Google 账号正在解除连接", 409, True)
+            if "drive_account_id" in patch:
+                patch["drive_account_id"], _ = self._validate_drive_account(patch["drive_account_id"], self_account_id=account_id)
+            updated = self.repo.update("accounts", account_id, patch, self.owner_id)
+            return self._save_operation(idempotency_key, {"account_id": account_id, **body}, self._public(updated), operation="update")
+
+    def require_no_active_resources(self, account_id: str, *, include_unscoped: bool = False) -> None:
+        def matches(row):
+            return (
+                row.get("account_id") == account_id or row.get("drive_account_id") == account_id
+                or include_unscoped and row.get("owner_id") == self.owner_id and not row.get("account_id")
+            )
+
+        active = [
+            item
+            for item in self.repo.list("instances")
+            if matches(item) and item.get("state") in self.ACTIVE_INSTANCE_STATES
+        ]
+        active += [
+            item
+            for item in self.repo.list("leases")
+            if matches(item) and item.get("state") not in {None, "deleted", "released"}
+        ]
+        active += [
+            item for item in self.repo.list("jobs")
+            if item.get("drive_account_id") == account_id and (item.get("instance_id") or item.get("lease_id"))
+            and item.get("state") not in {"completed", "cancelled", "failed"}
+        ]
+        if active:
+            raise APIError("ACCOUNT_HAS_ACTIVE_RESOURCES", "账号仍有活动资源，停止并确认收尾后再断开", 409)
+
+    def _fence_disconnect(self, account_id: str) -> None:
+        self.require(account_id)
+        self.require_no_active_resources(account_id)
+        if any(
+            (r.get("account_id") or r.get("id")) != account_id
+            and not r.get("removed")
+            and r.get("drive_account_id") == account_id
+            for r in self._rows("accounts")
+        ):
+            raise APIError("ACCOUNT_IN_USE_AS_DRIVE", "仍有其他账号复用该账号的 Drive 存储，请先切换后再解除连接", 409)
+        self.repo.update("accounts", account_id, {"disconnecting": True, "enabled": False}, self.owner_id)
 
     def disconnect(self, account_id: str, idempotency_key: str | None = None, body: dict | None = None) -> dict:
-        self.require(account_id)
+        database = getattr(self.repo, "store", None)
+        lock = database.upload_lock(f"google-disconnect:{account_id}") if database is not None else nullcontext(True)
+        with lock as acquired:
+            if not acquired:
+                raise APIError("ACCOUNT_BUSY", "Google 账号正在解除连接", 409, True)
+            return self._disconnect(account_id, idempotency_key, body)
+
+    def _disconnect(self, account_id: str, idempotency_key: str | None, body: dict | None) -> dict:
         body = {"account_id": account_id, **(body or {})}
         existing = self._operation(idempotency_key, body)
         if existing is not None:
             return existing
-        active = [
-            item
-            for item in self._rows("instances")
-            if item.get("account_id") == account_id and item.get("state") in self.ACTIVE_INSTANCE_STATES
-        ]
-        active += [
-            item
-            for item in self._rows("leases")
-            if item.get("account_id") == account_id and item.get("state") not in {None, "deleted", "released"}
-        ]
-        if active:
-            raise APIError("ACCOUNT_HAS_ACTIVE_RESOURCES", "账号仍有活动资源，停止并确认收尾后再断开", 409)
-        credential_rows = [row for row in self._rows("credentials") if row.get("account_id") == account_id]
+        with self._mutation_lock():
+            self._fence_disconnect(account_id)
         if os.getenv("STUDIO_OFFLINE_TEST") == "1":
+            credential_rows = [row for row in self._rows("credentials") if row.get("account_id") == account_id]
             for credential in credential_rows:
                 self.repo.update("credentials", credential["id"], {"revoked": True, "encrypted_access_token": None, "encrypted_refresh_token": None, "disconnect_status": "offline_unconfirmed"}, self.owner_id)
             result = {"account_id": account_id, "disconnected": False, "remote_confirmed": False, "status": "remote_unconfirmed"}
-            return self._save_operation(idempotency_key, body, result, operation="disconnect")
-        from .google import GoogleService
+        else:
+            from .google import GoogleService
 
-        service = GoogleService(self.repo, self.owner_id, account_id=account_id)
-        remote_confirmed = True
-        for purpose in ("colab", "drive"):
-            had_credential = any(item.get("purpose") == purpose and not item.get("revoked") for item in credential_rows)
-            outcome = service.disconnect(purpose)
-            if had_credential and not outcome:
-                remote_confirmed = False
-        result = {"account_id": account_id, "disconnected": remote_confirmed, "remote_confirmed": remote_confirmed, "status": "confirmed" if remote_confirmed else "remote_unconfirmed"}
+            with GoogleService(self.repo, self.owner_id, account_id=account_id) as service:
+                revoked = service.disconnect_account()
+            confirmed = bool(revoked) and all(item["remote_confirmed"] for item in revoked)
+            statuses = {item["disconnect_status"] for item in revoked}
+            status = next((s for s in ("remote_unconfirmed", "local_only_shared_client", "confirmed") if s in statuses), "no_credential")
+            result = {"account_id": account_id, "disconnected": True, "remote_confirmed": confirmed, "status": status}
+        self.repo.update(
+            "accounts",
+            account_id,
+            {"removed": True, "enabled": False, "allow_allocation": False, "drive_account_id": None, "disconnecting": False},
+            self.owner_id,
+        )
         return self._save_operation(idempotency_key, body, result, operation="disconnect")
 
     def runtimes(self, account_id: str) -> list[dict]:
@@ -357,8 +508,8 @@ class AccountService:
             return local
         from .colab import GoogleColabProvider
 
-        provider = GoogleColabProvider(self.repo, self.owner_id, account_id=account_id)
-        return [{key: row.get(key) for key in ("name", "runtimeSpec", "version") if row.get(key) is not None} for row in provider.list_runtimes()]
+        with managed(GoogleColabProvider(self.repo, self.owner_id, account_id=account_id)) as provider:
+            return [{key: row.get(key) for key in ("name", "runtimeSpec", "version") if row.get(key) is not None} for row in provider.list_runtimes()]
 
 
 __all__ = ["AccountService", "DEFAULT_ACCOUNT_NAMESPACE"]

@@ -13,7 +13,7 @@ from .common import APIError, current_user, get_store, ok, own
 from .gpu.repository import Repository
 from .integrations.atelier import AtelierConnector, AtelierConnectorError
 from .security import decrypt_secret, encrypt_secret
-from .storage import read_asset
+from .storage import open_asset_file
 
 router = APIRouter(prefix="/api/gpu")
 
@@ -104,7 +104,7 @@ def export_job(st, owner, job_id, atelier_project_id=None):
     if not target:
         raise APIError("ATELIER_PROJECT_REQUIRED", "请为本地项目选择 Atelier 项目")
     result = []
-    with st.dispatch_lock() as acquired:
+    with st.upload_lock(f"atelier-export:{job_id}") as acquired:
         if not acquired:
             raise APIError("EXPORT_BUSY", "同步正在进行，请稍后用相同任务重试", 503, True)
         with connection(st, owner) as (connector, _):
@@ -123,7 +123,8 @@ def export_job(st, owner, job_id, atelier_project_id=None):
                     continue
                 # Filename is deterministic across reconnect/retry. Connector also compares remote hash+bytes.
                 filename = f"job-{job_id}-{asset['filename']}"
-                remote = connector.export_asset(target, filename, read_asset(asset))
+                with open_asset_file(asset, repo, max_bytes=AtelierConnector.upload_limit()) as source:
+                    remote = connector.export_asset(target, filename, source)
                 record = {
                     "kind": "atelier_export",
                     "job_id": job_id,

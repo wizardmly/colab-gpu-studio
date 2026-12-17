@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from app.common import APIError
 from app.config import settings
 from app.security import decrypt_secret, encrypt_secret
 
@@ -79,10 +80,22 @@ class GoogleService:
         # None is the legacy single-account slot. Explicit account ids never
         # fall back to that slot or to another account.
         self.account_id = account_id
-        self.client = client or httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False)
+        self._client = client
         self._owns_client = client is None
         self.clock = clock
         self.state_ttl_seconds = state_ttl_seconds
+
+    @property
+    def client(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=httpx.Timeout(10.0), follow_redirects=False)
+        return self._client
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     @staticmethod
     def callback_uri() -> str:
@@ -315,21 +328,20 @@ class GoogleService:
             row = rows[0]
             if row.get("used_at") or row.get("used") or float(row.get("expires_at", 0)) <= self.clock():
                 raise GoogleOAuthError("OAuth state无效或已过期")
-            # Repository.dispatch_lock is the cross-process SQLite lock.  The
-            # process lock keeps the intentionally minimal memory repo safe.
             self._update("credentials", row["id"], {"used_at": self.clock()}, row.get("owner_id"))
             return row
 
     @contextmanager
     def _state_consume_guard(self):
-        dispatch = getattr(self.store, "dispatch_lock", None)
-        with _STATE_CONSUME_LOCK:
-            if callable(dispatch):
-                with dispatch() as acquired:
-                    if not acquired:
-                        raise GoogleOAuthError("OAuth state无效或已过期")
-                    yield
-                return
+        database = getattr(self.store, "store", self.store)
+        admission = getattr(database, "admission_lock", None)
+        if not callable(admission):
+            with _STATE_CONSUME_LOCK:  # In-memory repositories without a database.
+                yield
+            return
+        with admission(timeout=2.0) as acquired:
+            if not acquired:
+                raise APIError("OAUTH_BUSY", "授权正在更新，请稍后重试当前回调", 503, True)
             yield
 
     def callback(self, code: str, state: str) -> dict:
@@ -395,84 +407,179 @@ class GoogleService:
             result["message"] = "Google权限不足，请重新授权"
         return result
 
-    def access_token(self, purpose: str) -> str:
+    def access_token(self, purpose: str, *, min_ttl_seconds: int = 60, rejected_token: str | None = None) -> str:
+        if purpose not in _PURPOSES:
+            raise ValueError("Google OAuth purpose无效")
+        ttl = max(60, int(min_ttl_seconds))
+
+        def load_credential():
+            cred = self._credential(purpose, account_id=self.account_id)
+            if not cred:
+                service = "Colab" if purpose == "colab" else "Drive"
+                raise GoogleOAuthError(f"当前 Google 账号缺少 {service} 授权，请检查任务绑定的账号")
+            if not self._scope_sufficient(purpose, cred.get("scope")):
+                raise GoogleOAuthError("Google OAuth权限不足，请重新授权")
+            try:
+                acc = decrypt_secret(cred["encrypted_access_token"])
+                ref = decrypt_secret(cred["encrypted_refresh_token"])
+            except (KeyError, ValueError) as exc:
+                raise GoogleOAuthError("Google OAuth凭证不可用") from exc
+            return cred, acc, ref
+
+        credential, access, refresh = load_credential()
+        if access != rejected_token and float(credential.get("expires_at", 0)) > self.clock() + ttl:
+            return access
+        lock_key = f"{self.owner_id}:{purpose}:{credential.get('id') or self.account_id or ''}"
+        with _REFRESH_FALLBACK_GUARD:
+            lock = _REFRESH_FALLBACK_LOCKS.setdefault(lock_key, threading.Lock())
+        with lock:
+            credential, access, refresh = load_credential()
+            # A concurrent refresh may already have replaced the token rejected by Drive.
+            if access != rejected_token and float(credential.get("expires_at", 0)) > self.clock() + ttl:
+                return access
+            cred_client_id = str(credential.get("client_id", "")).strip()
+            if cred_client_id and credential.get("encrypted_client_secret"):
+                try:
+                    client_id = cred_client_id
+                    client_secret = decrypt_secret(credential["encrypted_client_secret"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise GoogleConfigurationError("Google OAuth配置不可用") from exc
+            else:
+                client_id, client_secret, _redirect = self._config()
+            try:
+                response = self.client.post(
+                    TOKEN_URL,
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh,
+                        "grant_type": "refresh_token",
+                    },
+                )
+            except httpx.HTTPError as exc:
+                raise GoogleOAuthError("Google OAuth刷新失败") from exc
+            if response.status_code < 200 or response.status_code >= 300:
+                raise GoogleOAuthError("Google OAuth刷新失败")
+            try:
+                payload = response.json()
+                new_access = payload.get("access_token")
+                expires_in = int(payload.get("expires_in", 3600))
+                if not isinstance(new_access, str) or not new_access:
+                    raise ValueError
+            except (ValueError, TypeError, AttributeError):
+                raise GoogleOAuthError("Google OAuth刷新响应无效")
+            new_refresh = payload.get("refresh_token")
+            self._update(
+                "credentials",
+                credential["id"],
+                {
+                    "encrypted_access_token": encrypt_secret(new_access),
+                    "encrypted_refresh_token": encrypt_secret(new_refresh)
+                    if new_refresh
+                    else credential["encrypted_refresh_token"],
+                    "expires_at": self.clock() + max(0, expires_in - 60),
+                },
+                self.owner_id,
+            )
+            return new_access
+
+    def _credential_client_id(self, row: dict) -> str:
+        explicit = str(row.get("client_id") or "").strip()
+        if explicit:
+            return explicit
+        owner = row.get("owner_id") or self.owner_id
+        account_id = row.get("account_id")
+        if not account_id and self.account_id is not None:
+            database = self._client_config(owner, None)
+            if database:
+                return database["client_id"]
+            return os.getenv("GPU_GOOGLE_CLIENT_ID", "").strip()
+        try:
+            return self._config(owner, account_id)[0]
+        except GoogleConfigurationError:
+            return ""
+
+    def _has_other_active_grant_credentials(self, target_row: dict, *, exclude_account_id: str | None = None) -> bool:
+        """Return whether another active credential shares the same Google OAuth grant."""
+        owner = target_row.get("owner_id") or self.owner_id
+        target_cid = self._credential_client_id(target_row)
+        for row in self._list("credentials", owner):
+            if row.get("id") == target_row.get("id"):
+                continue
+            if exclude_account_id is not None and self._account_matches(row, exclude_account_id):
+                continue
+            if row.get("provider", "google") != "google" or row.get("purpose") not in _PURPOSES:
+                continue
+            if row.get("revoked"):
+                continue
+            if not (row.get("encrypted_refresh_token") or row.get("encrypted_access_token")):
+                continue
+            if not target_cid or self._credential_client_id(row) == target_cid:
+                return True
+        return False
+
+    def disconnect(self, purpose: str) -> dict:
         if purpose not in _PURPOSES:
             raise ValueError("Google OAuth purpose无效")
         credential = self._credential(purpose, account_id=self.account_id)
         if not credential:
-            raise GoogleOAuthError("Google OAuth未连接，真实GPU能力已关闭")
-        if not self._scope_sufficient(purpose, credential.get("scope")):
-            raise GoogleOAuthError("Google OAuth权限不足，请重新授权")
-        try:
-            access = decrypt_secret(credential["encrypted_access_token"])
-            refresh = decrypt_secret(credential["encrypted_refresh_token"])
-        except (KeyError, ValueError) as exc:
-            raise GoogleOAuthError("Google OAuth凭证不可用") from exc
-        if float(credential.get("expires_at", 0)) > self.clock() + 60:
-            return access
-        cred_client_id = str(credential.get("client_id", "")).strip()
-        if cred_client_id and credential.get("encrypted_client_secret"):
-            try:
-                client_id = cred_client_id
-                client_secret = decrypt_secret(credential["encrypted_client_secret"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise GoogleConfigurationError("Google OAuth配置不可用") from exc
-        else:
-            client_id, client_secret, _redirect = self._config()
-        try:
-            response = self.client.post(
-                TOKEN_URL,
-                data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh,
-                    "grant_type": "refresh_token",
-                },
-            )
-        except httpx.HTTPError as exc:
-            raise GoogleOAuthError("Google OAuth刷新失败") from exc
-        if response.status_code < 200 or response.status_code >= 300:
-            raise GoogleOAuthError("Google OAuth刷新失败")
+            return {"had_credential": False, "remote_confirmed": False, "disconnect_status": "no_credential"}
+        return self._disconnect_credential(credential, {})
+
+    def disconnect_account(self) -> list[dict]:
+        """Revoke the account's distinct tokens and retain a local tombstone for each purpose."""
+        if not self.owner_id or self.account_id is None:
+            raise ValueError("Google account disconnect requires an owner and account")
+        revoke_results: dict[str, bool] = {}
+        return [
+            self._disconnect_credential(row, revoke_results, exclude_account_id=self.account_id)
+            for row in self._list("credentials", self.owner_id)
+            if row.get("provider", "google") == "google" and row.get("purpose") in _PURPOSES
+            and not row.get("revoked") and self._account_matches(row)
+        ]
+
+    @staticmethod
+    def _revoke_confirmed(response: httpx.Response) -> bool:
+        if 200 <= response.status_code < 300:
+            return True
+        if response.status_code != 400:
+            return False
         try:
             payload = response.json()
-            new_access = payload.get("access_token")
-            expires_in = int(payload.get("expires_in", 3600))
-            if not isinstance(new_access, str) or not new_access:
-                raise ValueError
-        except (ValueError, TypeError, AttributeError):
-            raise GoogleOAuthError("Google OAuth刷新响应无效")
-        new_refresh = payload.get("refresh_token")
-        self._update(
-            "credentials",
-            credential["id"],
-            {
-                "encrypted_access_token": encrypt_secret(new_access),
-                "encrypted_refresh_token": encrypt_secret(new_refresh)
-                if new_refresh
-                else credential["encrypted_refresh_token"],
-                "expires_at": self.clock() + max(0, expires_in - 60),
-            },
-            self.owner_id,
-        )
-        return new_access
-
-    def disconnect(self, purpose: str) -> bool:
-        if purpose not in _PURPOSES:
-            raise ValueError("Google OAuth purpose无效")
-        credential = self._credential(purpose, account_id=self.account_id)
-        if not credential:
+        except (ValueError, TypeError):
             return False
+        # An earlier revoke may already have invalidated this token.
+        return isinstance(payload, dict) and payload.get("error") == "invalid_token"
+
+    def _disconnect_credential(
+        self, credential: dict, revoke_results: dict[str, bool], *, exclude_account_id: str | None = None,
+    ) -> dict:
+        shared_grant = self._has_other_active_grant_credentials(credential, exclude_account_id=exclude_account_id)
         remote_confirmed = False
-        try:
-            refresh = decrypt_secret(credential.get("encrypted_refresh_token", ""))
-            token = refresh or decrypt_secret(credential.get("encrypted_access_token", ""))
-            response = self.client.post(REVOKE_URL, data={"token": token})
-            remote_confirmed = 200 <= response.status_code < 300
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            # Do not include the token or upstream response body in any error.
-            remote_confirmed = False
+        if not shared_grant:
+            encrypted = credential.get("encrypted_refresh_token") or credential.get("encrypted_access_token")
+            try:
+                token = decrypt_secret(encrypted) if isinstance(encrypted, str) and encrypted else ""
+            except ValueError:
+                token = ""
+            if token:
+                # Fernet ciphertext can differ for the same token.
+                token_key = _safe_id(token)
+                if token_key not in revoke_results:
+                    try:
+                        response = self.client.post(REVOKE_URL, data={"token": token})
+                        revoke_results[token_key] = self._revoke_confirmed(response)
+                    except httpx.HTTPError:
+                        revoke_results[token_key] = False
+                remote_confirmed = revoke_results[token_key]
+        disconnect_status = (
+            "local_only_shared_client"
+            if shared_grant
+            else ("confirmed" if remote_confirmed else "remote_unconfirmed")
+        )
         # Remove local bearer material and keep a sanitized tombstone that records
-        # whether Google confirmed the revoke.
+        # whether Google confirmed the revoke (or if remote revoke was skipped to
+        # protect sibling credentials sharing the same OAuth client_id).
         self._update(
             "credentials",
             credential["id"],
@@ -482,15 +589,16 @@ class GoogleService:
                 "encrypted_refresh_token": None,
                 "expires_at": 0,
                 "disconnect_remote_confirmed": remote_confirmed,
-                "disconnect_status": "confirmed" if remote_confirmed else "remote_unconfirmed",
+                "disconnect_status": disconnect_status,
             },
             self.owner_id,
         )
-        return True
+        return {"had_credential": True, "remote_confirmed": remote_confirmed, "disconnect_status": disconnect_status}
 
     def close(self) -> None:
-        if self._owns_client:
-            self.client.close()
+        if self._owns_client and self._client is not None:
+            self._client.close()
+            self._client = None
 
 
 __all__ = ["GoogleConfigurationError", "GoogleError", "GoogleOAuthError", "GoogleService"]

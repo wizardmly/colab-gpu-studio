@@ -1,0 +1,988 @@
+{
+  "workflow_key": "ace-music-v1-flash",
+  "model_id": "ace-music-v1-flash",
+  "model": {
+    "model_id": "ace-music-v1-flash",
+    "display_name": "ACE Music V1 Flash（音乐生成）",
+    "revision": "2af5ac7828712fb1cffb6aece3b57726e5cb9e3d",
+    "source": "https://huggingface.co/Comfy-Org/ACE-Music-V1-Flash",
+    "license": "ace-music-v1-flash-community-license-agreement",
+    "modality": "audio",
+    "resource_profile": {
+      "disk_gb": 12,
+      "weights_gb": 6.5,
+      "min_vram_gb": 15,
+      "min_ram_gb": 12
+    },
+    "variants": [
+      "ACE Music V1 Flash int8_convrot 单文件模型（L4 推荐，兼容 T4）"
+    ]
+  },
+  "manifest": {
+    "workflow_key": "ace-music-v1-flash",
+    "model_id": "ace-music-v1-flash",
+    "version": "1.0.0",
+    "title": "ACE Music V1 Flash 文本/歌词生成歌曲",
+    "description": "根据编曲描述和歌词生成歌曲，歌词留空可生成纯音乐。每首最长 10 分钟。启用前请审阅 ACE Music 社区许可中关于托管服务、商业使用、声音模仿和模型训练的限制。",
+    "modality": "audio",
+    "executor": "comfyui",
+    "compute_spec": {
+      "variant": "VARIANT_GPU",
+      "accelerator": "L4",
+      "shape": "SHAPE_STANDARD"
+    },
+    "max_runtime_minutes": 30,
+    "typical_minutes": 3,
+    "prep_minutes": 4,
+    "attribution": {
+      "text": "Powered by ACE Music",
+      "url": "https://acemusic.ai",
+      "notice": "ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved."
+    },
+    "parameters": {
+      "caption": {
+        "type": "string",
+        "label": "音乐风格与编曲描述",
+        "description": "描述曲风、情绪、乐器、速度和人声特点。",
+        "binding": {
+          "node": "3",
+          "input": "caption"
+        },
+        "default": "Warm indie pop, fingerpicked acoustic guitar, soft piano, brushed drums, 92 BPM, a quiet verse building to a bright chorus.",
+        "required": true
+      },
+      "lyrics": {
+        "type": "string",
+        "label": "歌词",
+        "description": "可用 [Verse]、[Chorus] 标记段落。留空或填写 [Instrumental] 可生成纯音乐。",
+        "binding": {
+          "node": "3",
+          "input": "lyrics"
+        },
+        "default": ""
+      },
+      "duration": {
+        "type": "number",
+        "label": "时长上限（秒）",
+        "description": "实际时长由模型决定，最长 600 秒。",
+        "binding": {
+          "node": "3",
+          "input": "duration"
+        },
+        "default": 120.0,
+        "min": 10.0,
+        "max": 600.0,
+        "step": 1.0
+      },
+      "output_format": {
+        "type": "enum",
+        "label": "输出格式",
+        "description": "MP3 适合试听，FLAC 和 WAV 为无损格式。",
+        "default": "mp3",
+        "options": [
+          {
+            "value": "mp3",
+            "label": "MP3"
+          },
+          {
+            "value": "wav",
+            "label": "WAV"
+          },
+          {
+            "value": "flac",
+            "label": "FLAC"
+          }
+        ],
+        "choices": [
+          "mp3",
+          "wav",
+          "flac"
+        ],
+        "variants": {
+          "mp3": {
+            "drop": [
+              "9"
+            ]
+          },
+          "wav": {
+            "drop": [
+              "8"
+            ]
+          },
+          "flac": {
+            "drop": [
+              "8"
+            ]
+          }
+        }
+      },
+      "steps": {
+        "type": "integer",
+        "label": "采样步数",
+        "description": "默认使用 15 步 AB3 采样。",
+        "binding": {
+          "node": "6",
+          "input": "steps"
+        },
+        "default": 15,
+        "min": 6,
+        "max": 50,
+        "step": 1,
+        "advanced": true
+      },
+      "cfg": {
+        "type": "number",
+        "label": "引导强度 (CFG)",
+        "description": "控制采样时提示词的引导强度。",
+        "binding": {
+          "node": "6",
+          "input": "cfg"
+        },
+        "default": 1.0,
+        "min": 1.0,
+        "max": 5.0,
+        "step": 0.1,
+        "advanced": true
+      },
+      "use_abc": {
+        "type": "boolean",
+        "label": "启用 ABC 乐谱规划",
+        "description": "先规划乐谱再生成音乐，会增加生成时间。",
+        "binding": {
+          "node": "3",
+          "input": "use_abc"
+        },
+        "default": false,
+        "advanced": true
+      },
+      "loop_depth": {
+        "type": "integer",
+        "label": "循环深度",
+        "description": "提高循环深度会增加计算量。",
+        "binding": {
+          "node": "3",
+          "input": "loop_depth"
+        },
+        "default": 2,
+        "min": 1,
+        "max": 8,
+        "step": 1,
+        "advanced": true
+      },
+      "seed": {
+        "type": "integer",
+        "label": "随机种子",
+        "description": "-1 表示每首随机。音乐编码与采样共用同一种子。",
+        "binding": {
+          "node": "2",
+          "input": "seed"
+        },
+        "default": -1,
+        "min": 0,
+        "max": 4294967295,
+        "advanced": true
+      }
+    },
+    "dependencies": {
+      "comfyui_commit": "eb65f84b8e01960a441a43ddd6b695ff02c5c2b8",
+      "custom_nodes": [],
+      "weight_files": [
+        {
+          "repo_id": "Comfy-Org/ACE-Music-V1-Flash",
+          "filename": "checkpoints/ace_music_v1_flash_int8_convrot.safetensors",
+          "revision": "2af5ac7828712fb1cffb6aece3b57726e5cb9e3d",
+          "sha256": "488199ccb20e60b094a89b4f0a1e3a1d490a474e82eafe81ccb7c8baaa7fa71f",
+          "size": 6916029163,
+          "target": "checkpoints/ace_music_v1_flash_int8_convrot.safetensors"
+        }
+      ]
+    },
+    "manifest_version": 1,
+    "node_allowlist": [
+      "CheckpointLoaderSimple",
+      "ConditioningZeroOut",
+      "EmptyAceMusicFlashLatentAudio",
+      "KSampler",
+      "SaveAudioAdvanced",
+      "SeedNode",
+      "TextEncodeAceMusicFlash",
+      "VAEDecodeAudio"
+    ],
+    "comfyui_commit": "eb65f84b8e01960a441a43ddd6b695ff02c5c2b8",
+    "comfy_commit": "eb65f84b8e01960a441a43ddd6b695ff02c5c2b8",
+    "custom_nodes": [],
+    "weight_files": [
+      {
+        "repo_id": "Comfy-Org/ACE-Music-V1-Flash",
+        "filename": "checkpoints/ace_music_v1_flash_int8_convrot.safetensors",
+        "revision": "2af5ac7828712fb1cffb6aece3b57726e5cb9e3d",
+        "sha256": "488199ccb20e60b094a89b4f0a1e3a1d490a474e82eafe81ccb7c8baaa7fa71f",
+        "size": 6916029163,
+        "target": "checkpoints/ace_music_v1_flash_int8_convrot.safetensors"
+      }
+    ]
+  },
+  "api_graph": {
+    "1": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "ace_music_v1_flash_int8_convrot.safetensors"
+      }
+    },
+    "2": {
+      "class_type": "SeedNode",
+      "inputs": {
+        "seed": 0
+      }
+    },
+    "3": {
+      "class_type": "TextEncodeAceMusicFlash",
+      "inputs": {
+        "clip": [
+          "1",
+          1
+        ],
+        "caption": "Warm indie pop, fingerpicked acoustic guitar, soft piano, brushed drums, 92 BPM, a quiet verse building to a bright chorus.",
+        "lyrics": "",
+        "duration": 120.0,
+        "seed": [
+          "2",
+          0
+        ],
+        "use_abc": false,
+        "loop_depth": 2
+      }
+    },
+    "4": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "3",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "EmptyAceMusicFlashLatentAudio",
+      "inputs": {
+        "seconds": [
+          "3",
+          1
+        ],
+        "batch_size": 1
+      }
+    },
+    "6": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "3",
+          0
+        ],
+        "negative": [
+          "4",
+          0
+        ],
+        "latent_image": [
+          "5",
+          0
+        ],
+        "seed": [
+          "2",
+          0
+        ],
+        "steps": 15,
+        "cfg": 1.0,
+        "sampler_name": "ab3",
+        "scheduler": "simple",
+        "denoise": 1.0
+      }
+    },
+    "7": {
+      "class_type": "VAEDecodeAudio",
+      "inputs": {
+        "samples": [
+          "6",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      }
+    },
+    "8": {
+      "class_type": "SaveAudioAdvanced",
+      "inputs": {
+        "audio": [
+          "7",
+          0
+        ],
+        "filename_prefix": "audio/ace_music_flash",
+        "format": "mp3",
+        "format.quality": "V0"
+      }
+    },
+    "9": {
+      "class_type": "SaveAudioAdvanced",
+      "inputs": {
+        "audio": [
+          "7",
+          0
+        ],
+        "filename_prefix": "audio/ace_music_flash",
+        "format": "flac"
+      }
+    }
+  },
+  "object_info": {
+    "CheckpointLoaderSimple": {
+      "input": {
+        "required": {
+          "ckpt_name": [
+            [
+              "ace_music_v1_flash_int8_convrot.safetensors"
+            ],
+            {}
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "ckpt_name"
+        ]
+      },
+      "output": [
+        "MODEL",
+        "CLIP",
+        "VAE"
+      ],
+      "output_name": [
+        "MODEL",
+        "CLIP",
+        "VAE"
+      ],
+      "name": "CheckpointLoaderSimple",
+      "output_node": false
+    },
+    "SeedNode": {
+      "input": {
+        "required": {
+          "seed": [
+            "INT",
+            {
+              "default": 0,
+              "min": 0,
+              "max": 9223372036854775807,
+              "control_after_generate": "fixed"
+            }
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "seed"
+        ]
+      },
+      "output": [
+        "INT"
+      ],
+      "output_name": [
+        "seed"
+      ],
+      "name": "SeedNode",
+      "output_node": false
+    },
+    "TextEncodeAceMusicFlash": {
+      "input": {
+        "required": {
+          "clip": [
+            "CLIP",
+            {}
+          ],
+          "caption": [
+            "STRING",
+            {
+              "multiline": true
+            }
+          ],
+          "lyrics": [
+            "STRING",
+            {
+              "multiline": true
+            }
+          ],
+          "duration": [
+            "FLOAT",
+            {
+              "default": 30.0,
+              "min": 0.08,
+              "max": 600.0,
+              "step": 0.04
+            }
+          ],
+          "seed": [
+            "INT",
+            {
+              "default": 0,
+              "min": 0,
+              "max": 18446744073709551615
+            }
+          ],
+          "use_abc": [
+            "BOOLEAN",
+            {
+              "default": false,
+              "advanced": true
+            }
+          ]
+        },
+        "optional": {
+          "plan_mode": [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+              "options": [
+                {
+                  "key": "generate",
+                  "inputs": {
+                    "required": {
+                      "plan_temperature": [
+                        "FLOAT",
+                        {
+                          "default": 1.0,
+                          "advanced": true
+                        }
+                      ],
+                      "plan_top_k": [
+                        "INT",
+                        {
+                          "default": 30,
+                          "advanced": true
+                        }
+                      ],
+                      "plan_top_p": [
+                        "FLOAT",
+                        {
+                          "default": 0.9,
+                          "advanced": true
+                        }
+                      ],
+                      "plan_repetition_penalty": [
+                        "FLOAT",
+                        {
+                          "default": 1.0,
+                          "advanced": true
+                        }
+                      ],
+                      "plan_penalty_window": [
+                        "INT",
+                        {
+                          "default": 0,
+                          "advanced": true
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "use supplied plan",
+                  "inputs": {
+                    "required": {
+                      "plan": [
+                        "STRING",
+                        {
+                          "multiline": true
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ],
+          "abc": [
+            "STRING",
+            {
+              "default": "",
+              "multiline": true
+            }
+          ],
+          "music_temperature": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "advanced": true
+            }
+          ],
+          "music_top_k": [
+            "INT",
+            {
+              "default": 100,
+              "advanced": true
+            }
+          ],
+          "music_top_p": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "advanced": true
+            }
+          ],
+          "music_repetition_penalty": [
+            "FLOAT",
+            {
+              "default": 1.2,
+              "advanced": true
+            }
+          ],
+          "music_penalty_window": [
+            "INT",
+            {
+              "default": 50,
+              "advanced": true
+            }
+          ],
+          "abc_temperature": [
+            "FLOAT",
+            {
+              "default": 0.7,
+              "advanced": true
+            }
+          ],
+          "abc_top_k": [
+            "INT",
+            {
+              "default": 30,
+              "advanced": true
+            }
+          ],
+          "abc_top_p": [
+            "FLOAT",
+            {
+              "default": 0.9,
+              "advanced": true
+            }
+          ],
+          "abc_repetition_penalty": [
+            "FLOAT",
+            {
+              "default": 1.005,
+              "advanced": true
+            }
+          ],
+          "abc_penalty_window": [
+            "INT",
+            {
+              "default": 100,
+              "advanced": true
+            }
+          ],
+          "loop_depth": [
+            "INT",
+            {
+              "default": 2,
+              "min": 1,
+              "max": 20,
+              "advanced": true
+            }
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "clip",
+          "caption",
+          "lyrics",
+          "duration",
+          "seed",
+          "use_abc"
+        ],
+        "optional": [
+          "plan_mode",
+          "abc",
+          "music_temperature",
+          "music_top_k",
+          "music_top_p",
+          "music_repetition_penalty",
+          "music_penalty_window",
+          "abc_temperature",
+          "abc_top_k",
+          "abc_top_p",
+          "abc_repetition_penalty",
+          "abc_penalty_window",
+          "loop_depth"
+        ]
+      },
+      "output": [
+        "CONDITIONING",
+        "FLOAT"
+      ],
+      "output_name": [
+        "CONDITIONING",
+        "seconds"
+      ],
+      "name": "TextEncodeAceMusicFlash",
+      "output_node": false
+    },
+    "ConditioningZeroOut": {
+      "input": {
+        "required": {
+          "conditioning": [
+            "CONDITIONING"
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "conditioning"
+        ]
+      },
+      "output": [
+        "CONDITIONING"
+      ],
+      "output_name": [
+        "CONDITIONING"
+      ],
+      "name": "ConditioningZeroOut",
+      "output_node": false
+    },
+    "EmptyAceMusicFlashLatentAudio": {
+      "input": {
+        "required": {
+          "seconds": [
+            "FLOAT",
+            {
+              "default": 30.0,
+              "min": 0.04,
+              "max": 600.0,
+              "step": 0.04
+            }
+          ],
+          "batch_size": [
+            "INT",
+            {
+              "default": 1,
+              "min": 1,
+              "max": 4096
+            }
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "seconds",
+          "batch_size"
+        ]
+      },
+      "output": [
+        "LATENT"
+      ],
+      "output_name": [
+        "LATENT"
+      ],
+      "name": "EmptyAceMusicFlashLatentAudio",
+      "output_node": false
+    },
+    "KSampler": {
+      "input": {
+        "required": {
+          "model": [
+            "MODEL",
+            {
+              "tooltip": "The model used for denoising the input latent."
+            }
+          ],
+          "seed": [
+            "INT",
+            {
+              "default": 0,
+              "min": 0,
+              "max": 18446744073709551615,
+              "control_after_generate": true,
+              "tooltip": "The random seed used for creating the noise."
+            }
+          ],
+          "steps": [
+            "INT",
+            {
+              "default": 20,
+              "min": 1,
+              "max": 10000,
+              "tooltip": "The number of steps used in the denoising process."
+            }
+          ],
+          "cfg": [
+            "FLOAT",
+            {
+              "default": 8.0,
+              "min": 0.0,
+              "max": 100.0,
+              "step": 0.1,
+              "round": 0.01,
+              "tooltip": "The Classifier-Free Guidance scale balances creativity and adherence to the prompt. Higher values result in images more closely matching the prompt however too high values will negatively impact quality."
+            }
+          ],
+          "sampler_name": [
+            [
+              "euler",
+              "euler_cfg_pp",
+              "euler_ancestral",
+              "euler_ancestral_cfg_pp",
+              "heun",
+              "heunpp2",
+              "exp_heun_2_x0",
+              "exp_heun_2_x0_sde",
+              "dpm_2",
+              "dpm_2_ancestral",
+              "lms",
+              "dpm_fast",
+              "dpm_adaptive",
+              "dpmpp_2s_ancestral",
+              "dpmpp_2s_ancestral_cfg_pp",
+              "dpmpp_sde",
+              "dpmpp_sde_gpu",
+              "dpmpp_2m",
+              "dpmpp_2m_cfg_pp",
+              "dpmpp_2m_sde",
+              "dpmpp_2m_sde_gpu",
+              "dpmpp_2m_sde_heun",
+              "dpmpp_2m_sde_heun_gpu",
+              "dpmpp_3m_sde",
+              "dpmpp_3m_sde_gpu",
+              "ddpm",
+              "lcm",
+              "ipndm",
+              "ipndm_v",
+              "deis",
+              "cfgpp_ud10_ab",
+              "res_multistep",
+              "res_multistep_cfg_pp",
+              "res_multistep_ancestral",
+              "res_multistep_ancestral_cfg_pp",
+              "gradient_estimation",
+              "gradient_estimation_cfg_pp",
+              "er_sde",
+              "seeds_2",
+              "seeds_3",
+              "sa_solver",
+              "sa_solver_pece",
+              "ddim",
+              "uni_pc",
+              "uni_pc_bh2",
+              "ab3"
+            ],
+            {
+              "tooltip": "The algorithm used when sampling, this can affect the quality, speed, and style of the generated output."
+            }
+          ],
+          "scheduler": [
+            [
+              "simple",
+              "sgm_uniform",
+              "karras",
+              "exponential",
+              "ddim_uniform",
+              "beta",
+              "normal",
+              "linear_quadratic",
+              "kl_optimal"
+            ],
+            {
+              "tooltip": "The scheduler controls how noise is gradually removed to form the image."
+            }
+          ],
+          "positive": [
+            "CONDITIONING",
+            {
+              "tooltip": "The conditioning describing the attributes you want to include in the image."
+            }
+          ],
+          "negative": [
+            "CONDITIONING",
+            {
+              "tooltip": "The conditioning describing the attributes you want to exclude from the image."
+            }
+          ],
+          "latent_image": [
+            "LATENT",
+            {
+              "tooltip": "The latent image to denoise."
+            }
+          ],
+          "denoise": [
+            "FLOAT",
+            {
+              "default": 1.0,
+              "min": 0.0,
+              "max": 1.0,
+              "step": 0.01,
+              "tooltip": "The amount of denoising applied, lower values will maintain the structure of the initial image allowing for image to image sampling."
+            }
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "model",
+          "seed",
+          "steps",
+          "cfg",
+          "sampler_name",
+          "scheduler",
+          "positive",
+          "negative",
+          "latent_image",
+          "denoise"
+        ]
+      },
+      "output": [
+        "LATENT"
+      ],
+      "output_name": [
+        "LATENT"
+      ],
+      "name": "KSampler",
+      "output_node": false
+    },
+    "VAEDecodeAudio": {
+      "input": {
+        "required": {
+          "samples": [
+            "LATENT",
+            {}
+          ],
+          "vae": [
+            "VAE",
+            {}
+          ]
+        }
+      },
+      "input_order": {
+        "required": [
+          "samples",
+          "vae"
+        ]
+      },
+      "is_input_list": false,
+      "output": [
+        "AUDIO"
+      ],
+      "output_is_list": [
+        false
+      ],
+      "output_name": [
+        "AUDIO"
+      ],
+      "output_tooltips": [
+        null
+      ],
+      "output_matchtypes": null,
+      "name": "VAEDecodeAudio",
+      "display_name": "VAE Decode Audio",
+      "description": "",
+      "python_module": "comfy_extras.nodes_audio",
+      "category": "model/latent",
+      "output_node": false,
+      "deprecated": false,
+      "experimental": false,
+      "dev_only": false,
+      "api_node": false,
+      "price_badge": null,
+      "search_aliases": [
+        "latent to audio"
+      ],
+      "essentials_category": null,
+      "has_intermediate_output": false
+    },
+    "SaveAudioAdvanced": {
+      "input": {
+        "required": {
+          "audio": [
+            "AUDIO",
+            {}
+          ],
+          "filename_prefix": [
+            "STRING",
+            {
+              "default": "audio/ComfyUI"
+            }
+          ],
+          "format": [
+            "COMFY_DYNAMICCOMBO_V3",
+            {
+              "options": [
+                {
+                  "key": "flac",
+                  "inputs": {
+                    "required": {}
+                  }
+                },
+                {
+                  "key": "mp3",
+                  "inputs": {
+                    "required": {
+                      "quality": [
+                        "COMBO",
+                        {
+                          "options": [
+                            "V0",
+                            "128k",
+                            "320k"
+                          ],
+                          "default": "V0"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "opus",
+                  "inputs": {
+                    "required": {
+                      "quality": [
+                        "COMBO",
+                        {
+                          "options": [
+                            "64k",
+                            "96k",
+                            "128k",
+                            "192k",
+                            "320k"
+                          ],
+                          "default": "128k"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "hidden": {
+          "prompt": "PROMPT",
+          "extra_pnginfo": "EXTRA_PNGINFO"
+        }
+      },
+      "input_order": {
+        "required": [
+          "audio",
+          "filename_prefix",
+          "format"
+        ]
+      },
+      "output": [
+        "AUDIO"
+      ],
+      "output_name": [
+        "audio"
+      ],
+      "name": "SaveAudioAdvanced",
+      "output_node": true
+    }
+  }
+}

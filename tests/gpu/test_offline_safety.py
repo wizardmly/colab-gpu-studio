@@ -79,3 +79,45 @@ print(json.dumps({'counts':COUNTS,'attempts':len(ATTEMPTS),'stacks':all(a['stack
     assert result["stacks"]
     assert result["counts"]["real_runtime_create_count"] == 1
     assert result["counts"]["real_colab_oauth_call_count"] == 1
+
+def test_pytest_gate_allows_loopback_and_blocks_outbound_before_dns(monkeypatch, pytestconfig):
+    import socket
+
+    import httpx
+    import pytest
+
+    conftest = pytestconfig.pluginmanager.get_plugin(str(ROOT / "tests" / "conftest.py"))
+    for host in ("127.0.0.1", "::1", "localhost"):
+        conftest.require_loopback((host, 0))
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        with socket.create_connection(server.getsockname(), timeout=2):
+            conn, _ = server.accept()
+            conn.close()
+    # Exercise deliberate denials without adding them to the session audit.
+    with monkeypatch.context() as patch:
+        patch.setattr(conftest, "ATTEMPTS", [])
+        patch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("external DNS attempted"))
+        with pytest.raises(AssertionError, match="forbids real outbound"):
+            socket.create_connection(("example.invalid", 443))
+        with socket.socket() as sock, pytest.raises(AssertionError, match="forbids real outbound"):
+            sock.connect_ex(("203.0.113.1", 443))
+        with httpx.Client(trust_env=False) as client, pytest.raises(AssertionError, match="forbids real outbound"):
+            client.get("https://example.invalid")
+        assert len(conftest.ATTEMPTS) == 3
+
+
+def test_pytest_audit_requires_explicit_opt_in(tmp_path, monkeypatch, pytestconfig):
+    conftest = pytestconfig.pluginmanager.get_plugin(str(ROOT / "tests" / "conftest.py"))
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("STUDIO_OFFLINE_AUDIT", raising=False)
+    conftest.pytest_sessionfinish(None, 0)
+    monkeypatch.setenv("STUDIO_OFFLINE_AUDIT", "0")
+    conftest.pytest_sessionfinish(None, 0)
+    assert not list(tmp_path.iterdir())
+    target = tmp_path / "audit" / "test.json"
+    monkeypatch.setenv("STUDIO_OFFLINE_AUDIT", str(target))
+    conftest.pytest_sessionfinish(None, 1)
+    assert json.loads(target.read_text())["test_exit_status"] == 1

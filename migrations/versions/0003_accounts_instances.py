@@ -12,8 +12,6 @@ import uuid
 from collections import defaultdict
 
 from alembic import op
-from sqlalchemy import Column, String, inspect, text
-
 from app.gpu.repository import (
     GpuAccountRow,
     GpuAllocationCursorRow,
@@ -21,6 +19,7 @@ from app.gpu.repository import (
     GpuInstanceUsageSegmentRow,
     GpuOperationRow,
 )
+from sqlalchemy import Column, String, inspect, text
 
 revision = "0003_accounts_instances"
 down_revision = "0002_batch_execution"

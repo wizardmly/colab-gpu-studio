@@ -1,8 +1,15 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './App';
 import './styles.css';
 
-document.documentElement.dataset.theme = localStorage.getItem('studio-theme') || 'dark';
-
-createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);
+const root = createRoot(document.getElementById('root')!);
+const share = window.location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
+if (share || window.location.pathname.startsWith('/s/')) {
+  void import('./pages/PublicSharePage').then(({ PublicSharePage }) => {
+    root.render(<PublicSharePage token={share?.[1] ?? 'invalid'} />);
+  });
+} else {
+  void import('./App').then(({ default: App }) => {
+    root.render(<StrictMode><App /></StrictMode>);
+  });
+}

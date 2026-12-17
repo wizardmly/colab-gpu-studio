@@ -6,8 +6,10 @@ EXPECTED = {
     ("moss-image-sft-t2i", "1.0.0"),
     ("krea2-moss-dual-t2i", "1.0.0"),
     ("krea2-moss-dual-t2i", "1.1.1"),
+    ("krea2-moss-dual-t2i", "1.3.0"),
     ("minimax-h3-i2v", "1.1.0"),
     ("minimax-h3-ref2v", "1.4.0"),
+    ("ace-music-v1-flash", "1.0.0"),
 }
 
 
@@ -24,10 +26,10 @@ def test_current_templates_are_seeded_as_untrusted_drafts():
         assert not row.get("review_approved")
         assert not row["manifest"].get("reviewed")
     real_models = [r for r in registry.models("catalog-owner") if r["model_id"] in {
-        "moss-image-sft", "krea2-moss-dual", "minimax-h3",
+        "moss-image-sft", "krea2-moss-dual", "minimax-h3", "ace-music-v1-flash",
     }]
-    assert len(real_models) == 3
-    assert all(not r["enabled"] and not r.get("license_accepted") for r in real_models)
+    assert len(real_models) == 4
+    assert all(r["enabled"] is False and r.get("license_accepted", False) is False for r in real_models)
     assert not repo.list("jobs") and not repo.list("leases")
 
 
@@ -51,7 +53,7 @@ def test_builtin_records_are_owner_scoped():
     registry.bootstrap("second-owner")
     first = registry.workflows("first-owner")
     second = registry.workflows("second-owner")
-    assert len(first) == len(second) == 6
+    assert len(first) == len(second) == len(EXPECTED) + 1  # Includes demo-mock.
     assert {r["id"] for r in first}.isdisjoint(r["id"] for r in second)
     assert all(r["owner_id"] == "second-owner" for r in second)
 
@@ -138,7 +140,7 @@ def test_catalog_bootstrap_never_calls_external_services(monkeypatch):
     monkeypatch.setattr(httpx.Client, "request", reject)
     registry = Registry(Repository(Store("sqlite:///:memory:")))
     registry.bootstrap("offline-owner")
-    assert len(registry.workflows("offline-owner")) == 6
+    assert len(registry.workflows("offline-owner")) == len(EXPECTED) + 1  # Includes demo-mock.
 
 
 def test_every_bundled_lora_node_is_shipped_or_refused():

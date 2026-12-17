@@ -1,0 +1,30 @@
+:global(.app):has(.player) { --player-h: 72px; }
+.player {
+  position: fixed; z-index: 30; bottom: 0; left: 0; right: 0; height: var(--player-h);
+  display: grid; align-items: center; gap: 0 14px; padding: 10px clamp(12px, 3vw, 44px);
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 2fr) auto auto auto;
+  grid-template-areas: "play title progress credit download close" "play source progress credit download close";
+  background: var(--text); color: var(--bg); font-size: .88rem;
+}
+.player > div { grid-area: progress; }
+.player strong { grid-area: title; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.player small { grid-area: source; font-size: .76rem; }
+.player button, .player a { display: grid; place-items: center; color: inherit; border: 0; background: none; min-height: 40px; min-width: 40px; padding: 0; }
+.player .play { grid-area: play; background: var(--bg); color: var(--text); border-radius: 50%; }
+.credit { grid-area: credit; font-size: .8rem; }
+.download { grid-area: download; }
+.close { grid-area: close; }
+@media (min-width: 1024px) {
+  .player { left: var(--sidebar-width); }
+}
+@media (max-width: 1023.98px) {
+  .player { bottom: calc(var(--nav-h) + var(--safe-b)); }
+}
+@media (max-width: 767.98px) {
+  :global(.app):has(.player) { --player-h: 112px; }
+  .player {
+    grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 2px 6px; padding: 7px 12px;
+    grid-template-areas: "play title download close" "progress progress progress progress" "source source credit credit";
+  }
+  .player .credit { grid-column: 2 / -1; justify-self: end; min-height: 22px; font-size: .77rem; }
+}

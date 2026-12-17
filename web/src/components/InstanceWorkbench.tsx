@@ -3,6 +3,9 @@ import { apiMessage, getWorkbench, workbenchAction, type GpuParameter, type Work
 import { getInstanceHistory, type InstanceHistory, type InstanceHistoryJob } from '../lib/instance-history';
 import { formatDuration, formatTiming, timingRows, type TimingDetail } from '../lib/job-history';
 import { jobStageLabel, jobStateLabel } from '../lib/job-stage-rows';
+import { localLog } from '../lib/job-detail-copy';
+import { formatInstanceTime } from '../lib/instance-time';
+import { readableState } from '../lib/ui-helpers';
 import { gpuLabel } from '../lib/gpu-label';
 import type { GpuInstance } from './AccountDirectory';
 import { WorkflowGraphPreview, type WorkflowGraphPreviewData } from './WorkflowGraphPreview';
@@ -152,13 +155,13 @@ export function InstanceWorkbench({ instance, api, onBack, onQueued }: InstanceW
     if (busy || !selected) return;
     const generation = requestGeneration.current;
     const current = () => generation === requestGeneration.current;
-    setBusy(actionName); setError(''); setStatus('正在请求受控工作台操作…');
+    setBusy(actionName); setError(''); setStatus('正在提交…');
     try {
       const result = await workbenchApi.workbenchAction(id, actionName, params, keyFor(actionName));
       if (!current()) return;
       clearKey(actionName); setStatus(success); after?.(result);
     } catch (cause) {
-      if (current()) { setError(apiMessage(cause)); setStatus('操作未确认；再次重试会复用同一幂等键。'); }
+      if (current()) { setError(apiMessage(cause)); setStatus('操作尚未确认，直接重试不会重复扣费或重复创建。'); }
     } finally {
       if (current()) setBusy(null);
     }
@@ -168,11 +171,11 @@ export function InstanceWorkbench({ instance, api, onBack, onQueued }: InstanceW
     const next = workflows.find((item) => workflowIdentity(item) === value);
     setValues({ ...(next?.draft?.values || {}) });
   };
-  const saveParameters = () => { if (selected && canSetParams) void action('set_reviewed_params', { workflow_key: selected.workflow_key, workflow_version: selected.workflow_version, params: values }, '受审查参数已保存。'); };
+  const saveParameters = () => { if (selected && canSetParams) void action('set_reviewed_params', { workflow_key: selected.workflow_key, workflow_version: selected.workflow_version, params: values }, '参数已保存。'); };
   const queueWorkflow = () => {
     if (!selected || !canQueue) return;
     const jobKey = keyFor('queue_job');
-    void action('queue_reviewed_workflow', { workflow_key: selected.workflow_key, workflow_version: selected.workflow_version, job_key: jobKey, job_input: { project_id: instance.project_id, model_id: selected.model_id || 'unknown', params: values, asset_ids: [], execution_policy: { provider: instance.provider || 'mock', max_runtime_minutes: 10, allocation: 'existing', account_id: instance.account_id || null, instance_id: id, lifecycle: 'save' } } }, '已提交受审查工作流到队列。', onQueued);
+    void action('queue_reviewed_workflow', { workflow_key: selected.workflow_key, workflow_version: selected.workflow_version, job_key: jobKey, job_input: { project_id: instance.project_id, model_id: selected.model_id || 'unknown', params: values, asset_ids: [], execution_policy: { provider: instance.provider || 'mock', max_runtime_minutes: 10, allocation: 'existing', account_id: instance.account_id || null, instance_id: id, lifecycle: 'save' } } }, '已提交已审核工作流到队列。', onQueued);
   };
   const loadGraphPreview = useCallback(async (): Promise<WorkflowGraphPreviewData> => {
     if (!previewWorkflow) throw new Error('未选择工作流');
@@ -183,24 +186,24 @@ export function InstanceWorkbench({ instance, api, onBack, onQueued }: InstanceW
   }, [id, previewWorkflow, workbenchApi]);
 
   const historyJobs = history?.jobs || [];
-  return <section className={styles.workbench} aria-label="受控实例工作台">
-    <header className={styles.workbenchHeader}><div><p className={styles.eyebrow}>受控工作台</p><h2>{instance.instance_label || instance.label || id}</h2><p className={styles.muted}>{gpuLabel(instance)} · {instance.state || '状态未知'} · 不暴露 Runtime 凭据</p></div>{onBack && <button type="button" className={styles.buttonSecondary} onClick={onBack}>返回实例</button>}</header>
+  return <section className={styles.workbench} aria-label="实例调试面板（高级）">
+    <header className={styles.workbenchHeader}><div><p className={styles.eyebrow}>实例调试面板（高级）</p><h2>{instance.instance_label || instance.label || id}</h2><p className={styles.muted}>{gpuLabel(instance)} · {readableState(instance.state) || '状态未知'}</p></div>{onBack && <button type="button" className={styles.buttonSecondary} onClick={onBack}>返回实例</button>}</header>
     {status && <p className={styles.status} role="status">{status}</p>}{error && <p className={styles.error} role="alert">{error}</p>}
     {readOnly && <p className={styles.readOnlyNotice}>此实例处于历史或未验证状态，工作台只读，不会发送真实操作。</p>}
     <div className={styles.healthLine}><span className={`${styles.stateBadge} ${data?.comfy?.verified ? styles.good : ''}`}>Comfy：{data?.comfy?.available ? (data.comfy.verified ? '已验证' : '可用但未验证') : '未确认'}</span><span className={styles.stateBadge}>允许动作：{data?.capabilities?.length || 0}</span></div>
     <div className={styles.tabRow} role="tablist" aria-label="工作台内容">
-      {([['parameters', '参数'], ['artifacts', '产物'], ['logs', '日志'], ['history', '历史日志']] as const).map(([key, label]) => <button type="button" role="tab" aria-selected={tab === key} className={styles.tabButton} key={key} onClick={() => setTab(key)}>{label}</button>)}
+      {([['parameters', '参数'], ['artifacts', '产物'], ['logs', '运行日志'], ['history', '历史日志']] as const).map(([key, label]) => <button type="button" role="tab" aria-selected={tab === key} className={styles.tabButton} key={key} onClick={() => setTab(key)}>{label}</button>)}
     </div>
-    {tab === 'history' ? <HistoryPanel jobs={historyJobs} loading={historyLoading} error={historyError} offline={history?.offline === true} /> : !data ? <div className={styles.empty}><strong>正在读取受审查工作台…</strong><span>实时工作台不可用时，仍可打开「历史日志」查看本地持久化记录。</span></div> : <>
+    {tab === 'history' ? <HistoryPanel jobs={historyJobs} loading={historyLoading} error={historyError} offline={history?.offline === true} /> : !data ? <div className={styles.empty}><strong>正在读取实例信息…</strong><span>实时工作台不可用时，仍可打开「历史日志」查看本地记录。</span></div> : <>
       {tab === 'parameters' && <div className={styles.workbenchPanel}>
-        <div className={styles.field}><label htmlFor="reviewed-workflow">受审查工作流</label><select id="reviewed-workflow" value={workflow} onChange={(event) => selectWorkflow(event.target.value)} disabled={Boolean(busy)}><option value="">请选择已审核工作流</option>{workflows.map((item) => <option key={workflowIdentity(item)} value={workflowIdentity(item)}>{item.workflow_key} · v{item.workflow_version}{item.mock ? ' · Mock' : ''}</option>)}</select></div>
+        <div className={styles.field}><label htmlFor="reviewed-workflow">已审核工作流</label><select id="reviewed-workflow" value={workflow} onChange={(event) => selectWorkflow(event.target.value)} disabled={Boolean(busy)}><option value="">请选择已审核工作流</option>{workflows.map((item) => <option key={workflowIdentity(item)} value={workflowIdentity(item)}>{item.workflow_key} · v{item.workflow_version}{item.mock ? ' · Mock' : ''}</option>)}</select></div>
         {selected?.description && <p className={styles.muted}>{selected.description}</p>}
-        <div className={styles.fieldList}>{parameters.map((parameter, index) => { const key = String(parameter.key || parameter.id || parameter.name || `parameter_${index + 1}`); const current = values[key] ?? parameter.default ?? ''; const editable = canSetParams && parameter.editable !== false; return <div className={styles.field} key={key}><label htmlFor={`workbench-param-${key}`}>{parameter.label || parameter.name || key}{editable ? ' · 受审查可编辑' : ' · 只读'}</label><input id={`workbench-param-${key}`} type={parameter.type === 'number' || parameter.type === 'integer' ? 'number' : 'text'} value={String(current)} disabled={!editable} min={parameter.min} max={parameter.max} step={parameter.step || (parameter.type === 'integer' ? 1 : 'any')} onChange={(event) => setValues((old) => ({ ...old, [key]: parameter.type === 'number' ? Number(event.target.value) : parameter.type === 'integer' ? Number.parseInt(event.target.value, 10) : event.target.value }))} />{parameter.description && <small>{parameter.description}</small>}</div>; })}</div>
-        {!parameters.length && <p className={styles.muted}>服务端当前只返回工作流 allowlist；没有可编辑参数。</p>}
-        <div className={styles.workbenchActions}><button type="button" className={styles.buttonSecondary} onClick={() => setPreviewWorkflow(selected || null)} disabled={!selected || Boolean(busy)}>读取受审查 Graph</button><button type="button" className={styles.buttonSecondary} onClick={saveParameters} disabled={!canSetParams || Boolean(busy)}>保存参数</button><button type="button" className={styles.button} onClick={queueWorkflow} disabled={!canQueue || Boolean(busy)}>{busy === 'queue_reviewed_workflow' ? '提交中…' : '提交到队列'}</button></div>
+        <div className={styles.fieldList}>{parameters.map((parameter, index) => { const key = String(parameter.key || parameter.id || parameter.name || `parameter_${index + 1}`); const current = values[key] ?? parameter.default ?? ''; const editable = canSetParams && parameter.editable !== false; return <div className={styles.field} key={key}><label htmlFor={`workbench-param-${key}`}>{parameter.label || parameter.name || key}{editable ? ' · 可编辑' : ' · 只读'}</label><input id={`workbench-param-${key}`} type={parameter.type === 'number' || parameter.type === 'integer' ? 'number' : 'text'} value={String(current)} disabled={!editable} min={parameter.min} max={parameter.max} step={parameter.step || (parameter.type === 'integer' ? 1 : 'any')} onChange={(event) => setValues((old) => ({ ...old, [key]: parameter.type === 'number' ? Number(event.target.value) : parameter.type === 'integer' ? Number.parseInt(event.target.value, 10) : event.target.value }))} />{parameter.description && <small>{parameter.description}</small>}</div>; })}</div>
+        {!parameters.length && <p className={styles.muted}>此工作流暂无可编辑参数。</p>}
+        <div className={styles.workbenchActions}><button type="button" className={styles.buttonSecondary} onClick={() => setPreviewWorkflow(selected || null)} disabled={!selected || Boolean(busy)}>查看节点结构</button><button type="button" className={styles.buttonSecondary} onClick={saveParameters} disabled={!canSetParams || Boolean(busy)}>保存参数</button><button type="button" className={styles.button} onClick={queueWorkflow} disabled={!canQueue || Boolean(busy)}>{busy === 'queue_reviewed_workflow' ? '提交中…' : '提交到队列'}</button></div>
       </div>}
-      {tab === 'artifacts' && <div className={styles.workbenchPanel}><div className={styles.artifactList}>{(data.artifacts || []).map((artifact, index) => { const src = safeAssetUrl(artifact.thumbnail_url); return <article className={styles.artifactItem} key={artifact.id || `${artifact.name}-${index}`}>{src ? <img className={styles.artifactThumb} src={src} alt="" /> : <div className={styles.artifactThumb} aria-hidden="true" />}<div><b>{artifact.name || artifact.filename || artifact.id || '未命名产物'}</b><small className={styles.muted}>{artifact.mime || '类型未确认'} · {artifact.status || '已记录'}</small></div></article>; })}</div>{!data.artifacts?.length && <div className={styles.empty}><strong>还没有产物</strong><span>产物来自服务端安全返回。</span></div>}</div>}
-      {tab === 'logs' && <div className={styles.workbenchPanel}><div className={styles.logList}>{(data.logs || []).map((item, index) => <article className={styles.logItem} key={typeof item === 'object' && item.id ? item.id : index}><time>{typeof item === 'object' ? item.created_at || '' : ''}</time><pre>{typeof item === 'string' ? item : item.message || JSON.stringify(item)}</pre></article>)}</div>{!data.logs?.length && <div className={styles.empty}><strong>暂无安全日志</strong><span>仅显示服务端 allowlist 返回的脱敏日志。</span></div>}</div>}
+      {tab === 'artifacts' && <div className={styles.workbenchPanel}><div className={styles.artifactList}>{(data.artifacts || []).map((artifact, index) => { const src = !artifact.mime?.startsWith('audio/') && safeAssetUrl(artifact.thumbnail_url); return <article className={styles.artifactItem} key={artifact.id || `${artifact.name}-${index}`}>{src ? <img className={styles.artifactThumb} src={src} alt="" /> : <div className={styles.artifactThumb} aria-hidden="true" />}<div><b>{artifact.name || artifact.filename || artifact.id || '未命名产物'}</b><small className={styles.muted}>{artifact.mime || '类型未确认'} · {artifact.status || '已记录'}</small></div></article>; })}</div>{!data.artifacts?.length && <div className={styles.empty}><strong>还没有产物</strong><span>产物来自服务端安全返回。</span></div>}</div>}
+      {tab === 'logs' && <div className={styles.workbenchPanel}><h3>运行日志（已隐藏敏感信息）</h3><div className={styles.logList}>{(data.logs || []).map((item, index) => <article className={styles.logItem} key={typeof item === 'object' && item.id ? item.id : index}><time>{typeof item === 'object' && item.created_at ? formatInstanceTime(item.created_at) : ''}</time><pre>{typeof item === 'string' ? localLog(item) : localLog(item.message || JSON.stringify(item), item.created_at)}</pre></article>)}</div>{!data.logs?.length && <div className={styles.empty}><strong>暂无运行日志</strong></div>}</div>}
     </>}
     {previewWorkflow && <WorkflowGraphPreview workflow={previewWorkflow} loadPreview={loadGraphPreview} onClose={() => setPreviewWorkflow(null)} />}
   </section>;
@@ -208,16 +211,16 @@ export function InstanceWorkbench({ instance, api, onBack, onQueued }: InstanceW
 
 function HistoryPanel({ jobs, loading, error, offline }: { jobs: InstanceHistoryJob[]; loading: boolean; error: string; offline: boolean }) {
   return <div className={styles.workbenchPanel} aria-label="历史日志">
-    <div className={styles.cardTop}><div><h3>历史日志</h3><p className={styles.muted}>{offline ? '本地持久化记录 · 不连接运行时，不执行远程操作。' : '实例历史记录'}</p></div><span className={styles.stateBadge}>{jobs.length} 个任务</span></div>
+    <div className={styles.cardTop}><div><h3>历史日志</h3><p className={styles.muted}>{offline ? '本地记录 · 不连接运行时，不执行远程操作。' : '实例历史记录'}</p></div><span className={styles.stateBadge}>{jobs.length} 个任务</span></div>
     {loading && <p className={styles.status} role="status">正在读取本地历史…</p>}
     {error && <p className={styles.error} role="alert">历史读取失败：{error}</p>}
     {!loading && !error && !jobs.length && <div className={styles.empty}><strong>暂无历史任务</strong><span>实时工作台失败不会影响此处的本地历史查询。</span></div>}
     <div className={styles.jobList}>{jobs.map((job) => <article className={styles.jobItem} key={job.id}>
       <div className={styles.cardTop}><div className={styles.minWidth}><b>{jobLabel(job)}</b><p className={styles.muted}>{job.job_id || job.id}{job.provider ? ` · ${job.provider}` : ''}</p></div><span className={`${styles.stateBadge} ${String(job.state).toLowerCase() === 'failed' ? styles.bad : ''}`}>{jobStateLabel(job.state)}</span></div>
-      {job.error && <p className={styles.error} role="alert">{job.error.code ? `[${job.error.code}] ` : ''}{job.error.message || '任务失败'}</p>}
+      {job.error && <p className={styles.error} role="alert">{job.error.code ? `[${job.error.code}] ` : ''}{localLog(job.error.message || '任务失败')}</p>}
       {!!jobTiming(job).length && <div className={styles.detailGrid}><strong>耗时</strong>{jobTiming(job).map(([name, label, value]) => <span key={name}>{label}：{value}</span>)}</div>}
-      {!!job.logs?.length && <div className={styles.logList}><h4>日志</h4>{job.logs.map((log, index) => <article className={styles.logItem} key={log.id || index}><time>{log.created_at || ''}</time><pre>{log.message || (log.state ? jobStateLabel(log.state) : '')}</pre></article>)}</div>}
-      {!!job.artifacts?.length && <div className={styles.artifactList}><h4>产物</h4>{job.artifacts.map((artifact, index) => { const src = safeAssetUrl(artifact.thumbnail_url); return <article className={styles.artifactItem} key={artifact.id || index}>{src ? <img className={styles.artifactThumb} src={src} alt="" /> : <div className={styles.artifactThumb} aria-hidden="true" />}<div><b>{artifact.name || artifact.filename || artifact.id || '未命名产物'}</b><small className={styles.muted}>{artifact.mime || '类型未确认'} · {artifact.status || '已记录'}</small></div></article>; })}</div>}
+      {!!job.logs?.length && <div className={styles.logList}><h4>日志</h4>{job.logs.map((log, index) => <article className={styles.logItem} key={log.id || index}><time>{log.created_at ? formatInstanceTime(log.created_at) : ''}</time><pre>{localLog(log.message || '', log.created_at) || (log.state ? jobStateLabel(log.state) : '')}</pre></article>)}</div>}
+      {!!job.artifacts?.length && <div className={styles.artifactList}><h4>产物</h4>{job.artifacts.map((artifact, index) => { const src = !artifact.mime?.startsWith('audio/') && safeAssetUrl(artifact.thumbnail_url); return <article className={styles.artifactItem} key={artifact.id || index}>{src ? <img className={styles.artifactThumb} src={src} alt="" /> : <div className={styles.artifactThumb} aria-hidden="true" />}<div><b>{artifact.name || artifact.filename || artifact.id || '未命名产物'}</b><small className={styles.muted}>{artifact.mime || '类型未确认'} · {artifact.status || '已记录'}</small></div></article>; })}</div>}
     </article>)}</div>
   </div>;
 }

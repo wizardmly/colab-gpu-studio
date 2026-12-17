@@ -2,9 +2,11 @@ import uuid
 from dataclasses import dataclass
 
 from app.db import Store
+from app.gpu import ccu
 from app.gpu.compute import GpuConfig, MockColabProvider, MockGPUExecutor
 from app.gpu.repository import Repository
-from app.gpu.scheduler import Scheduler
+from app.gpu.scheduler import ACTIVE_STATES, Scheduler
+from sqlalchemy import event
 
 
 def MemoryStore():
@@ -71,6 +73,42 @@ def test_cancel_running_job_always_deletes_runtime():
     scheduler.cancel("u1", job["id"])
     assert drive(scheduler, job["id"])["state"] == "cancelled"
     assert provider.deleted
+
+
+def test_compute_hot_paths_query_only_active_jobs(monkeypatch):
+    repo = MemoryStore()
+    active = {
+        repo.create("jobs", "owner", {"state": state, "account_id": "a", "budget_reserved": 1})["id"]
+        for state in ACTIVE_STATES
+    }
+    repo.create("jobs", "owner", {"state": "failed", "account_id": "a", "budget_reserved": 100})
+    repo.create("jobs", "other", {"state": "running", "account_id": "a", "budget_reserved": 100})
+    scheduler = Scheduler(repo)
+    plans = []
+    scans = []
+    cancelled = []
+    list_records = repo.list
+
+    def check_job_scan(kind, *args, **kwargs):
+        if kind == "jobs":
+            assert kwargs["states"] == ACTIVE_STATES
+            assert kwargs["include_snapshot"] is False
+            scans.append(args)
+        return list_records(kind, *args, **kwargs)
+
+    def explain(conn, cursor, sql, params, *_):
+        if sql.startswith("SELECT") and "FROM gpu_jobs" in sql:
+            plans.append([row[-1] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)])
+
+    monkeypatch.setattr(repo, "list", check_job_scan)
+    monkeypatch.setattr(scheduler, "cancel", lambda owner, job_id: cancelled.append((owner, job_id)))
+    event.listen(repo.store.engine, "before_cursor_execute", explain)
+    assert ccu.active_job_count(repo, "owner", "a") == len(active) + 1
+    assert scheduler._usage_totals("owner") == (len(active), len(active))
+    assert scheduler.stop("owner")["cancelled"] == len(active)
+    assert set(cancelled) == {("owner", job_id) for job_id in active}
+    assert scans == [(), ("owner",), ("owner",)]
+    assert any("ix_gpu_jobs_state" in step for step in plans[0]), plans[0]
 
 
 def test_failure_uses_finally_cleanup_and_never_completed():
@@ -299,6 +337,9 @@ def test_real_sqlite_unknown_create_is_inspected_and_deleted(tmp_path):
     assert result["state"] == "failed"
     assert provider.inspect_calls >= 1 and provider.delete_calls >= 1
     assert lease["state"] == "deleted"
+    assert lease["remote_deleted"] is True and lease["remote_deleted_at"] == lease["last_seen"]
+    assert lease["remote_delete_source"] == "cleanup_provider_confirmation"
+    assert repo.get("instances", result["instance_id"])["state"] == "deleted"
 
 
 def test_real_sqlite_orphan_watchdog_only_cleans_expired_owned_lease(tmp_path):
@@ -454,3 +495,33 @@ def test_real_sqlite_completed_without_outputs_is_failure_and_cleaned(tmp_path):
     result = drive(scheduler, job["id"])
     assert result["state"] == "failed" and result["error_code"] == "gpu_empty_outputs"
     assert provider.deleted
+
+def test_claim_and_watchdog_only_query_active_or_lease_owned_jobs(monkeypatch):
+    from app.gpu.scheduler import ACTIVE_STATES
+
+    repo = MemoryStore()
+    active = make_job(repo, job_id="active")
+    done = make_job(repo, job_id="done")
+    repo.update("jobs", done["id"], {"state": "completed"})
+    for index in range(4):
+        repo.create("leases", "u1", {"state": "idle", "owner_job_id": done["id"],
+                                     "idle_deadline_at": 1100, "deadline_epoch": 1200})
+    scheduler = Scheduler(repo, clock=lambda: 1000)
+    calls = []
+    original = repo.list
+
+    def checked(kind, *args, **kwargs):
+        if kind == "jobs":
+            assert kwargs["include_snapshot"] is False
+            assert kwargs.get("states") == ACTIVE_STATES or kwargs.get("job_ids") == {"done"}
+            calls.append(kwargs)
+        return original(kind, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "list", checked)
+    service_calls = []
+    monkeypatch.setattr(scheduler, "_service_instances", lambda: service_calls.append(1) or [])
+    claimed, token = scheduler._claim_next_job()
+    assert claimed["snapshot"] == active["snapshot"] and claimed["id"] == active["id"]
+    scheduler._release_claim(claimed["id"], token)
+    assert scheduler.watchdog()["recovered"] == 0
+    assert len(calls) == 3 and len(service_calls) == 1

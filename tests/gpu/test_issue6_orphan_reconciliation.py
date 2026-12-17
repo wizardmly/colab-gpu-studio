@@ -1,6 +1,7 @@
 """Issue #6 regressions: safely converge historical orphan instances."""
 
 import pytest
+from app.common import APIError
 from app.db import Store
 from app.gpu.compute import GpuConfig
 from app.gpu.instances import BudgetError
@@ -117,6 +118,23 @@ def orphan(tmp_path):
 def reservation(scheduler):
     with scheduler.db_store.Session() as session:
         return scheduler.instances._budget_totals(session, "owner", "account")
+
+
+@pytest.mark.parametrize("state", ["releasing", "cleanup_pending"])
+def test_delete_protects_successor_until_watchdog_reconciles_shared_lease(orphan, state):
+    repo, scheduler, _ = orphan
+    repo.update("instances", "previous-instance", {"state": state}, "owner")
+    repo.set_job_archived("next-job", "owner", True)
+    assert repo.protected_archived_jobs("owner", repo.list("jobs", "owner")) == {"next-job"}
+    with pytest.raises(APIError) as rejected:
+        repo.delete_jobs("owner", ["next-job"])
+    assert rejected.value.status == 409 and rejected.value.code == "JOB_ACTIVE"
+    assert "next-job" in rejected.value.message
+    assert reservation(scheduler) == (8, 8)
+    assert scheduler.watchdog()["recovered"] == 1
+    assert repo.get("instances", "previous-instance")["state"] == "deleted"
+    assert repo.delete_jobs("owner", ["next-job"]) == []
+    assert repo.get("jobs", "next-job") is None and reservation(scheduler) == (0, 0)
 
 
 @pytest.mark.parametrize("state", ["releasing", "cleanup_pending"])

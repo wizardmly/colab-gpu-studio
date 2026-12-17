@@ -1,4 +1,5 @@
 """Batch and lease HTTP boundary; admission stays injected by application assembly."""
+import json
 import os
 
 from fastapi import APIRouter, Depends, Request
@@ -17,7 +18,7 @@ def build_batch_router(JobInput, admit_job, public_job):
         model_config = ConfigDict(extra="forbid")
         jobs: list[JobInput] = Field(min_length=1, max_length=100)
         mode: str = "save"
-        idle_seconds: int = Field(default=120, ge=0, le=300)
+        idle_seconds: int = Field(default=900, ge=0, le=1800)
 
 
     @router.post("/batches", status_code=202)
@@ -43,20 +44,28 @@ def build_batch_router(JobInput, admit_job, public_job):
             lifecycle = next(iter(explicit_lifecycles))
         else:
             lifecycle = body.mode
-        if any(policy["lifecycle"] != lifecycle for policy in normalized if "lifecycle" in policy):
-            # The comparison is intentionally only meaningful for explicitly
-            # supplied child policies; omitted lifecycle fields inherit mode.
-            explicit_values = {
-                policy["lifecycle"]
-                for policy, job in zip(normalized, body.jobs)
-                if "lifecycle" in job.execution_policy.model_fields_set
-            }
-            if explicit_values and explicit_values != {lifecycle}:
-                raise APIError("POLICY_INVALID", "同一批次的生命周期策略必须一致")
         account_ids = {policy.get("account_id") for policy in normalized}
         instance_ids = {policy.get("instance_id") for policy in normalized}
-        if len(account_ids) > 1 or len(instance_ids) > 1:
-            raise APIError("POLICY_INVALID", "同一批次必须使用一致的账号与实例")
+        queue_modes = {policy.get("queue_mode") for policy in normalized if "queue_mode" in policy}
+        gpu_selections = {policy.get("gpu_selection", "workflow") for policy in normalized}
+        requested_specs = {
+            json.dumps(policy.get("requested_spec"), sort_keys=True, separators=(",", ":"))
+            for policy in normalized
+        }
+        failure_retries = {
+            (policy.get("failure_retry"), policy.get("failure_retry_max"))
+            for policy in normalized
+            if "failure_retry" in policy or "failure_retry_max" in policy
+        }
+        if (
+            len(account_ids) > 1
+            or len(instance_ids) > 1
+            or len(queue_modes) > 1
+            or len(gpu_selections) > 1
+            or len(requested_specs) > 1
+            or len(failure_retries) > 1
+        ):
+            raise APIError("POLICY_INVALID", "同一批次必须使用一致的账号、实例、GPU 与重试/排队策略")
         if lifecycle in {"smart", "retain"}:
             retain_minutes = {policy["retain_idle_minutes"] for policy in normalized}
             if len(retain_minutes) > 1:
@@ -106,9 +115,14 @@ def build_batch_router(JobInput, admit_job, public_job):
         repo=Repository(st)
         batch=own(repo,'batches',batch_id,user)
         jobs=[j for j in repo.list('jobs',user['id']) if j.get('batch_id')==batch_id]
+        if not jobs:
+            state = batch.get("state")
+            if state not in {"completed", "failed", "cancelled", "partial"}:
+                state = "cleared"
+            return ok({**batch, "state": state, "jobs": []}, request)
         counts={state:sum(j['state']==state for j in jobs) for state in ('completed','failed','cancelled')}
         finished=sum(counts.values())
-        if jobs and finished==len(jobs):
+        if finished==len(jobs):
             state='completed' if counts['completed']==len(jobs) else 'cancelled' if counts['cancelled']==len(jobs) else 'failed' if counts['failed']==len(jobs) else 'partial'
         else:
             state='running' if any(j['state']!='queued' for j in jobs) else 'queued'

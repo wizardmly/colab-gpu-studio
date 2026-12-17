@@ -135,6 +135,8 @@ test('stage timings keep fractional seconds and separate a finished task from pu
   const rows = timingRows({ timings: { sampling: 224.4, restore_weights: 122.4, comfy_start: 29.1 } });
   assert.deepEqual(rows.map((row) => row.key), ['restore_weights', 'comfy_start', 'sampling']);
   assert.equal(rows[0].value, '2分2.4秒');
-  assert.match(taskStatusNote({ state: 'completed', workflow_smoke: false }), /不表示工作流已经发布/);
-  assert.match(taskStatusNote({ state: 'completed', workflow_smoke: true }), /冒烟/);
+  assert.equal(taskStatusNote({ state: 'completed', workflow_smoke: false }), '');
+  assert.equal(taskStatusNote({ state: 'running' }), '');
+  assert.match(taskStatusNote({ state: 'completed', workflow_smoke: true }), /首次试跑验证.*发布/);
+  assert.match(taskStatusNote({ state: 'running', workflow_smoke: true }), /管理员试跑/);
 });

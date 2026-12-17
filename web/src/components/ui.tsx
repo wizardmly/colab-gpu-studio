@@ -1,6 +1,21 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Info } from 'lucide-react';
 import styles from '../gpu.module.css';
+
+export function useDialogDismiss(open: boolean, busy: boolean, dismiss: () => void) {
+  useEffect(() => {
+    if (!open || busy) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !event.defaultPrevented) dismiss();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, busy, dismiss]);
+
+  return (event: MouseEvent<HTMLDivElement>) => {
+    if (!busy && event.target === event.currentTarget) dismiss();
+  };
+}
 
 /** 卡片：左上线性图标 + 标题，右侧可放徽标或按钮。 */
 export function Card({ icon, title, aside, children, className }: {

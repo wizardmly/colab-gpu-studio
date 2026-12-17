@@ -251,8 +251,49 @@ def test_disconnect_clears_local_tokens_when_remote_revoke_fails(monkeypatch):
         return httpx.Response(503, text="upstream body must not escape")
 
     service = GoogleService(repo, "owner-1", client=httpx.Client(transport=httpx.MockTransport(handler)))
-    assert service.disconnect("drive") is True
+    assert service.disconnect("drive") == {
+        "had_credential": True, "remote_confirmed": False, "disconnect_status": "remote_unconfirmed",
+    }
     row = repo.rows["credentials"][0]
     assert row["encrypted_access_token"] is None and row["encrypted_refresh_token"] is None
     assert row["disconnect_status"] == "remote_unconfirmed"
     assert service.status()["drive"]["connected"] is False
+
+
+def test_google_client_is_lazy_closes_once_and_leaves_injected_client_open(monkeypatch):
+    from unittest.mock import Mock
+
+    factory = Mock()
+    monkeypatch.setattr(httpx, "Client", factory)
+    with GoogleService(MemoryRepository(), "owner") as service:
+        service.status()
+        factory.assert_not_called()
+        assert service.client is service.client
+        factory.assert_called_once()
+    service.close()
+    factory.return_value.close.assert_called_once()
+    external = Mock()
+    with GoogleService(MemoryRepository(), "owner", client=external) as service:
+        assert service.client is external
+    external.close.assert_not_called()
+
+
+def test_oauth_admission_timeout_preserves_state_for_retry(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    from app.common import APIError
+
+    configured(monkeypatch)
+    repo = Repository(Store(f"sqlite:///{tmp_path / 'busy.db'}"))
+    service = GoogleService(repo, "owner")
+    state = service.start("drive")["state"]
+    with monkeypatch.context() as patch:
+        patch.setattr(repo.store, "admission_lock", lambda timeout: nullcontext(False) if timeout == 2.0 else pytest.fail())
+        with pytest.raises(APIError) as exc:
+            service.callback("code", state)
+        assert exc.value.status == 503 and exc.value.retryable
+    with repo.store.dispatch_lock() as held:
+        assert held
+        assert service._take_state(state)["owner_id"] == "owner"
+    with pytest.raises(GoogleOAuthError):
+        service._take_state(state)

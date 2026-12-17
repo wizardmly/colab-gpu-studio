@@ -19,18 +19,27 @@ from fastapi import APIRouter, Depends, Request
 
 from .common import APIError, admin, current_user, get_store, ok, own
 from .compute_routes import _require_account
+from .gpu import managed
 from .gpu.colab import GoogleColabProvider
+from .gpu.comfy_importer import (
+    ComfyImportError,
+    analyze_comfy_api_graph,
+    build_comfy_bundle,
+    resolve_hf_weight,
+    validate_custom_node_entries,
+)
 from .gpu.compute import GpuConfig
 from .gpu.google import GoogleService
 from .gpu.inputs import resolve_input_images
 from .gpu.manifest import bind_parameters, digest, resolve_parameters, validate_manifest
-from .gpu.prep import create_prep_job, prep_idempotency_key
+from .gpu.prep import create_prep_job, prep_idempotency_key, prep_jobs_for
 from .gpu.rates import estimate as estimate_units
 from .gpu.rates import mode_param
+from .gpu.registry import Registry
 from .gpu.repository import Repository
-from .gpu.runtime_worker import REVIEWED_CUSTOM_NODES, _reviewed_custom_nodes, _validate_weights
-from .gpu.scheduler import Scheduler
-from .storage import read_asset
+from .gpu.runtime_worker import REVIEWED_CUSTOM_NODES, _validate_weights
+from .gpu.scheduler import ACTIVE_STATES, Scheduler
+from .storage import open_asset_file
 
 router = APIRouter(prefix="/api/gpu")
 
@@ -148,9 +157,9 @@ def _review_manifest(row: dict) -> tuple[dict, list[str], str, list[dict]]:
         raise APIError("REVIEW_INVALID", "manifest.dependencies缺失")
     commit = _fixed_commit(dependencies.get("comfyui_commit"), "dependencies.comfyui_commit")
     try:
-        custom_nodes = _reviewed_custom_nodes(dependencies.get("custom_nodes"))
+        custom_nodes = validate_custom_node_entries(dependencies.get("custom_nodes"))
     except Exception as exc:
-        raise APIError("REVIEW_INVALID", "custom_nodes 只允许已审核并锁定提交的仓库") from exc
+        raise APIError("REVIEW_INVALID", f"custom_nodes 只允许锁定 40 位提交的 GitHub 仓库：{exc}") from exc
     weights = dependencies.get("weight_files")
     try:
         checked = _validate_weights({"weight_files": weights})
@@ -183,6 +192,10 @@ def _review_manifest(row: dict) -> tuple[dict, list[str], str, list[dict]]:
 def _reviewed_snapshot(row: dict) -> dict:
     manifest, allowlist, commit, weights = _review_manifest(row)
     snapshot_manifest = copy.deepcopy(manifest)
+    reviewed_nodes = [
+        {**node, "reviewed": True}
+        for node in validate_custom_node_entries(manifest["dependencies"].get("custom_nodes"))
+    ]
     # These top-level fields are the adapter contract.  Keep both commit names
     # during the transition so runtime_worker and older Comfy adapters agree.
     snapshot_manifest.update(
@@ -192,7 +205,7 @@ def _reviewed_snapshot(row: dict) -> dict:
             "node_allowlist": allowlist,
             "comfyui_commit": commit,
             "comfy_commit": commit,
-            "custom_nodes": list(manifest["dependencies"].get("custom_nodes") or []),
+            "custom_nodes": reviewed_nodes,
             "weight_files": weights,
         }
     )
@@ -260,7 +273,7 @@ def _eligible_spec(specs, requested_key):
         key = spec.get("key")
         if not isinstance(key, Mapping) or key.get("variant") not in {"GPU", "VARIANT_GPU"}:
             continue
-        if dict(key) == dict(requested_key):
+        if requested_key is None or dict(key) == dict(requested_key):
             return copy.deepcopy(dict(spec))
     raise APIError("GPU_UNAVAILABLE", "请求的GPU规格不是当前账户实际可用规格")
 
@@ -270,9 +283,16 @@ def _budget_check(st, owner: str, cfg: GpuConfig, units: float) -> None:
         raise APIError("RATE_UNKNOWN", "真实GPU费率或预算无效")
     if units > cfg.max_job_units:
         raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过单任务上限")
-    daily, monthly = Scheduler(st, config=cfg)._usage_totals(owner)
+    from .users import is_registered_user
+
+    scheduler = Scheduler(st, config=cfg)
+    daily, monthly = scheduler._usage_totals(owner)
     if daily + units > cfg.daily_units or monthly + units > cfg.monthly_units:
         raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过账户日/月上限")
+    if is_registered_user(st, owner):
+        global_daily, global_monthly = scheduler._usage_totals(None)
+        if global_daily + units > cfg.daily_units or global_monthly + units > cfg.monthly_units:
+            raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过全站日/月上限")
 
 
 def _runtime_cap(row: Mapping, cfg: GpuConfig) -> int:
@@ -501,9 +521,7 @@ def _job_matches_smoke(job: Mapping, workflow_id: str, row: Mapping, model: Mapp
 
 
 def _reusable_smoke_job(repo: Repository, owner: str, workflow_id: str, row: Mapping, model: Mapping, signature: str):
-    for job in repo.list("jobs", owner):
-        if job.get("state") not in {"queued", "running", "completed"}:
-            continue
+    for job in repo.list("jobs", owner, states=ACTIVE_STATES | {"completed"}):
         if job.get("smoke_accepted") is True:
             continue
         if _job_matches_smoke(job, workflow_id, row, model, signature):
@@ -573,13 +591,17 @@ def review_workflow(
     model = _model(repo, user["id"], row.get("model_id"))
     _reviewed_model(model)
     manifest, allowlist, commit, weights = _review_manifest(row)
+    reviewed_nodes = [
+        {**node, "reviewed": True}
+        for node in validate_custom_node_entries(manifest["dependencies"].get("custom_nodes"))
+    ]
     reviewed_manifest = copy.deepcopy(manifest)
     reviewed_manifest.update(
         {
             "node_allowlist": allowlist,
             "comfyui_commit": commit,
             "comfy_commit": commit,
-            "custom_nodes": list(manifest["dependencies"].get("custom_nodes") or []),
+            "custom_nodes": reviewed_nodes,
             "weight_files": weights,
         }
     )
@@ -624,7 +646,14 @@ def real_smoke(
     ):
         raise APIError("VALIDATION_ERROR", "asset_ids格式无效")
     requested_key = _spec_key(body.get("spec"))
-    if requested_key is None:
+    gpu_selection = body.get("gpu_selection")
+    if gpu_selection not in (None, "workflow", "auto"):
+        raise APIError("VALIDATION_ERROR", "GPU 配置只能选择 workflow 或 auto")
+    if gpu_selection == "auto" and body.get("spec") is not None:
+        raise APIError("VALIDATION_ERROR", "自动选择 GPU 时请省略指定规格")
+    if body.get("spec") is not None and requested_key is None:
+        raise APIError("GPU_SPEC_REQUIRED", "必须提供来自当前账户的spec.key")
+    if requested_key is None and gpu_selection is None:
         raise APIError("GPU_SPEC_REQUIRED", "必须提供来自当前账户的spec.key")
     key = _idempotency_key(request)
     account_id = body.get("account_id")
@@ -633,6 +662,10 @@ def real_smoke(
     repo = Repository(st)
     _require_account(repo, user["id"], account_id)
     row = own(repo, "workflows", workflow_id, user)
+    if gpu_selection == "workflow" and requested_key is None:
+        requested_key = _spec_key({"key": (row.get("manifest") or {}).get("compute_spec")})
+        if requested_key is None:
+            raise APIError("GPU_SPEC_REQUIRED", "工作流没有声明 GPU 配置，请选择自动选择 GPU")
     if row.get("state") not in {"draft", "validated"}:
         raise APIError("WORKFLOW_REVIEW_INVALID", "真实冒烟只能用于未发布的draft或validated工作流")
     model = _model(repo, user["id"], row.get("model_id"))
@@ -646,7 +679,7 @@ def real_smoke(
         raise APIError("WORKFLOW_INVALID", str(exc)[:300]) from exc
     project = own(st, "projects", body["project_id"], user)
     bind_params, input_files = resolve_input_images(
-        lambda aid: own(st, "assets", aid, user), project["id"], row["manifest"], params
+        lambda aid: own(st, "assets", aid, user), project["id"], row["manifest"], params, repo
     )
     try:
         bound = bind_parameters(row["manifest"], row["api_graph"], bind_params)
@@ -667,13 +700,14 @@ def real_smoke(
         "params": copy.deepcopy(body.get("params", {})),
         "asset_ids": copy.deepcopy(asset_ids),
         "loras": copy.deepcopy(body.get("loras") or []),
-        "spec": copy.deepcopy(body["spec"]),
+        "spec": copy.deepcopy(body.get("spec")),
         "execution_policy": {
             "provider": "colab",
             "account_id": account_id,
             "shutdown_after_job": True,
             "max_runtime_minutes": runtime,
             "idle_grace_minutes": 0,
+            **({"gpu_selection": gpu_selection} if gpu_selection is not None else {}),
         },
     }
     previous = next(
@@ -697,12 +731,11 @@ def real_smoke(
         raise APIError("REAL_GPU_DISABLED", "GPU_REAL_ENABLED尚未启用")
     if cfg.unit_rate is None or cfg.unit_rate <= 0:
         raise APIError("RATE_UNKNOWN", "必须先配置真实GPU每分钟估算费率")
-    google = GoogleService(repo, user["id"], account_id=account_id)
-    if not google.status().get("colab", {}).get("connected"):
-        raise APIError("GOOGLE_NOT_CONNECTED", "请先完成个人Colab OAuth授权")
-    chosen_spec = _eligible_spec(
-        GoogleColabProvider(repo, user["id"], account_id=account_id).list_specs(), requested_key
-    )
+    with managed(GoogleService(repo, user["id"], account_id=account_id)) as google:
+        if not google.status().get("colab", {}).get("connected"):
+            raise APIError("GOOGLE_NOT_CONNECTED", "请先完成个人Colab OAuth授权")
+    with GoogleColabProvider(repo, user["id"], account_id=account_id) as provider:
+        chosen_spec = _eligible_spec(provider.list_specs(), requested_key)
     # 大模型要先下载权重；声明值仍受服务端全局上限约束。冒烟上限与步骤标签、任务记录使用同一个数。
     estimated = runtime * cfg.unit_rate  # budget worst case
     picked = mode_param(row["manifest"])
@@ -730,8 +763,8 @@ def real_smoke(
     loras = body.get("loras") or []
     if loras:
         # Smoke runs may only use the curated (pinned, SFW) list, never owner-uploaded files.
+        from .admission import _apply_loras
         from .gpu import loras as lora_registry
-        from .main import _apply_loras
 
         curated_ids = {c["id"] for c in lora_registry.CURATED if row["workflow_key"] in c["workflows"]}
         if not isinstance(loras, list) or len(loras) > 3 or any(
@@ -808,12 +841,249 @@ def _prepare_account_ids(repo, owner_id, requested_account_id):
         raise APIError("ACCOUNT_INVALID", "account_id必须为非空字符串", 422)
     account_id = account_id.strip()
     _require_account(repo, owner_id, account_id)
-    if not GoogleService(repo, owner_id, account_id=account_id).status().get("colab", {}).get("connected"):
-        raise APIError("GOOGLE_NOT_CONNECTED", "所选账号尚未完成Colab OAuth授权")
+    with managed(GoogleService(repo, owner_id, account_id=account_id)) as google:
+        if not google.status().get("colab", {}).get("connected"):
+            raise APIError("GOOGLE_NOT_CONNECTED", "所选账号尚未完成Colab OAuth授权")
     drive_account_id = accounts.resolve_drive_account_id(account_id)
-    if not GoogleService(repo, owner_id, account_id=drive_account_id).status().get("drive", {}).get("connected"):
-        raise APIError("DRIVE_NOT_CONNECTED", "所选存储账号尚未完成Drive OAuth授权")
+    with managed(GoogleService(repo, owner_id, account_id=drive_account_id)) as google:
+        if not google.status().get("drive", {}).get("connected"):
+            raise APIError("DRIVE_NOT_CONNECTED", "所选存储账号尚未完成Drive OAuth授权")
     return account_id, drive_account_id
+
+
+@router.post("/workflows/analyze-comfy")
+def analyze_comfy_workflow(body: dict, request: Request, user=Depends(current_user)):  # noqa: B008
+    """Parse a standard ComfyUI API JSON into suggested weights, parameters, and metadata."""
+    _admin(user)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体必须是对象")
+    raw = body.get("raw_json", body.get("api_graph", body))
+    try:
+        result = analyze_comfy_api_graph(raw)
+    except ComfyImportError as exc:
+        raise APIError("COMFY_JSON_INVALID", str(exc), 422) from exc
+    return ok(result, request)
+
+
+@router.post("/workflows/resolve-hf-weight")
+def resolve_huggingface_weight(body: dict, request: Request, user=Depends(current_user)):  # noqa: B008
+    """Resolve exact 40-char commit, 64-char sha256, size, and license from a Hugging Face file URL."""
+    import os
+
+    _admin(user)
+    if os.getenv("STUDIO_OFFLINE_TEST") == "1":
+        raise APIError("OFFLINE_MODE", "离线测试模式不允许联网解析 Hugging Face 元数据", 409)
+    if not isinstance(body, dict):
+        raise APIError("VALIDATION_ERROR", "请求体必须是对象")
+    try:
+        resolved = resolve_hf_weight(
+            str(body.get("url") or body.get("repo_id") or ""),
+            filename=body.get("filename"),
+            revision=body.get("revision"),
+        )
+    except ComfyImportError as exc:
+        raise APIError("HF_RESOLVE_FAILED", str(exc), 422) from exc
+    return ok(resolved, request)
+
+
+@router.post("/workflows/import-comfy", status_code=201)
+def import_comfy_workflow(
+    body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)
+):  # noqa: B008
+    """One-click import of a standard ComfyUI API workflow: auto-register model, build bundle, validate."""
+    _admin(user)
+    try:
+        model_spec, bundle = build_comfy_bundle(body)
+    except ComfyImportError as exc:
+        raise APIError("WORKFLOW_IMPORT_INVALID", str(exc), 422) from exc
+
+    repo = Repository(st)
+    registry = Registry(repo)
+    registry.bootstrap(user["id"])
+
+    existing_model = next(
+        (m for m in registry.models(user["id"]) if m.get("model_id") == model_spec["model_id"]),
+        None,
+    )
+    if existing_model is None:
+        model_row = repo.create(
+            "models",
+            user["id"],
+            {
+                **model_spec,
+                "enabled": False,
+                "is_mock": False,
+                "disabled_reason": "用户导入的新模型，请在工作流列表点「一键启用」完成许可确认与真机冒烟。",
+            },
+        )
+    else:
+        model_row = existing_model
+
+    try:
+        imported = registry.import_workflow(user["id"], bundle)
+        validated = registry.validate(user["id"], imported["id"])
+    except ValueError as exc:
+        raise APIError("WORKFLOW_IMPORT_CONFLICT", str(exc), 409) from exc
+
+    return ok({"workflow": validated, "model": model_row}, request, 201)
+
+
+@router.get("/workflows/{workflow_id}/cache-status")
+def workflow_cache_status(
+    workflow_id: str,
+    request: Request,
+    account_id: str | None = None,
+    user=Depends(current_user),
+    st=Depends(get_store),
+):  # noqa: B008
+    """Inspect Drive model/env cache coverage and latest CPU prep status for a workflow."""
+    import os
+
+    from .gpu.accounts import AccountService
+    from .gpu.drive import DriveError, DriveStorage
+    from .users import accessible_accounts, catalog_owner_for_user, credential_owner_for_account
+
+    repo = Repository(st)
+    catalog_owner = catalog_owner_for_user(repo, user["id"])
+    row = repo.get("workflows", workflow_id, catalog_owner)
+    if not row or (user.get("role") != "admin" and row.get("state") != "published"):
+        raise APIError("NOT_FOUND", "工作流不存在或尚未发布", 404)
+    is_admin_user = user.get("role") == "admin"
+    manifest = row.get("manifest") or {}
+    weights = [
+        w for w in (manifest.get("weight_files") or (manifest.get("dependencies") or {}).get("weight_files") or [])
+        if isinstance(w, dict) and not w.get("lora")
+    ]
+    total_bytes = sum(int(w.get("size") or 0) for w in weights)
+    commit = manifest.get("comfy_commit") or manifest.get("comfyui_commit") or (manifest.get("dependencies") or {}).get("comfyui_commit")
+    snapshot = {"manifest": manifest, "weight_files": weights, "comfyui_commit": commit}
+
+    def _latest_prep(drive_acct: str | None):
+        preps = prep_jobs_for(repo, user["id"], snapshot, drive_account_id=drive_acct)
+        if not preps:
+            return None
+        preps.sort(key=lambda j: str(j.get("updated_at") or j.get("created_at") or ""), reverse=True)
+        top = preps[0]
+        return {
+            "id": top.get("id"),
+            "state": top.get("state"),
+            "stage": top.get("stage"),
+            "error_code": top.get("error_code"),
+            "error_message": top.get("error_message"),
+            "created_at": top.get("created_at"),
+            "updated_at": top.get("updated_at"),
+        }
+
+    cfg = GpuConfig.from_env()
+    if os.getenv("STUDIO_OFFLINE_TEST") == "1" or not cfg.real_enabled or not weights:
+        return ok(
+            {
+                "workflow_id": row["id"],
+                "workflow_key": row["workflow_key"],
+                "workflow_version": row["workflow_version"],
+                "available": False,
+                "reason": "该工作流无需外部模型缓存" if not weights else "真实 GPU / Drive 缓存未启用",
+                "can_prepare": False,
+                "cached_count": 0,
+                "total_count": len(weights),
+                "cached_bytes": 0,
+                "total_bytes": total_bytes,
+                "all_cached": False,
+                "env_cached": False,
+                "env_portable": False,
+                "items": [],
+                "latest_prep": _latest_prep(None),
+            },
+            request,
+        )
+
+    resolved_account = account_id.strip() if isinstance(account_id, str) and account_id.strip() else None
+    if resolved_account is None:
+        if is_admin_user:
+            connected = [
+                a for a in AccountService(repo, user["id"]).list()
+                if a.get("enabled", True) and a.get("authorization", {}).get("drive", {}).get("connected")
+            ]
+        else:
+            connected = [
+                a for a in AccountService.list_for_member(repo, user["id"])
+                if a.get("enabled", True) and a.get("authorization", {}).get("drive", {}).get("connected")
+            ]
+        if connected:
+            resolved_account = connected[0]["account_id"]
+    elif not is_admin_user:
+        allowed_ids = {str(a.get("account_id") or a.get("id")) for a in accessible_accounts(repo, user["id"])}
+        if resolved_account not in allowed_ids:
+            raise APIError("ACCOUNT_NOT_FOUND", "指定的Google账号不存在或未分配给当前用户", 404)
+    acct_owner = credential_owner_for_account(repo, user["id"], resolved_account) or user["id"]
+    drive_account_id = AccountService(repo, acct_owner).resolve_drive_account_id(resolved_account) if resolved_account else None
+    cred_owner = credential_owner_for_account(repo, user["id"], drive_account_id, drive=True) or acct_owner
+    latest = _latest_prep(drive_account_id)
+    with managed(GoogleService(repo, cred_owner, account_id=drive_account_id)) as google:
+        drive_connected = drive_account_id and google.status().get("drive", {}).get("connected")
+    if not drive_connected:
+        return ok(
+            {
+                "workflow_id": row["id"],
+                "workflow_key": row["workflow_key"],
+                "workflow_version": row["workflow_version"],
+                "available": False,
+                "reason": "尚未连接可用的 Google Drive 账号",
+                "can_prepare": False,
+                "drive_account_id": drive_account_id if is_admin_user else None,
+                "cached_count": 0,
+                "total_count": len(weights),
+                "cached_bytes": 0,
+                "total_bytes": total_bytes,
+                "all_cached": False,
+                "env_cached": False,
+                "env_portable": False,
+                "items": [],
+                "latest_prep": latest,
+            },
+            request,
+        )
+    try:
+        with managed(DriveStorage({"id": f"cache-inspect:{workflow_id}", "owner_id": user["id"]}, repo, account_id=drive_account_id)) as storage:
+            report = storage.inspect_model_cache(weights, comfy_commit=commit)
+        if not is_admin_user:
+            report["drive_account_id"] = None
+            report["items"] = [{k: v for k, v in item.items() if k != "drive_file_id"} for item in report["items"]]
+    except DriveError as exc:
+        return ok(
+            {
+                "workflow_id": row["id"],
+                "workflow_key": row["workflow_key"],
+                "workflow_version": row["workflow_version"],
+                "available": False,
+                "reason": str(exc),
+                "can_prepare": bool(row.get("review_approved")) and is_admin_user,
+                "drive_account_id": drive_account_id if is_admin_user else None,
+                "cached_count": 0,
+                "total_count": len(weights),
+                "cached_bytes": 0,
+                "total_bytes": total_bytes,
+                "all_cached": False,
+                "env_cached": False,
+                "env_portable": False,
+                "items": [],
+                "latest_prep": latest,
+            },
+            request,
+        )
+    return ok(
+        {
+            "workflow_id": row["id"],
+            "workflow_key": row["workflow_key"],
+            "workflow_version": row["workflow_version"],
+            "available": True,
+            "reason": None,
+            "can_prepare": bool(row.get("review_approved")) and is_admin_user,
+            "latest_prep": latest,
+            **report,
+        },
+        request,
+    )
 
 
 @router.post("/workflows/{workflow_id}/prepare")
@@ -859,6 +1129,9 @@ def prepare_loras(body: dict, request: Request, user=Depends(current_user), st=D
     _admin(user)
     _confirmed(body)
     repo = Repository(st)
+    if not GpuConfig.from_env().real_enabled:
+        raise APIError("REAL_GPU_DISABLED", "GPU_REAL_ENABLED尚未启用")
+    account_id, drive_account_id = _prepare_account_ids(repo, user["id"], body.get("account_id"))
     rows = [w for w in repo.list("workflows", user["id"]) if w.get("workflow_key") in lora_registry.H3_WORKFLOWS
             and w.get("state") == "published" and w.get("review_approved") is True]
     if not rows:
@@ -873,8 +1146,8 @@ def prepare_loras(body: dict, request: Request, user=Depends(current_user), st=D
     snapshot["manifest"] = {**snapshot["manifest"], "weight_files": curated}
     snapshot["weight_files"] = curated
     meta = {"workflow_sha256": row.get("sha256"), "model_id": row["model_id"], "workflow_key": row["workflow_key"],
-            "workflow_version": row["workflow_version"]}
-    key = prep_idempotency_key("curated-loras", _idempotency_key(request))
+            "workflow_version": row["workflow_version"], "account_id": account_id, "drive_account_id": drive_account_id}
+    key = prep_idempotency_key("curated-loras", account_id + ":" + _idempotency_key(request))
     with st.dispatch_lock() as acquired:
         if not acquired:
             raise APIError("SCHEDULER_BUSY", "调度正在同步，请稍后用相同幂等键重试", 503, True)
@@ -936,14 +1209,20 @@ def accept_smoke(
     output_ids = job.get("output_asset_ids")
     if not isinstance(output_ids, list) or not output_ids:
         raise APIError("SMOKE_OUTPUT_INVALID", "真实冒烟没有可验收输出")
+    verified = []
     for asset_id in output_ids:
         asset = own(st, "assets", asset_id, user)
         try:
-            content = read_asset(asset)
-        except (OSError, ValueError) as exc:
+            digest, size = hashlib.sha256(), 0
+            with open_asset_file(asset, repo) as source:
+                while chunk := source.read(64 * 1024):
+                    size += len(chunk)
+                    digest.update(chunk)
+        except (OSError, ValueError, APIError) as exc:
             raise APIError("SMOKE_OUTPUT_INVALID", "冒烟输出文件不可读取") from exc
-        if asset.get("size") != len(content) or asset.get("sha256") != hashlib.sha256(content).hexdigest():
+        if asset.get("size") != size or asset.get("sha256") != digest.hexdigest():
             raise APIError("SMOKE_OUTPUT_INVALID", "冒烟输出SHA校验失败")
+        verified.append(asset)
     leases = [lease for lease in repo.list("leases", user["id"]) if lease.get("owner_job_id") == job["id"]]
     if not leases or any(lease.get("state") != "deleted" for lease in leases):
         raise APIError("GPU_NOT_RELEASED", "GPU租约尚未由服务器确认释放")
@@ -952,36 +1231,12 @@ def accept_smoke(
     if not isinstance(requested, Mapping) or diagnostics is None:
         raise APIError("GPU_EVIDENCE_MISSING", "缺少服务器保存的实际GPU诊断证据")
     tested = {"requested_spec": copy.deepcopy(dict(requested)), "actual_gpu": diagnostics}
-    updated_workflow = repo.update(
-        "workflows",
-        workflow_id,
-        {
-            "smoke_test_passed": True,
-            "smoke_test_kind": "real",
-            "smoke_job_id": job["id"],
-        },
-        user["id"],
-    )
-    # Keep accepted jobs out of future resume scans while preserving the
-    # underlying scheduler state (completed).  Publishing remains a separate
-    # registry gate and is not performed here.
-    repo.update(
-        "jobs",
-        job["id"],
-        {"smoke_accepted": True, "acceptance_state": "accepted"},
-        user["id"],
-    )
-    repo.update(
-        "models",
-        model["id"],
-        {
-            "enabled": True,
-            "disabled_reason": None,
-            "tested_compute_specs": tested,
-            "enabled_at": time.time(),
-        },
-        user["id"],
-    )
+    # Hashing may require a full Drive download. Only hold the admission lock
+    # while rechecking the verified records and committing acceptance.
+    with st.admission_lock() as acquired:
+        if not acquired:
+            raise APIError("SCHEDULER_BUSY", "调度器繁忙，请稍后重试", 503, True)
+        updated_workflow = repo.accept_smoke_evidence(user["id"], row, model, job, verified, tested)
     return ok(updated_workflow, request)
 
 
@@ -1007,9 +1262,9 @@ def workflow_activation(
             raise APIError("ACCOUNT_REQUIRED", "工作流启用必须明确选择Google账号", 422)
         account_id = body["account_id"]
         _require_account(repo, user["id"], account_id)
-        google = GoogleService(repo, user["id"], account_id=account_id)
-        if not google.status().get("colab", {}).get("connected"):
-            raise APIError("GOOGLE_NOT_CONNECTED", "所选Google账号尚未完成Colab授权", 409)
+        with managed(GoogleService(repo, user["id"], account_id=account_id)) as google:
+            if not google.status().get("colab", {}).get("connected"):
+                raise APIError("GOOGLE_NOT_CONNECTED", "所选Google账号尚未完成Colab授权", 409)
     row = own(repo, "workflows", workflow_id, user)
     model = next((item for item in repo.list("models", user["id"]) if item.get("model_id") == row.get("model_id")), None)
     cfg = GpuConfig.from_env()
@@ -1038,8 +1293,12 @@ def workflow_activation(
             and row.get("smoke_test_kind") == "real"
             and row.get("smoke_test_passed") is True
         )
-        states = {"completed": 1, "running": 2, "queued": 3, "failed": 4, "cancelled": 5}
-        return 0 if accepted else states.get(job.get("state"), 6)
+        if accepted:
+            return 0
+        state = job.get("state")
+        if state in ACTIVE_STATES:
+            return 3 if state == "queued" else 2
+        return {"completed": 1, "failed": 4, "cancelled": 5}.get(state, 6)
 
     # Prefer a successful pending artifact over a newer failed retry.  The
     # second stable sort keeps the newest job within the same lifecycle state.
@@ -1067,9 +1326,7 @@ def workflow_activation(
     if smoke is not None:
         if smoke_accepted:
             smoke_acceptance_state = "published" if published else "accepted"
-        elif smoke_completed:
-            smoke_acceptance_state = "pending"
-        elif smoke_state in {"queued", "running"}:
+        elif smoke_completed or smoke_state in ACTIVE_STATES:
             smoke_acceptance_state = "pending"
         else:
             smoke_acceptance_state = "failed"
@@ -1093,7 +1350,7 @@ def workflow_activation(
             "key": "real_smoke",
             "label": "真实 GPU 冒烟" if runtime_cap is None else f"真实 GPU 冒烟（≤{runtime_cap} 分钟）",
             "done": smoke_done or smoke_completed,
-            "running": smoke_state in {"queued", "running"},
+            "running": smoke_state in ACTIVE_STATES,
             "failed": smoke_state == "failed",
         },
         {"key": "accept_smoke", "label": "验收冒烟结果", "done": smoke_done},
@@ -1134,7 +1391,7 @@ def workflow_activation(
                 "error_message": smoke.get("error_message"),
                 "acceptance_state": smoke_acceptance_state,
                 "max_runtime_minutes": smoke.get("max_runtime_minutes") or runtime_cap,
-                "reusable": bool(smoke_state in {"queued", "running", "completed"} and not smoke_accepted),
+                "reusable": (smoke_completed or smoke_state in ACTIVE_STATES) and not smoke_accepted,
             },
             "required_inputs": activation_inputs(row.get("manifest")),
             "smoke_job_completed": smoke_completed,

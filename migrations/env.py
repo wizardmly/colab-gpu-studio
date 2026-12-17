@@ -1,8 +1,9 @@
 from alembic import context
-from sqlalchemy import create_engine
 from app.config import settings
 from app.db import Base
-from app.gpu import repository  # register tables
+from app.gpu import repository  # noqa: F401 - register GPU tables
+from sqlalchemy import create_engine
+
 config = context.config
 if context.is_offline_mode():
     context.configure(url=settings.database_url, target_metadata=Base.metadata, literal_binds=True)

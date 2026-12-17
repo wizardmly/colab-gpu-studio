@@ -1,8 +1,16 @@
 import copy
+import json
 import math
+from pathlib import Path
 
 import pytest
+from app.admission import validate_retry_compute
+from app.common import APIError
+from app.db import Store
+from app.gpu import builtin
+from app.gpu.inputs import resolve_input_images
 from app.gpu.manifest import bind_parameters, digest, resolve_parameters, validate_manifest
+from app.gpu.repository import Repository
 
 OBJECT_INFO = {
     "DemoNode": {
@@ -155,3 +163,93 @@ def test_seed_minus_one_is_resolved_to_a_real_integer(monkeypatch):
     resolved = resolve_parameters(normalized, {"prompt": "x", "steps": 20, "seed": -1})
     assert resolved["seed"] == 2**31 - 1
     assert isinstance(resolved["seed"], int)
+
+
+def _builtin_bundle(filename: str) -> dict:
+    root = Path(builtin.__file__).with_name("templates") / "builtin"
+    return json.loads((root / filename).read_text(encoding="utf-8"))
+
+
+def test_required_image_rejects_blank_and_optional_image_drops_load_node():
+    ref_bundle = _builtin_bundle("minimax-h3-ref2v-1.4.0.json")
+    i2v_bundle = _builtin_bundle("minimax-h3-i2v-1.1.0.json")
+
+    for blank in ({}, {"ref_1": ""}, {"ref_1": "   "}):
+        with pytest.raises(ValueError, match=r"请先选择或上传必填图片.*参考图 1"):
+            resolve_parameters(ref_bundle["manifest"], blank)
+
+    with pytest.raises(ValueError, match=r"请先选择或上传必填图片.*首帧图"):
+        resolve_parameters(i2v_bundle["manifest"], {"first_frame": ""})
+
+    resolved = resolve_parameters(
+        ref_bundle["manifest"],
+        {"ref_1": "input_ref_1.jpg", "ref_2": "", "ref_3": "   ", "seed": 42},
+    )
+    assert resolved["ref_1"] == "input_ref_1.jpg"
+    for optional_key in ("ref_2", "ref_3", "ref_4", "ref_5", "ref_6"):
+        assert optional_key not in resolved
+
+    bound = bind_parameters(ref_bundle["manifest"], ref_bundle["api_graph"], resolved)
+    assert bound["1"]["inputs"]["image"] == "input_ref_1.jpg"
+    for node_id in ("2", "3", "4", "5", "6"):
+        assert node_id not in bound
+
+
+def test_bind_parameters_rejects_blank_load_image_input():
+    img_info = {
+        **OBJECT_INFO,
+        "LoadImage": {"input": {"required": {"image": [["sample.png"]]}}, "output": ["IMAGE", "MASK"]},
+    }
+    img_graph = {
+        **API_GRAPH,
+        "2": {"class_type": "LoadImage", "inputs": {"image": "sample.png"}},
+    }
+    img_manifest = {
+        **MANIFEST,
+        "parameters": {
+            **MANIFEST["parameters"],
+            "image": {"type": "image", "label": "首帧图", "required": True, "binding": {"node": "2", "input": "image"}},
+        },
+    }
+    normalized = validate_manifest(img_manifest, img_graph, img_info)
+    with pytest.raises(ValueError, match=r"请先选择或上传必填图片.*首帧图"):
+        bind_parameters(normalized, img_graph, {"prompt": "hello", "steps": 20, "seed": 1, "image": "   "})
+
+    unbound_blank_graph = {
+        **API_GRAPH,
+        "2": {"class_type": "LoadImage", "inputs": {"image": ""}},
+    }
+    with pytest.raises(ValueError, match=r"LoadImage.*缺少有效的参考图文件"):
+        bind_parameters(MANIFEST, unbound_blank_graph, {"prompt": "hello", "steps": 20, "seed": 1})
+
+
+def test_resolve_input_images_and_retry_reject_blank_required_image(tmp_path):
+    ref_bundle = _builtin_bundle("minimax-h3-ref2v-1.4.0.json")
+
+    for blank_val in ("", "   "):
+        with pytest.raises(APIError) as exc_info:
+            resolve_input_images(
+                lambda _aid: pytest.fail("should not resolve asset for blank id"),
+                "proj-1",
+                ref_bundle["manifest"],
+                {"ref_1": blank_val, "ref_2": ""},
+            )
+        assert exc_info.value.status == 422
+        assert exc_info.value.code == "VALIDATION_ERROR"
+        assert "参考图 1" in exc_info.value.message
+
+    store = Store(f"sqlite:///{tmp_path / 'retry_guard.db'}")
+    repo = Repository(store)
+    original = {
+        "id": "job-empty-loadimage",
+        "provider": "colab",
+        "snapshot": {
+            "bound_graph": {
+                "1": {"class_type": "LoadImage", "inputs": {"image": ""}},
+            }
+        },
+    }
+    with pytest.raises(APIError) as retry_exc:
+        validate_retry_compute(repo, {"id": "owner", "role": "admin"}, original)
+    assert retry_exc.value.status == 409
+    assert retry_exc.value.code == "INVALID_INPUT_IMAGE"

@@ -10,6 +10,7 @@ import re
 import secrets
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 _DANGEROUS = {
     "python",
@@ -77,6 +78,7 @@ def _type(value: Any) -> str:
         "boolean": "boolean",
         "image": "image",
         "video": "video",
+        "audio": "audio",
         "asset": "asset",
         "enum": "enum",
         "choice": "enum",
@@ -197,11 +199,7 @@ def _connected(value: Any) -> bool:
     )
 
 
-def _object_input(object_info: Mapping, class_type: str, input_name: str):
-    info = object_info.get(class_type)
-    if not isinstance(info, Mapping):
-        _fail(f"未知节点类型: {class_type}")
-    inputs = info.get("input", {})
+def _input_spec(inputs: Mapping, input_name: str):
     for section in ("required", "optional", "hidden"):
         section_value = inputs.get(section, {}) if isinstance(inputs, Mapping) else {}
         if isinstance(section_value, Mapping) and input_name in section_value:
@@ -218,6 +216,44 @@ def _object_input(object_info: Mapping, class_type: str, input_name: str):
                 return spec.upper(), {}
             if isinstance(spec, Mapping):
                 return str(spec.get("type", "")).upper(), dict(spec)
+    return None
+
+
+def _object_input(object_info: Mapping, class_type: str, input_name: str, live_inputs: Mapping):
+    info = object_info.get(class_type)
+    if not isinstance(info, Mapping):
+        _fail(f"未知节点类型: {class_type}")
+    inputs = info.get("input", {})
+    remaining = input_name
+    prefix = ""
+    while remaining:
+        parent, dot, child = remaining.partition(".")
+        spec = _input_spec(inputs, parent)
+        if not spec or spec[0] != "COMFY_DYNAMICCOMBO_V3":
+            # Legacy object_info can explicitly declare a literal dotted key (SaveVideo).
+            direct = _input_spec(inputs, remaining) if dot else spec
+            if direct:
+                return direct
+            break
+        options = spec[1].get("options")
+        if not isinstance(options, list) or not all(
+            isinstance(opt, Mapping) and isinstance(opt.get("key"), str) for opt in options
+        ):
+            break
+        branches = {opt["key"]: opt for opt in options}
+        selected = live_inputs.get(prefix + parent)
+        if not isinstance(selected, str) or selected not in branches:
+            _fail(f"节点 {class_type} 的 {prefix}{parent} 选项无效")
+        inputs = branches[selected].get("inputs", {})
+        if not isinstance(inputs, Mapping):
+            _fail(f"节点 {class_type} 的 {input_name} 选项输入无效")
+        if not dot:
+            required = inputs.get("required", {})
+            if not isinstance(required, Mapping) or any(f"{input_name}.{k}" not in live_inputs for k in required):
+                _fail(f"节点 {class_type} 的 {input_name} 选项缺少必填子输入")
+            return spec[0], {**spec[1], "values": list(branches)}
+        remaining = child
+        prefix += parent + "."
     _fail(f"节点 {class_type} 不存在输入 {input_name}")
 
 
@@ -238,9 +274,7 @@ def _compatible(source: str, target: str) -> bool:
         return True
     if source == target:
         return True
-    return (
-        target in {"ASSET", "IMAGE", "VIDEO"} and source in {"IMAGE", "VIDEO", "STRING"} and target == "ASSET"
-    )
+    return target == "ASSET" and source in {"IMAGE", "VIDEO", "AUDIO", "STRING"}
 
 
 def _check(name: str, spec: Mapping, value: Any) -> Any:
@@ -258,7 +292,7 @@ def _check(name: str, spec: Mapping, value: Any) -> Any:
         _fail(f"参数 {name} 类型错误")
     if kind == "object" and not isinstance(value, dict):
         _fail(f"参数 {name} 类型错误")
-    if kind in {"image", "video", "asset"} and not isinstance(value, (str, list, tuple, dict)):
+    if kind in {"image", "video", "audio", "asset"} and not isinstance(value, (str, list, tuple, dict)):
         _fail(f"参数 {name} 类型错误")
     choices = spec.get("choices", spec.get("enum"))
     if choices is not None and value not in choices:
@@ -279,6 +313,44 @@ def _graph_key(graph: Mapping, node: str):
     return next((key for key in graph if str(key) == node), None)
 
 
+def _validate_node_inputs(graph, object_info, key, class_type, inputs):
+    for input_name, value in inputs.items():
+        if not isinstance(input_name, str):
+            _fail("节点输入名格式无效")
+        actual, options = _object_input(object_info, class_type, input_name, inputs)
+        link_shaped = (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and isinstance(value[0], (str, int))
+            and not isinstance(value[0], bool)
+        )
+        if link_shaped and actual not in {"LIST", "ARRAY"} and not _connected(value):
+            _fail(f"输入 {key}.{input_name} 的connected link格式无效")
+        if _connected(value) and actual not in {"LIST", "ARRAY"}:
+            source_key = _graph_key(graph, _node(value[0]))
+            if source_key is None:
+                _fail(f"输入 {key}.{input_name} 的connected源节点不存在")
+            source = graph[source_key]
+            source_info = object_info[source["class_type"]]
+            outputs = _outputs(source_info)
+            slot = value[1]
+            if slot < 0 or slot >= len(outputs):
+                _fail(f"输入 {key}.{input_name} 的output_slot不存在")
+            if not _compatible(outputs[slot], actual):
+                _fail(f"输入 {key}.{input_name} 的连接类型不匹配")
+        elif "." in input_name:
+            kind = {
+                "STRING": "string", "INT": "integer", "FLOAT": "number", "BOOLEAN": "boolean",
+                "COMBO": "enum", "ENUM": "enum",
+            }.get(actual)
+            if kind:
+                choices = options.get("values", options.get("options")) if kind == "enum" else None
+                bounds = options["options"] if isinstance(options.get("options"), Mapping) else options
+                _check(f"{key}.{input_name}", {
+                    "type": kind, "choices": choices, "min": bounds.get("min"), "max": bounds.get("max"),
+                }, value)
+
+
 def _validate_graph(graph: Mapping, object_info: Mapping) -> set[str]:
     node_ids = {str(key) for key in graph}
     if not node_ids:
@@ -295,30 +367,7 @@ def _validate_graph(graph: Mapping, object_info: Mapping) -> set[str]:
         info = object_info[class_type]
         if not isinstance(info, Mapping):
             _fail(f"节点类型object_info格式无效: {class_type}")
-        for input_name, value in node["inputs"].items():
-            if not isinstance(input_name, str):
-                _fail("节点输入名格式无效")
-            actual, _ = _object_input(object_info, class_type, input_name)
-            link_shaped = (
-                isinstance(value, (list, tuple))
-                and len(value) == 2
-                and isinstance(value[0], (str, int))
-                and not isinstance(value[0], bool)
-            )
-            if link_shaped and actual not in {"LIST", "ARRAY"} and not _connected(value):
-                _fail(f"输入 {key}.{input_name} 的connected link格式无效")
-            if _connected(value) and actual not in {"LIST", "ARRAY"}:
-                source_key = _graph_key(graph, _node(value[0]))
-                if source_key is None:
-                    _fail(f"输入 {key}.{input_name} 的connected源节点不存在")
-                source = graph[source_key]
-                source_info = object_info[source["class_type"]]
-                outputs = _outputs(source_info)
-                slot = value[1]
-                if slot < 0 or slot >= len(outputs):
-                    _fail(f"输入 {key}.{input_name} 的output_slot不存在")
-                if not _compatible(outputs[slot], actual):
-                    _fail(f"输入 {key}.{input_name} 的连接类型不匹配")
+        _validate_node_inputs(graph, object_info, key, class_type, node["inputs"])
     return node_ids
 
 
@@ -327,6 +376,18 @@ def validate_manifest(manifest: dict, api_graph: dict, object_info: dict) -> dic
         _fail("manifest、api_graph、object_info必须是对象")
     _finite(manifest)
     definitions, normalized = _canonical_parameters(manifest)
+    if "attribution" in normalized:
+        credit = normalized["attribution"]
+        if not isinstance(credit, Mapping) or not all(
+            isinstance(credit.get(field), str) and credit[field].strip() for field in ("text", "url")
+        ) or not isinstance(credit.get("notice", ""), str):
+            _fail("manifest.attribution 署名信息无效")
+        url = credit["url"]
+        if url != url.strip() or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+            _fail("manifest.attribution.url 含空白或控制字符")
+        link = urlsplit(url)
+        if link.scheme != "https" or not link.hostname or link.username is not None:
+            _fail("manifest.attribution.url 必须是 HTTPS 链接")
     if "version" in normalized and (
         not isinstance(normalized["version"], str) or not _SEMVER.fullmatch(normalized["version"])
     ):
@@ -341,8 +402,9 @@ def validate_manifest(manifest: dict, api_graph: dict, object_info: dict) -> dic
         "boolean": {"BOOL", "BOOLEAN"},
         "image": {"IMAGE", "ENUM"},  # LoadImage.image is a COMBO of file names
         "video": {"VIDEO"},
-        "asset": {"IMAGE", "VIDEO", "STRING"},
-        "enum": {"STRING", "ENUM", "COMBO"},
+        "audio": {"AUDIO", "ENUM", "COMBO"},
+        "asset": {"IMAGE", "VIDEO", "AUDIO", "STRING"},
+        "enum": {"STRING", "ENUM", "COMBO", "COMFY_DYNAMICCOMBO_V3"},
         "array": {"LIST", "ARRAY"},
         "object": {"DICT", "OBJECT", "JSON"},
         "json": {"JSON", "STRING", "DICT", "OBJECT"},
@@ -370,11 +432,24 @@ def validate_manifest(manifest: dict, api_graph: dict, object_info: dict) -> dic
             _fail(f"节点 {node} 不存在图输入 {inp}")
         if _connected(node_data["inputs"][inp]):
             _fail(f"参数 {name} 不能绑定connected input")
-        actual, options = _object_input(object_info, class_type, inp)
+        actual, options = _object_input(object_info, class_type, inp, node_data["inputs"])
         if actual and actual not in compatible[kind] and kind != "any":
             _fail(f"参数 {name} 类型与真实节点输入不匹配")
         if kind == "enum" and options.get("values") and "choices" not in spec:
             spec["choices"] = list(options["values"])
+        if actual == "COMFY_DYNAMICCOMBO_V3":
+            choices = spec.get("choices")
+            if kind != "enum" or not isinstance(choices, list) or not choices or any(
+                c not in options["values"] for c in choices
+            ):
+                _fail(f"参数 {name} 含有无效选项")
+            # A plain binding changes only the selector. Every branch must accept
+            # the same dotted inputs, including required children and their bounds.
+            for choice in choices:
+                try:
+                    _validate_node_inputs(graph, object_info, key, class_type, {**node_data["inputs"], inp: choice})
+                except ValueError as exc:
+                    raise ValueError(f"参数 {name} 选项 {choice} 无法直接绑定，请使用 variants：{exc}") from exc
         object_options = options.get("options") if isinstance(options.get("options"), Mapping) else options
         object_min, object_max = object_options.get("min"), object_options.get("max")
         if object_min is not None:
@@ -434,6 +509,10 @@ def _normalized_definitions(manifest: Mapping) -> dict:
     return definitions
 
 
+def _is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _optional_image(spec: Mapping) -> bool:
     return spec.get("type") == "image" and spec.get("required") is False
 
@@ -460,9 +539,12 @@ def resolve_parameters(manifest: dict, params: dict, preset: dict | None = None)
             resolved[name] = copy.deepcopy(values_from_preset[name])
         if name in params:
             resolved[name] = copy.deepcopy(params[name])
-        if _optional_image(spec) and resolved.get(name) in (None, ""):
+        if _optional_image(spec) and _is_blank(resolved.get(name)):
             resolved.pop(name, None)  # not given: bind_parameters drops its LoadImage node
             continue
+        if _type(spec.get("type")) == "image" and _is_blank(resolved.get(name)):
+            label = str(spec.get("label") or name)
+            _fail(f"请先选择或上传必填图片：{label}")
         if name not in resolved:
             _fail(f"缺少参数: {name}")
         value = resolved[name]
@@ -509,6 +591,9 @@ def bind_parameters(manifest: dict, api_graph: dict, resolved: dict) -> dict:
             _fail(f"参数 {name}不能绑定connected input")
         _check(name, spec, resolved[name])
         value = resolved[name]
+        if _type(spec.get("type")) == "image" and _is_blank(value):
+            label = str(spec.get("label") or name)
+            _fail(f"请先选择或上传必填图片：{label}")
         if name.lower() == "seed" and value == -1:
             high = spec.get("max")
             low = spec.get("min", 0)
@@ -524,6 +609,11 @@ def bind_parameters(manifest: dict, api_graph: dict, resolved: dict) -> dict:
     for name, spec in definitions.items():
         if "variants" in spec and name in resolved:
             _apply_variant(graph, spec["variants"][resolved[name]])
+    for node_id, node in graph.items():
+        if isinstance(node, Mapping) and node.get("class_type") == "LoadImage":
+            img = (node.get("inputs") or {}).get("image")
+            if not _connected(img) and _is_blank(img):
+                _fail(f"节点 {node_id} (LoadImage) 缺少有效的参考图文件")
     return graph
 
 

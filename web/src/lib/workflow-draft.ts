@@ -55,7 +55,7 @@ export function coerceDraftValue(parameter: GpuParameter, value: unknown): unkno
     return numeric;
   }
   if (kind === 'boolean') return typeof value === 'boolean' ? value : undefined;
-  if (kind === 'image' || kind === 'video' || kind === 'file') return typeof value === 'string' && value ? value : undefined;
+  if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'file') return typeof value === 'string' && value ? value : undefined;
   const choices = choicesOf(parameter);
   if (choices.length && !choices.includes(String(value))) return undefined;
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
@@ -104,29 +104,43 @@ export function mergeWorkflowDraft(
 
 const memoryDrafts = new Map<string, DraftParams>();
 
-export function draftStorageKey(projectId: string, workflowId: string): string {
-  return `studio-draft:${projectId}:${workflowId}`;
+export function clearMemoryDrafts() {
+  memoryDrafts.clear();
 }
 
-export function readWorkflowDraft(projectId: string, workflowId: string): DraftParams | null {
-  const key = draftStorageKey(projectId, workflowId);
+// Keep a small in-memory fallback when storage is blocked or the origin quota is full.
+const maxDraftChars = 64 * 1024;
+export function draftStorageKey(userId: string, projectId: string, workflowId: string): string {
+  return `studio-draft:${JSON.stringify([userId, projectId, workflowId])}`;
+}
+
+export function readWorkflowDraft(userId: string, projectId: string, workflowId: string): DraftParams | null {
+  if (!userId || !projectId || !workflowId) return null;
+  const key = draftStorageKey(userId, projectId, workflowId);
   const cached = memoryDrafts.get(key);
   if (cached) return { ...cached };
   try {
-    const raw = sessionStorage.getItem(key);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as DraftParams;
+    const raw = localStorage.getItem(key);
+    if (!raw || raw.length > maxDraftChars) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
 }
 
-export function writeWorkflowDraft(projectId: string, workflowId: string, params: DraftParams): void {
-  if (!projectId || !workflowId) return;
-  const key = draftStorageKey(projectId, workflowId);
-  const copy = { ...params };
-  memoryDrafts.set(key, copy);
-  try { sessionStorage.setItem(key, JSON.stringify(copy)); } catch { /* storage can be full or blocked */ }
+export function writeWorkflowDraft(userId: string, projectId: string, workflowId: string, params: DraftParams): boolean {
+  if (!userId || !projectId || !workflowId) return false;
+  const key = draftStorageKey(userId, projectId, workflowId);
+  try {
+    const raw = JSON.stringify(params);
+    if (raw.length <= maxDraftChars) {
+      localStorage.setItem(key, raw);
+      memoryDrafts.delete(key);
+      return true;
+    }
+  } catch { /* QuotaExceededError or private browsing */ }
+  memoryDrafts.set(key, { ...params });
+  if (memoryDrafts.size > 20) memoryDrafts.delete(memoryDrafts.keys().next().value!);
+  return false;
 }

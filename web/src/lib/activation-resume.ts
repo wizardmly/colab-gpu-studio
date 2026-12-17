@@ -22,7 +22,15 @@ export type ActivationResumeSnapshot = {
   [key: string]: unknown;
 };
 
-const ACTIVE_SMOKE_STATES = new Set(['pending', 'queued', 'running']);
+const ACTIVE_SMOKE_STATES = new Set([
+  'queued', 'validating', 'waiting_for_capacity', 'allocating', 'preparing',
+  'loading', 'running', 'uploading', 'cleaning_up', 'cleanup_pending',
+  'pending', // Legacy queued state in stored watches.
+]);
+
+export function isActiveSmokeState(state?: string | null): boolean {
+  return ACTIVE_SMOKE_STATES.has(String(state || '').toLowerCase());
+}
 const COMPLETED_SMOKE_STATES = new Set(['completed', 'succeeded', 'success']);
 const FAILED_SMOKE_STATES = new Set(['failed', 'cancelled', 'canceled', 'error']);
 
@@ -42,7 +50,7 @@ function smokeJobId(snapshot: ActivationResumeSnapshot | null | undefined): stri
 }
 
 export function isSmokePolling(snapshot: ActivationResumeSnapshot | null | undefined): boolean {
-  return Boolean(smokeJobId(snapshot)) && ACTIVE_SMOKE_STATES.has(smokeState(snapshot));
+  return Boolean(smokeJobId(snapshot)) && isActiveSmokeState(snapshot?.smoke?.state);
 }
 
 export function isSmokeCompleted(snapshot: ActivationResumeSnapshot | null | undefined): boolean {
@@ -141,8 +149,9 @@ export function writeActivationWatch(value: Record<string, ActivationWatch>): vo
   try { sessionStorage.setItem(WATCH_KEY, JSON.stringify(value)); } catch { /* storage can be unavailable */ }
 }
 
-export function smokeIdempotencyKey(workflowId: string, projectId: string, assetIds: string[]): string {
-  const signature = `${workflowId}:${projectId}:${[...assetIds].sort().join(',')}`;
+export function smokeIdempotencyKey(workflowId: string, projectId: string, assetIds: string[], retryAfterJobId?: string | null): string {
+  const suffix = retryAfterJobId ? `:after:${retryAfterJobId}` : '';
+  const signature = `${workflowId}:${projectId}:${[...assetIds].sort().join(',')}${suffix}`;
   const storageKey = `studio-smoke-idem:${signature}`;
   try {
     const existing = sessionStorage.getItem(storageKey);

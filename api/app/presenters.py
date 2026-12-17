@@ -1,10 +1,45 @@
 """Allowlisted public representations; never expose runtime connection handles."""
 
+from .gpu.runtime_logs import public_runtime_logs, runtime_log_text
+
+PUBLIC_JOB_SNAPSHOT_FIELDS = ("workflow_smoke", "resolved_params", "manifest.compute_spec")
+
+_PUBLIC_POLICY_KEYS = (
+    "provider",
+    "max_runtime_minutes",
+    "allocation",
+    "account_id",
+    "instance_id",
+    "lifecycle",
+    "retain_idle_minutes",
+    "gpu_selection",
+    "requested_spec",
+    "queue_mode",
+    "failure_retry",
+    "failure_retry_max",
+)
+
+
+def public_cloud_record(record: dict) -> dict:
+    return {k: v for k, v in record.items() if k not in {"account_id", "credential_owner_id", "storage_key"}}
+
+
 def public_asset(asset):
-    return {k: v for k, v in asset.items() if k not in {"storage_key", "owner_id"}}
+    private = {
+        "storage_key", "owner_id", "drive_account_id", "drive_credential_owner_id", "drive_binding_version",
+        "source_job_eviction_ready",
+    }
+    result = {k: v for k, v in asset.items() if k not in private}
+    cloud = asset.get("cloud_record")
+    if isinstance(cloud, dict):
+        result["cloud_record"] = public_cloud_record(cloud)
+    verified = asset.get("drive_verified") is True or (isinstance(cloud, dict) and cloud.get("verified") is True)
+    result["local_cached"] = asset.get("local_state") != "evicted"
+    result["storage_location"] = "drive_only" if not result["local_cached"] else "drive_cached" if verified else "local"
+    return result
 
 
-def public_job(job):
+def public_job(job, *, include_runtime_logs=False):
     # Only explicit business fields are exposed. Runtime handles/connectionInfo never leave the server.
     keys = {
         "id",
@@ -20,6 +55,7 @@ def public_job(job):
         "error_message",
         "created_at",
         "updated_at",
+        "archived_at",
         "started_at",
         "completed_at",
         "estimated_units",
@@ -57,9 +93,29 @@ def public_job(job):
         "instance_state",
         "gpu_reported",
         "retained_until",
+        "idle_deadline_at",
+        "retention_mode",
         "selection_reason",
+        "poll_retry_count",
+        "mcp_rate_limited",
+        "poll_retry_at",
+        "alloc_retry_count",
+        "alloc_retry_at",
+        "queue_state",
+        "queue_gpu",
+        "queue_message",
     }
+    if job.get("owner_id") != "owner":
+        keys -= {"ccu_before", "ccu_before_at", "ccu_after", "ccu_after_at", "drive_account_id"}
     result = {k: v for k, v in job.items() if k in keys}
+    if isinstance(job.get("execution_policy"), dict):
+        result["execution_policy"] = {
+            k: v for k, v in job["execution_policy"].items() if k in _PUBLIC_POLICY_KEYS
+        }
+    if include_runtime_logs:
+        result["runtime_logs"] = public_runtime_logs(job.get("runtime_logs"))
+        if job.get("poll_last_error"):
+            result["poll_last_error"] = runtime_log_text(str(job["poll_last_error"]))[:500]
     result["job_id"] = job["id"]
     result["mock"] = job.get("provider") == "mock"
     result["workflow_smoke"] = job.get("workflow_smoke") is True or (job.get("snapshot") or {}).get("workflow_smoke") is True

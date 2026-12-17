@@ -15,7 +15,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import JSON, DateTime, String, create_engine, event, select, text
+from sqlalchemy import JSON, DateTime, ForeignKey, String, create_engine, event, select, text
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -58,6 +58,27 @@ class CommonMixin:
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
+class RevokedSessionRow(Base):
+    __tablename__ = "revoked_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    expires_at: Mapped[int] = mapped_column(index=True)
+
+
+class AssetShareRow(Base):
+    __tablename__ = "asset_shares"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id", ondelete="CASCADE"), unique=True)
+    owner_id: Mapped[str] = mapped_column(String(128), index=True)
+    encrypted_token: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ttl: Mapped[str] = mapped_column(String(8))
+    allow_download: Mapped[bool]
+    show_prompt: Mapped[bool]
+
+
 MODELS: dict[str, type] = {}
 
 
@@ -83,9 +104,15 @@ MODELS.update(
 )
 
 
+def _sqlite_foreign_keys(connection, _record) -> None:
+    connection.execute("PRAGMA foreign_keys=ON")
+
+
 def _sqlite_wal(connection, _record) -> None:
     """WAL 让读不挡写，多个后台循环并发时少很多锁冲突。"""
     connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA synchronous=NORMAL")
+    connection.execute("PRAGMA busy_timeout=30000")
 
 
 class Store:
@@ -106,6 +133,8 @@ class Store:
         self.engine = create_engine(self.url, connect_args=connect_args, **kwargs)
         if self.engine.dialect.name == "sqlite" and self.engine.url.database not in {None, "", ":memory:"}:
             event.listen(self.engine, "connect", _sqlite_wal)
+        if self.engine.dialect.name == "sqlite":
+            event.listen(self.engine, "connect", _sqlite_foreign_keys)
         self.Session = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
         self.create_all()
 

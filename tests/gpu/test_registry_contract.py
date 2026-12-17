@@ -261,3 +261,44 @@ def test_registry_bootstrap_is_idempotent_under_concurrency(tmp_path):
     registry = Registry(repo)
     assert len([row for row in registry.models("owner") if row["model_id"] == "demo-mock"]) == 1
     assert len([row for row in registry.workflows("owner") if row["workflow_key"] == "demo-mock"]) == 1
+
+def test_light_job_queries_project_before_copy_and_preserve_typed_bindings(tmp_path, monkeypatch):
+    from app.gpu.rates import expected_minutes, length_factor
+    from app.gpu.repository import GpuJobRow
+    from sqlalchemy import event
+
+    store = _store(tmp_path)
+    repo = Repository(store)
+    graph = {"nodes": ["large" * 100000]}
+    params = {"mode": "quality", "length": 20}
+    snapshot = {"graph": graph, "resolved_params": params, "manifest": {"compute_spec": {"accelerator": "T4"}}}
+    job = repo.create("jobs", "u", {
+        "state": "queued", "snapshot": snapshot, "request_body": graph, "nested": {"a": []},
+        "workflow_key": "test", "account_id": "old", "instance_id": "old",
+    }, project_id="p")
+    repo.create("jobs", "u", {"state": "failed", "snapshot": snapshot})
+    repo.create("jobs", "other", {"state": "queued", "snapshot": snapshot})
+    statements = []
+    event.listen(store.engine, "before_cursor_execute", lambda conn, cursor, sql, *args: statements.append(sql))
+    original = copy.deepcopy
+
+    def guard(value, *args, **kwargs):
+        assert value != graph and value != snapshot
+        return original(value, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(copy, "deepcopy", guard)
+        rows = repo.list("jobs", "u", "p", states={"queued"}, include_snapshot=False, job_ids=[job["id"]])
+        assert len(rows) == 1 and "snapshot" not in rows[0] and "request_body" not in rows[0]
+        assert "json_remove" in statements[-1] and "gpu_jobs.state IN" in statements[-1] and "gpu_jobs.id IN" in statements[-1]
+        assert repo.list("jobs", states=[]) == repo.list("jobs", job_ids=[]) == []
+        rows[0]["nested"]["a"].append(123)
+    assert repo.get("jobs", job["id"]) == job == repo.list("jobs", "u", "p")[0]
+    repo.transition_job(job["id"], "u", "completed", "done", {"account_id": "new", "instance_id": None}, 10)
+    with store.Session() as session:
+        saved = session.get(GpuJobRow, job["id"])
+        assert saved.account_id == "new" and saved.instance_id is None
+    repo.create("usage", "u", {"job_id": job["id"], "elapsed_minutes": 20})
+    manifest = {"parameters": {"mode": {"variants": []}, "length": {"default": 10}}}
+    assert expected_minutes(repo, "u", "test", manifest, 60, mode="quality") == 20 / length_factor(manifest, params)
+    assert expected_minutes(repo, "u", "test", manifest, 60, mode="fast") == 60

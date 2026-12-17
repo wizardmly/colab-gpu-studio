@@ -298,8 +298,14 @@ def test_preview_artifacts_recursively_sanitize_nested_metadata():
 
     assert result["artifacts"] == [{
         "id": "asset-1",
-        "owner_id": "owner",
+        "local_cached": True,
+        "storage_location": "local",
         "metadata": {"label": "safe", "items": [{"value": 1}]},
     }]
     assert "nested-api-secret" not in repr(result)
     assert "signed.example.invalid" not in repr(result)
+
+
+def test_safe_log_redacts_entire_oauth_url_and_preserves_following_text():
+    text = """open https://accounts.example.com/signin?code=sensitive&state=abc&access_token=private next 'wss://socket.test/s' <http://s.test/id> ok"""
+    assert WorkbenchService()._safe_log(text) == """open [REDACTED_URL] next '[REDACTED_URL]' <[REDACTED_URL]> ok"""

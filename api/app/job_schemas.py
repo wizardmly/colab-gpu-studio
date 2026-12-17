@@ -1,6 +1,7 @@
 """Validated job admission HTTP schemas shared by job and batch routes."""
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Literal
 
@@ -8,12 +9,27 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .gpu import loras as lora_registry
 
+_ACCEL_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{0,31}$")
+_VARIANT_MAP = {"GPU": "VARIANT_GPU", "VARIANT_GPU": "VARIANT_GPU"}
+_SHAPE_MAP = {
+    "STANDARD": "SHAPE_STANDARD",
+    "SHAPE_STANDARD": "SHAPE_STANDARD",
+    "HIGHMEM": "SHAPE_HIGHMEM",
+    "HIGH_RAM": "SHAPE_HIGHMEM",
+    "SHAPE_HIGHMEM": "SHAPE_HIGHMEM",
+}
+
 _NEW_POLICY_FIELDS = {
     "allocation",
     "account_id",
     "instance_id",
     "lifecycle",
     "retain_idle_minutes",
+    "gpu_selection",
+    "requested_spec",
+    "queue_mode",
+    "failure_retry",
+    "failure_retry_max",
 }
 
 
@@ -40,6 +56,34 @@ class Policy(BaseModel):
     instance_id: str | None = None
     lifecycle: Literal["save", "batch", "smart", "retain"] | None = None
     retain_idle_minutes: int = Field(default=15, ge=1, le=30)
+    gpu_selection: Literal["workflow", "auto", "specific"] = "workflow"
+    requested_spec: dict | None = None
+    queue_mode: Literal["queue", "new_instance"] = "queue"
+    failure_retry: Literal["none", "alloc", "all"] = "alloc"
+    failure_retry_max: int = Field(default=5, ge=-1, le=1000)
+
+    @field_validator("requested_spec")
+    @classmethod
+    def _normalize_requested_spec(cls, value: dict | None) -> dict | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("requested_spec 必须是 GPU 规格对象")
+        raw = value.get("key") if isinstance(value.get("key"), dict) else value
+        if not isinstance(raw, dict):
+            raise ValueError("requested_spec 必须是 GPU 规格对象")
+        raw_variant = str(raw.get("variant") or "VARIANT_GPU").strip().upper()
+        variant = _VARIANT_MAP.get(raw_variant)
+        if variant is None:
+            raise ValueError("requested_spec 仅支持 GPU 规格")
+        accel = str(raw.get("accelerator") or "").strip().upper()
+        if not accel or accel == "NONE" or not _ACCEL_RE.match(accel):
+            raise ValueError("requested_spec 必须提供有效的 GPU 型号（例如 L4、T4、A100、G4、H100）")
+        raw_shape = str(raw.get("shape") or "SHAPE_STANDARD").strip().upper()
+        shape = _SHAPE_MAP.get(raw_shape)
+        if shape is None:
+            raise ValueError("requested_spec 的内存规格无效")
+        return {"variant": variant, "accelerator": accel, "shape": shape}
 
     @field_validator("account_id", "instance_id")
     @classmethod
@@ -65,6 +109,18 @@ class Policy(BaseModel):
         if self.instance_id is not None and self.allocation == "auto":
             self.allocation = "existing"
 
+        if self.gpu_selection == "specific" and self.requested_spec is None:
+            raise ValueError("指定 GPU 模式必须提供 requested_spec")
+        if self.requested_spec is not None and "gpu_selection" not in self.model_fields_set:
+            self.gpu_selection = "specific"
+        if self.gpu_selection != "specific":
+            self.requested_spec = None
+
+        if "failure_retry_max" in self.model_fields_set and self.failure_retry_max == 0:
+            self.failure_retry = "none"
+        if self.failure_retry == "none":
+            self.failure_retry_max = 0
+
         if "lifecycle" in self.model_fields_set and self.lifecycle is not None:
             legacy_fields = self.model_fields_set & {"shutdown_after_job", "idle_grace_minutes"}
             if legacy_fields and self.lifecycle != _legacy_lifecycle(self):
@@ -76,6 +132,14 @@ class Policy(BaseModel):
         data = super().model_dump(*args, **kwargs)
         for field in _NEW_POLICY_FIELDS - self.model_fields_set:
             data.pop(field, None)
+        if self.gpu_selection == "specific" and self.requested_spec is not None:
+            data["gpu_selection"] = "specific"
+            data["requested_spec"] = dict(self.requested_spec)
+        else:
+            data.pop("requested_spec", None)
+        if "failure_retry" in self.model_fields_set or "failure_retry_max" in self.model_fields_set:
+            data["failure_retry"] = self.failure_retry
+            data["failure_retry_max"] = self.failure_retry_max
         # Pydantic materializes legacy defaults during model_dump().  When a
         # v0.2 lifecycle was the only lifecycle input, those defaults were not
         # part of the request and must not become explicit on a second parse.
@@ -90,8 +154,21 @@ def normalize_policy(policy: Policy | dict) -> dict:
     parsed = policy if isinstance(policy, Policy) else Policy.model_validate(policy)
     data = parsed.model_dump()
     lifecycle = parsed.lifecycle if parsed.lifecycle is not None else _legacy_lifecycle(parsed)
+    allocation = "existing" if parsed.instance_id is not None else parsed.allocation
+    if "queue_mode" in parsed.model_fields_set:
+        data["queue_mode"] = parsed.queue_mode
+        if parsed.queue_mode == "new_instance" and parsed.instance_id is None:
+            allocation = "auto"
+    if parsed.gpu_selection == "specific" and parsed.requested_spec is not None:
+        data["gpu_selection"] = "specific"
+        data["requested_spec"] = dict(parsed.requested_spec)
+    else:
+        data.pop("requested_spec", None)
+    if "failure_retry" in parsed.model_fields_set or "failure_retry_max" in parsed.model_fields_set:
+        data["failure_retry"] = parsed.failure_retry
+        data["failure_retry_max"] = parsed.failure_retry_max
     data.update(
-        allocation="existing" if parsed.instance_id is not None else parsed.allocation,
+        allocation=allocation,
         account_id=parsed.account_id,
         instance_id=parsed.instance_id,
         lifecycle=lifecycle,

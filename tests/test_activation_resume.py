@@ -120,7 +120,8 @@ def smoke_body(workflow_id, key, prompt):
     }
 
 
-def test_real_smoke_resumes_compatible_job_even_when_random_params_and_key_change(monkeypatch):
+@pytest.mark.parametrize("state", sorted(review_routes.ACTIVE_STATES))
+def test_real_smoke_resumes_compatible_job_even_when_random_params_and_key_change(monkeypatch, state):
     st = Store("sqlite:///:memory:")
     repo = Repository(st)
     workflow = setup_workflow(repo)
@@ -137,6 +138,13 @@ def test_real_smoke_resumes_compatible_job_even_when_random_params_and_key_chang
             st,
         )
     )
+    repo.update("jobs", first["job_id"], {"state": state}, OWNER["id"])
+    activation = body(review_routes.workflow_activation(workflow["id"], request(), OWNER, st))
+    assert activation["smoke"]["acceptance_state"] == "pending"
+    assert activation["smoke"]["state"] == state
+    assert activation["smoke"]["reusable"] is True
+    step = next(item for item in activation["steps"] if item["key"] == "real_smoke")
+    assert step["running"] and not step["failed"]
     second = body(
         review_routes.real_smoke(
             workflow["id"],
@@ -150,6 +158,7 @@ def test_real_smoke_resumes_compatible_job_even_when_random_params_and_key_chang
     assert second["job_id"] == first["job_id"]
     assert len(repo.list("jobs", OWNER["id"])) == 1
     assert second["resumed"] is True
+    assert second["state"] == state
 
 
 def test_failed_smoke_is_not_reused_and_can_start_a_new_attempt(monkeypatch):
@@ -475,3 +484,70 @@ def test_complete_legacy_snapshot_remains_reusable():
         {"model_id": workflow["model_id"], "revision": REVISION},
         current,
     ) is True
+
+
+@pytest.mark.parametrize("selection,expected_accelerator", [("workflow", "T4"), ("auto", "L4")])
+def test_real_smoke_gpu_selection_resolves_workflow_default_or_machine_list(monkeypatch, selection, expected_accelerator):
+    st = Store("sqlite://")
+    repo = Repository(st)
+    workflow = setup_workflow(repo)
+    default_key = {"variant": "GPU", "accelerator": "T4", "shape": "STANDARD"}
+    repo.update("workflows", workflow["id"], {"manifest": {**workflow["manifest"], "compute_spec": default_key}}, "owner")
+    st.create("projects", "owner", {"title": "p"}, record_id="project-1")
+    repo.create("accounts", "owner", {"enabled": True, "allow_allocation": True}, record_id="account-1")
+    enable_fake_real_smoke(monkeypatch)
+    monkeypatch.setattr(review_routes.GoogleColabProvider, "list_specs", lambda self: [
+        {"eligible": True, "key": {**default_key, "accelerator": "L4"}},
+        {"eligible": True, "key": default_key},
+    ])
+    payload = smoke_body(workflow["id"], "key", "prompt")
+    payload.pop("spec")
+    payload["gpu_selection"] = selection
+    response = body(review_routes.real_smoke(workflow["id"], payload,
+                    request({"Idempotency-Key": "selection-test"}), OWNER, st))
+    job = repo.get("jobs", response["job_id"], "owner")
+    assert job["execution_policy"]["gpu_selection"] == selection
+    assert job["requested_spec"]["key"]["accelerator"] == expected_accelerator
+    repeated = body(review_routes.real_smoke(workflow["id"], payload,
+                    request({"Idempotency-Key": "selection-test"}), OWNER, st))
+    assert repeated["job_id"] == job["id"]
+
+
+@pytest.mark.parametrize("selection,code", [("auto", "VALIDATION_ERROR"), ("invalid", "VALIDATION_ERROR")])
+def test_real_smoke_rejects_conflicting_or_invalid_gpu_selection(selection, code):
+    payload = smoke_body("workflow", "key", "prompt")
+    payload["gpu_selection"] = selection
+    with pytest.raises(APIError) as exc:
+        review_routes.real_smoke("workflow", payload, request({"Idempotency-Key": "key"}), OWNER, Store("sqlite://"))
+    assert exc.value.code == code
+
+
+def test_lora_prepare_requires_real_compute_and_binds_owned_drive(monkeypatch):
+    from app.gpu import loras
+
+    store = Store("sqlite:///:memory:")
+    repo = Repository(store)
+    req = request({"Idempotency-Key": "prepare-loras"})
+    payload = {"confirmed": True, "account_id": "compute", "project_id": "p"}
+    monkeypatch.setattr(GpuConfig, "from_env", lambda: GpuConfig(real_enabled=False))
+    with pytest.raises(APIError) as denied:
+        review_routes.prepare_loras(payload, req, OWNER, store)
+    assert denied.value.code == "REAL_GPU_DISABLED"
+    enable_fake_real_smoke(monkeypatch)
+    with pytest.raises(APIError):
+        review_routes.prepare_loras(payload, req, OWNER, store)
+    store.create("projects", "owner", {"title": "p"}, record_id="p")
+    workflow = setup_workflow(repo, workflow_key=next(iter(loras.H3_WORKFLOWS)))
+    repo.update("workflows", workflow["id"], {"state": "published", "sha256": SHA256}, "owner")
+    for aid in ("compute", "drive"):
+        repo.create("accounts", "owner", {
+            "account_id": aid, "enabled": True, "allow_allocation": True,
+            "drive_account_id": "drive" if aid == "compute" else None,
+        }, record_id=aid)
+    monkeypatch.setattr(review_routes.GoogleService, "status", lambda self: {
+        "colab": {"connected": self.account_id == "compute"}, "drive": {"connected": self.account_id == "drive"},
+    })
+    result = body(review_routes.prepare_loras(payload, req, OWNER, store))
+    job = repo.get("jobs", result["job_id"], "owner")
+    assert job["requested_account_id"] == job["account_id"] == "compute"
+    assert job["drive_account_id"] == "drive"

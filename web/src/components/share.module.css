@@ -1,0 +1,76 @@
+.dialog {
+  width: min(440px, calc(100vw - 28px));
+  max-height: calc(100dvh - 40px);
+  padding: clamp(16px, 5vw, 24px);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  color: var(--text);
+  background: var(--card);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.dialog::backdrop { background: var(--overlay); backdrop-filter: blur(4px); }
+.dialog header, .dialog footer, .work header, .timestamps {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+}
+.dialog h2, .dialog label, .link, .format { display: flex; align-items: center; gap: 9px; }
+.dialog h2 { font-size: 1.12rem; }
+.dialog fieldset, .dialog section { min-width: 0; display: grid; gap: 18px; margin: 0; padding: 0; border: 0; }
+.dialog section { gap: 9px; }
+.dialog button[aria-pressed] { padding-inline: 3px; }
+.dialog label { font-size: .94rem; cursor: pointer; padding-block: 3px; }
+.dialog small, .name, .format, .timestamps, .credit { color: var(--muted); }
+.name { margin: 4px 0 20px; font-size: .9rem; }
+.link input { flex: 1; min-width: 0; font-size: .89rem; }
+.dialog [role="alert"] { color: var(--danger); }
+.dialog > p[role] { margin-top: 14px; font-size: .93rem; }
+.dialog [role="status"] { color: var(--good); }
+
+.page {
+  min-height: 100dvh;
+  padding: max(28px, var(--safe-t)) clamp(16px, 5vw, 70px) max(48px, var(--safe-b));
+  display: grid; place-items: center; grid-template-columns: minmax(0, 1fr);
+  background: radial-gradient(ellipse at top, var(--card-2), var(--bg) 68%);
+}
+.work { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; width: min(100%, 1080px); }
+.work[data-audio="true"] { max-width: 600px; }
+.work header > div { min-width: 0; }
+.work header a { flex: none; }
+.format { font-size: .82rem; font-weight: 600; letter-spacing: .065em; }
+.work h1 { font-size: clamp(1.45rem, 4vw, 2rem); margin-top: 6px; line-height: 1.3; letter-spacing: -.02em; }
+.work video, .artwork img { display: block; width: 100%; max-height: 72dvh; object-fit: contain; }
+.work video, .artwork {
+  background: #000; border: none; border-radius: var(--r-lg); overflow: hidden; padding: 0;
+}
+.artwork { position: relative; cursor: zoom-in; }
+.artwork svg { position: absolute; bottom: 14px; right: 14px; color: white; filter: drop-shadow(0 1px 3px #000); }
+.artwork[data-full="true"] { position: fixed; z-index: 10; inset: 0; border-radius: 0; cursor: zoom-out; }
+.artwork[data-full="true"] img { height: 100dvh; max-height: 100dvh; }
+.turntable {
+  display: grid; place-items: center; padding: 22px;
+  background: radial-gradient(ellipse at 60% 0, #536574, transparent 65%), linear-gradient(145deg, #24323f, #101217);
+  border-radius: var(--r-lg);
+}
+.record {
+  display: grid; place-items: center; width: clamp(156px, 27dvh, 260px); max-width: 95%; aspect-ratio: 1;
+  background: radial-gradient(circle, #bdd5dc 0 25%, transparent 25.5%),
+    repeating-radial-gradient(#ffffff0c 0 1px, transparent 1px 3px),
+    conic-gradient(from 15deg, #101215, #42484d, #101215 24%, #070809 42%, #363d41 60%, #070809 76%, #101215);
+  border-radius: 50%; border: 4px solid #0c0d10; box-shadow: 0 10px 24px #0007; color: #17202a;
+}
+.record[data-playing="true"] svg { animation: play 1.5s ease-in-out infinite alternate; }
+@keyframes play { to { transform: scale(1.24); } }
+@media (prefers-reduced-motion: reduce) { .record[data-playing="true"] svg { animation: none; } }
+.player { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 18px; }
+.player button { display: grid; place-items: center; width: 58px; height: 58px; border-radius: 50%; border: 0; background: var(--primary); color: var(--on-primary); }
+.player input[type="range"] {
+  width: 100%; display: block; margin: 0; min-height: 30px; padding: 0; cursor: pointer;
+  background: transparent; border: none; accent-color: var(--primary);
+}
+.timestamps { font-variant-numeric: tabular-nums; font-size: .84rem; }
+.credit { font-size: .82rem; justify-self: center; margin-top: -12px; }
+.text { border-top: 1px solid var(--line); padding-top: 20px; }
+.text h2, .text summary { font-size: 1rem; font-weight: 600; }
+.text p { max-height: 42dvh; overflow: auto; white-space: pre-wrap; line-height: 2; margin: 12px 0; color: var(--text-2); }
+.problem { display: grid; gap: 24px; justify-items: center; text-align: center; }
+.problem h1 { font-size: 1.2rem; }

@@ -3,17 +3,39 @@
 from __future__ import annotations
 
 import copy
+import threading
 import time
 import uuid
-from collections.abc import Mapping
+import weakref
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
 
-from sqlalchemy import String, UniqueConstraint, inspect, select, text
+from sqlalchemy import (
+    JSON,
+    String,
+    UniqueConstraint,
+    cast,
+    delete,
+    func,
+    inspect,
+    literal_column,
+    select,
+    text,
+    type_coerce,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, OperationalError
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, with_expression
 
 from app import db as db_module
-from app.db import Base, CommonMixin, Store, utc_isoformat, utcnow
+from app.common import APIError
+from app.db import AssetRow, Base, CommonMixin, Store, utc_isoformat, utcnow
 
+from . import TERMINAL_STATES
+from .inputs import compact_input_files, restore_input_files, validate_input_asset
 from .manifest import digest
 
 
@@ -41,6 +63,16 @@ class GpuJobRow(CommonMixin, Base):
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
     body_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     __table_args__ = (UniqueConstraint("owner_id", "idempotency_key", name="uq_gpu_jobs_owner_idempotency"),)
+
+
+@dataclass(frozen=True)
+class _RetryInputs:
+    job_id: str
+    owner_id: str
+    project_id: str | None
+    version: int
+    files: list[dict] | None
+    assets: dict[str, dict]
 
 
 class GpuBatchRow(CommonMixin, Base):
@@ -136,7 +168,46 @@ for _kind, _model in _GPU_MODELS.items():
     db_module.MODELS.setdefault("gpu_" + _kind, _model)
 
 
+_SCHEMA_LOCK = threading.Lock()
+_ENSURED_ENGINES: weakref.WeakKeyDictionary[object, bool] = weakref.WeakKeyDictionary()
+
+
 def ensure_schema(store: Store) -> None:
+    if _ENSURED_ENGINES.get(store.engine):
+        return
+    with _SCHEMA_LOCK:
+        if _ENSURED_ENGINES.get(store.engine):
+            return
+        lock_path = store._sqlite_dispatch_lock_path()
+        if lock_path is not None:
+            from app.filelocks import file_lock
+
+            schema_lock = lock_path.with_name(lock_path.name.replace(".dispatch.lock", ".schema.lock"))
+            with schema_lock.open("a+") as handle, file_lock(handle):
+                _ensure_schema_once(store)
+        else:
+            _ensure_schema_once(store)
+        _ENSURED_ENGINES[store.engine] = True
+
+
+def _job_id_sql(dialect):
+    # A bound JSON path cannot match a SQLite expression index.
+    return "(data ->> 'job_id')" if dialect == "postgresql" else "json_extract(data, '$.job_id')"
+
+
+def _project_jobs(stmt, fields):
+    """Select named fields without loading historical graphs or base64 outputs."""
+    columns = [GpuJobRow.id, GpuJobRow.owner_id, GpuJobRow.state]
+    for field in fields:
+        path = tuple(field.split("."))
+        column = GpuJobRow.data[path]
+        if path[-1] in {"workflow_smoke", "smoke_accepted", "atelier_exported"}:
+            column = column.as_boolean()
+        columns.append(column.label(field))
+    return stmt.with_only_columns(*columns)
+
+
+def _ensure_schema_once(store: Store) -> None:
     for attempt in range(6):
         try:
             with store.db_lock():
@@ -160,6 +231,11 @@ def ensure_schema(store: Store) -> None:
                                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_gpu_workflows_owner_key_version ON gpu_workflows (owner_id, workflow_key, workflow_version)"
                             )
                         )
+                        job_id = _job_id_sql(store.engine.dialect.name)
+                        for table in ("gpu_events", "gpu_executions"):
+                            connection.execute(text(
+                                f"CREATE INDEX IF NOT EXISTS ix_{table}_owner_job ON {table} (owner_id, {job_id})"
+                            ))
                     for table, column_specs in {
                         "gpu_jobs": {"account_id": "VARCHAR(64)", "instance_id": "VARCHAR(64)"},
                         "gpu_executions": {"account_id": "VARCHAR(64)", "instance_id": "VARCHAR(64)"},
@@ -301,6 +377,8 @@ class Repository:
         if model is GpuWorkflowRow:
             kwargs.update(workflow_key=workflow_key, workflow_version=str(workflow_version))
         if model is GpuJobRow:
+            if payload.get("state") in TERMINAL_STATES:
+                compact_input_files(payload.get("snapshot"))
             key = payload.get("idempotency_key") or f"__direct__:{rid}"
             kwargs.update(
                 idempotency_key=key,
@@ -323,7 +401,37 @@ class Repository:
                 stmt = stmt.where(model.owner_id == owner_id)
             return self._row(session.scalar(stmt))
 
-    def list(self, kind, owner_id=None, project_id=None):
+    def _light_jobs(self, stmt):
+        # Project before ORM deserialization. Never materialize historical workflow graphs.
+        if self.store.engine.dialect.name == "postgresql":
+            data = cast(GpuJobRow.data, JSONB).op("-")("snapshot").op("-")("request_body")
+        else:
+            data = type_coerce(func.json_remove(GpuJobRow.data, "$.snapshot", "$.request_body"), JSON)
+        return stmt.options(with_expression(GpuJobRow.data, data))
+
+    @staticmethod
+    def _related_jobs(instance_id, current_job_id, owner_job_id):
+        return select(GpuJobRow).where(
+            GpuJobRow.id.in_([current_job_id, owner_job_id])
+            | (GpuJobRow.instance_id == instance_id)
+            | (GpuJobRow.data["instance_id"].as_string() == instance_id)
+        )
+
+    def related_jobs(self, instance_id, current_job_id, owner_job_id):
+        """Include legacy JSON-only bindings and cross-owner conflicts for orphan checks."""
+        with self.store.db_lock(), self.store.Session() as session:
+            stmt = self._related_jobs(instance_id, current_job_id, owner_job_id)
+            return [self._row(row) for row in session.scalars(self._light_jobs(stmt))]
+
+    def list(
+        self, kind, owner_id=None, project_id=None, *,
+        states: Collection[str] | None = None,
+        include_snapshot: bool = True,
+        job_ids: Collection[str] | None = None,
+        snapshot_fields: Collection[str] = (),
+        job_fields: Collection[str] = (),
+    ):
+        """job_fields projects only identity, state and the requested dotted JSON paths."""
         model = self._model(kind)
         with self.store.db_lock(), self.store.Session() as session:
             stmt = select(model).order_by(model.created_at.desc())
@@ -331,7 +439,37 @@ class Repository:
                 stmt = stmt.where(model.owner_id == owner_id)
             if project_id is not None:
                 stmt = stmt.where(model.project_id == project_id)
-            return [self._row(row) for row in session.scalars(stmt).all()]
+            if states is not None:
+                stmt = stmt.where(model.state.in_(states))
+            if model is GpuJobRow and job_ids is not None:
+                stmt = stmt.where(model.id.in_(job_ids))
+            elif model in (GpuEventRow, GpuExecutionRow) and job_ids is not None:
+                job_id = literal_column(_job_id_sql(self.store.engine.dialect.name), String())
+                stmt = stmt.where(job_id.in_(job_ids))
+            if model is GpuJobRow and job_fields:
+                return [dict(row) for row in session.execute(_project_jobs(stmt, job_fields)).mappings()]
+            if model is GpuJobRow and not include_snapshot:
+                stmt = self._light_jobs(stmt)
+                if snapshot_fields:
+                    paths = [field.split(".") for field in snapshot_fields]
+                    for path in paths:
+                        column = model.data[("snapshot", *path)]
+                        if path[0] in {"prep", "system_smoke", "workflow_smoke"}:
+                            column = column.as_boolean()
+                        stmt = stmt.add_columns(column)
+                    results = []
+                    for row, *values in session.execute(stmt):
+                        result = self._row(row)
+                        for path, value in zip(paths, values):
+                            if value is None:
+                                continue
+                            node = result.setdefault("snapshot", {})
+                            for key in path[:-1]:
+                                node = node.setdefault(key, {})
+                            node[path[-1]] = value
+                        results.append(result)
+                    return results
+            return [self._row(row) for row in session.scalars(stmt)]
 
     def record_gpu_diagnostics(self, job, diagnostics):
         """Save worker-measured devices on the running job, its lease and instance."""
@@ -360,43 +498,67 @@ class Repository:
 
     def update(self, kind, id, patch, owner_id=None):
         model = self._model(kind)
-        with self.store.db_lock(), self.store.Session.begin() as session:
-            stmt = select(model).where(model.id == id)
-            if owner_id is not None:
-                stmt = stmt.where(model.owner_id == owner_id)
-            row = session.scalar(stmt)
-            if row is None:
-                raise KeyError(id)
-            if kind == "workflows" and row.state == "published" and set(patch) - {"active"}:
-                raise ValueError("已发布workflow版本不可覆写")
-            changes = copy.deepcopy(dict(patch))
-            row.data = {**(row.data or {}), **changes}
-            for field in ("account_id", "instance_id", "current_job_id"):
-                if hasattr(model, field) and field in changes:
-                    setattr(row, field, changes[field])
-            if "state" in changes:
-                row.state = changes["state"]
-            if "project_id" in changes:
-                row.project_id = changes["project_id"]
-            if kind == "workflows":
-                if "workflow_key" in changes:
-                    if not isinstance(changes["workflow_key"], str) or not changes["workflow_key"]:
-                        raise ValueError("workflow_key格式无效")
-                    row.workflow_key = changes["workflow_key"]
-                if "workflow_version" in changes:
-                    value = changes["workflow_version"]
-                    if not (
-                        (isinstance(value, int) and not isinstance(value, bool) and value > 0)
-                        or (isinstance(value, str) and value)
-                    ):
-                        raise ValueError("workflow_version格式无效")
-                    row.workflow_version = str(value)
-            row.version += 1
-            row.updated_at = utcnow()
-            if kind=='jobs' and row.data.get('batch_id'):
-                self._refresh_batch(session,row.data['batch_id'],row.owner_id)
-            session.flush()
-            return self._row(row)
+        changes = copy.deepcopy(dict(patch))
+
+        class _VersionConflict(Exception):
+            pass
+
+        for attempt in range(8):
+            try:
+                with self.store.db_lock(), self.store.Session.begin() as session:
+                    stmt = select(model).where(model.id == id)
+                    if owner_id is not None:
+                        stmt = stmt.where(model.owner_id == owner_id)
+                    row = session.scalar(stmt)
+                    if row is None:
+                        raise KeyError(id)
+                    if kind == "workflows" and row.state == "published" and set(changes) - {"active"}:
+                        raise ValueError("已发布workflow版本不可覆写")
+                    expected_version = row.version
+                    merged_data = {**(row.data or {}), **changes}
+                    if model is GpuJobRow and changes.get("state") in TERMINAL_STATES:
+                        compact_input_files(merged_data.get("snapshot"))
+                    values: dict = {
+                        "data": merged_data,
+                        "version": expected_version + 1,
+                        "updated_at": utcnow(),
+                    }
+                    for field in ("account_id", "instance_id", "current_job_id"):
+                        if hasattr(model, field) and field in changes:
+                            values[field] = changes[field]
+                    if "state" in changes:
+                        values["state"] = changes["state"]
+                    if "project_id" in changes:
+                        values["project_id"] = changes["project_id"]
+                    if kind == "workflows":
+                        if "workflow_key" in changes:
+                            if not isinstance(changes["workflow_key"], str) or not changes["workflow_key"]:
+                                raise ValueError("workflow_key格式无效")
+                            values["workflow_key"] = changes["workflow_key"]
+                        if "workflow_version" in changes:
+                            value = changes["workflow_version"]
+                            if not (
+                                (isinstance(value, int) and not isinstance(value, bool) and value > 0)
+                                or (isinstance(value, str) and value)
+                            ):
+                                raise ValueError("workflow_version格式无效")
+                            values["workflow_version"] = str(value)
+                    res = session.execute(
+                        update(model)
+                        .where(model.id == row.id, model.version == expected_version)
+                        .values(**values)
+                    )
+                    if res.rowcount != 1:
+                        raise _VersionConflict
+                    session.expire_all()
+                    if kind == "jobs" and merged_data.get("batch_id"):
+                        self._refresh_batch(session, merged_data["batch_id"], row.owner_id)
+                    fresh = session.scalar(select(model).where(model.id == row.id))
+                    return self._row(fresh)
+            except (_VersionConflict, OperationalError):
+                if attempt == 7:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
 
     def create_job(self, owner_id, body, idempotency_key, *, admitted=None):
         raw = copy.deepcopy(dict(body))
@@ -478,14 +640,14 @@ class Repository:
         batch=session.get(GpuBatchRow,batch_id)
         if not batch or batch.owner_id!=owner_id:
             return
-        jobs=list(session.scalars(select(GpuJobRow).where(
+        jobs=list(session.scalars(select(GpuJobRow.state).where(
             GpuJobRow.owner_id==owner_id,GpuJobRow.id.in_(batch.data.get('job_ids',[])))))
-        counts={state:sum(job.state==state for job in jobs) for state in ('completed','failed','cancelled')}
+        counts={state:jobs.count(state) for state in ('completed','failed','cancelled')}
         finished=sum(counts.values())
         if jobs and finished==len(jobs):
             state=next((name for name,count in counts.items() if count==len(jobs)),'partial')
         else:
-            state='running' if any(job.state!='queued' for job in jobs) else 'queued'
+            state='running' if any(state!='queued' for state in jobs) else 'queued'
         batch.state=state
         batch.data={**batch.data,'state':state,'finished_jobs':finished,'counts':counts}
         batch.version+=1
@@ -562,14 +724,48 @@ class Repository:
                 row.updated_at=utcnow()
             return True
 
-    def handoff_lease(self, owner_id, job_id, next_job_id, lease_id, now):
+    def handoff_lease(
+        self,
+        owner_id,
+        job_id,
+        next_job_id,
+        lease_id,
+        now,
+        *,
+        allow_spec_handoff: bool = False,
+        next_deadline_epoch: float | None = None,
+        budget_config=None,
+        validate_patch=None,
+    ):
         """Transfer a lease under the same admission fence as allocation/bind."""
         with self.store.admission_lock(timeout=1.0) as acquired:
             if not acquired:
                 return False
-            return self._handoff_lease_locked(owner_id, job_id, next_job_id, lease_id, now)
+            return self._handoff_lease_locked(
+                owner_id,
+                job_id,
+                next_job_id,
+                lease_id,
+                now,
+                allow_spec_handoff=allow_spec_handoff,
+                next_deadline_epoch=next_deadline_epoch,
+                budget_config=budget_config,
+                validate_patch=validate_patch,
+            )
 
-    def _handoff_lease_locked(self, owner_id, job_id, next_job_id, lease_id, now):
+    def _handoff_lease_locked(
+        self,
+        owner_id,
+        job_id,
+        next_job_id,
+        lease_id,
+        now,
+        *,
+        allow_spec_handoff: bool = False,
+        next_deadline_epoch: float | None = None,
+        budget_config=None,
+        validate_patch=None,
+    ):
         """Finish old job and transfer exclusive lease ownership in one DB transaction."""
         with self.store.db_lock(), self.store.Session.begin() as session:
             job=session.get(GpuJobRow,job_id)
@@ -635,11 +831,55 @@ class Repository:
                     return False
                 if instance.state in {'deleted', 'unknown', 'releasing', 'cleanup_pending', 'quarantined'}:
                     return False
-            if (job.data.get('compatibility_signature')!=following.data.get('compatibility_signature')
-                    or not job.data.get('compatibility_signature')
-                    or lease.state not in {'active','busy'}
-                    or now>=float(lease.data.get('deadline_epoch') or 0)):
+            target_account = account_id if instance is not None else lease_account
+            handoff_reserved_units = None
+            if budget_config is not None and lease.data.get("provider") == "colab":
+                from .instances import InstanceService, InstanceServiceError
+
+                service = InstanceService(self, clock=lambda: now, config=budget_config)
+                user_policy = service._user_policy(session, owner_id)
+                if user_policy["is_registered"]:
+                    account = service._account_row(session, target_account, owner_id)
+                    if not user_policy["allow_real_gpu"] or account is None or not service._account_legal(
+                        account, owner_id, following.project_id, "colab", allow_pool=True
+                    ):
+                        return False
+                    try:
+                        handoff_reserved_units = service._reserve_budget(session, self._row(following), account, "colab")
+                    except InstanceServiceError:
+                        return False
+            following_req_acct = (following.data or {}).get('requested_account_id') or ((following.data or {}).get('execution_policy') or {}).get('account_id')
+            if following_req_acct not in {None, '', target_account}:
                 return False
+            following_req_inst = (following.data or {}).get('requested_instance_id') or ((following.data or {}).get('execution_policy') or {}).get('instance_id')
+            if following_req_inst and (instance is None or following_req_inst != instance.id):
+                return False
+            if lease.state not in {'active', 'busy'} or now >= float(lease.data.get('deadline_epoch') or 0):
+                return False
+            if allow_spec_handoff:
+                job_provider = (job.data or {}).get('provider') or ((job.data or {}).get('execution_policy') or {}).get('provider') or 'mock'
+                next_provider = (following.data or {}).get('provider') or ((following.data or {}).get('execution_policy') or {}).get('provider') or 'mock'
+                if job_provider != next_provider:
+                    return False
+                next_snap = (following.data or {}).get('snapshot') or {}
+                if (following.data or {}).get('prep') or next_snap.get('prep') or next_snap.get('system_smoke'):
+                    return False
+                if instance is not None and (instance_data.get('manual_stop_requested') or instance_data.get('runtime_deleted')):
+                    return False
+                if ((following.data or {}).get('execution_policy') or {}).get('queue_mode') == 'new_instance':
+                    return False
+            elif (job.data.get('compatibility_signature') != following.data.get('compatibility_signature')
+                    or not job.data.get('compatibility_signature')):
+                return False
+            hard_deadline = instance_data.get('hard_deadline_at') if instance is not None else None
+            hard_source = instance_data.get('hard_deadline_source') if instance is not None else None
+            fixed_hard = hard_deadline if (hard_deadline is not None and hard_source != 'lease_deadline') else None
+            if fixed_hard is not None and now >= float(fixed_hard):
+                return False
+            new_deadline = lease.data.get('deadline_epoch')
+            if next_deadline_epoch is not None:
+                target_deadline = min(float(next_deadline_epoch), float(fixed_hard)) if fixed_hard is not None else float(next_deadline_epoch)
+                new_deadline = max(float(new_deadline or 0), target_deadline)
             execution_id = job.data.get('execution_id')
             execution=session.get(GpuExecutionRow, execution_id) if execution_id else None
             next_execution_id = following.data.get('execution_id')
@@ -666,18 +906,39 @@ class Repository:
             job.data={**job.data,'state':'completed','runtime_deleted':False,'stopped_at':now,
                       **({'instance_id':instance.id,'account_id':account_id} if instance is not None else {})}
             job.state='completed'
+            compact_input_files(job.data.get('snapshot'))
             if instance is not None:
                 job.instance_id = instance.id
                 job.account_id = account_id
-            following.data={**following.data,'lease_id':lease_id,
-                            'deadline_epoch':lease.data['deadline_epoch'],
-                            **({'instance_id':instance.id,'account_id':account_id} if instance is not None else {})}
+            following_patch = {
+                **following.data,
+                **{k: v for k, v in (validate_patch or {}).items()
+                   if k in {"budget_reserved", "simulated_units", "max_runtime_minutes", "validated_epoch", "alloc_retry_at"}},
+                'lease_id': lease_id,
+                'deadline_epoch': new_deadline,
+                'queue_state': None,
+                'queue_gpu': None,
+                'queue_message': None,
+                **({'budget_reserved': float(handoff_reserved_units)} if handoff_reserved_units is not None else {}),
+                **({'instance_id': instance.id, 'account_id': account_id} if instance is not None else {}),
+            }
+            if instance is not None:
+                alias_snapshot = (following.data or {}).get('account_alias_snapshot') or instance_data.get('account_alias_snapshot') or (job.data or {}).get('account_alias_snapshot')
+                if alias_snapshot and not following_patch.get('account_alias_snapshot'):
+                    following_patch['account_alias_snapshot'] = alias_snapshot
+                drive_acct = (following.data or {}).get('drive_account_id') or instance_data.get('drive_account_id') or (job.data or {}).get('drive_account_id')
+                if drive_acct and not following_patch.get('drive_account_id'):
+                    following_patch['drive_account_id'] = drive_acct
+                if fixed_hard is not None or hard_source == 'lease_deadline':
+                    following_patch['hard_deadline_at'] = new_deadline if hard_source == 'lease_deadline' else fixed_hard
+            following.data = following_patch
             if instance is not None:
                 following.instance_id = instance.id
                 following.account_id = account_id
             handle=lease.data.get('handle')
             # Handle ownership must follow the lease owner for every provider (real ones verify it).
             lease.data={**lease.data,'owner_job_id':next_job_id,'current_job_id':next_job_id,
+                        'deadline_epoch':new_deadline,
                         'last_active_at':now,'state':'active',
                         **({'instance_id':instance.id,'account_id':account_id} if instance is not None else {}),
                         **({'handle':retarget_handle(handle,next_job_id)} if isinstance(handle,dict) else {})}
@@ -685,8 +946,31 @@ class Repository:
             if instance is not None:
                 lease.instance_id = instance.id
                 lease.account_id = account_id
-                instance_data.update(current_job_id=next_job_id, instance_id=instance.id, account_id=account_id,
-                                     lease_id=lease_id, last_seen_at=now, runtime_deleted=False, state='allocating')
+                old_job_policy = (job.data or {}).get('execution_policy') or {}
+                old_job_lifecycle = old_job_policy.get('lifecycle') or (job.data or {}).get('lifecycle') or 'save'
+                explicit_override = bool(instance_data.get('retention_overridden')) or (
+                    instance_data.get('retention_mode') in {'retain', 'smart'} and old_job_lifecycle == 'save'
+                )
+                next_policy = (following.data or {}).get('execution_policy') or {}
+                next_lifecycle = next_policy.get('lifecycle') or (following.data or {}).get('lifecycle') or 'save'
+                next_budget_reserved = (
+                    float(instance_data.get('budget_reserved') or 0.0) + float(handoff_reserved_units)
+                    if handoff_reserved_units is not None
+                    else float((following.data or {}).get('budget_reserved') or instance_data.get('budget_reserved') or 0.0)
+                )
+                instance_data.update(
+                    current_job_id=next_job_id,
+                    instance_id=instance.id,
+                    account_id=account_id,
+                    lease_id=lease_id,
+                    last_seen_at=now,
+                    runtime_deleted=False,
+                    state='allocating',
+                    budget_reserved=next_budget_reserved,
+                    **({} if explicit_override else {'retention_mode': next_lifecycle}),
+                    **({'compatibility_signature': following.data['compatibility_signature']} if following.data.get('compatibility_signature') else {}),
+                    **({'hard_deadline_at': new_deadline} if hard_source == 'lease_deadline' else {}),
+                )
                 instance.data = instance_data
                 instance.current_job_id = next_job_id
                 instance.account_id = account_id
@@ -721,6 +1005,8 @@ class Repository:
                 instance.updated_at=utcnow()
             if job.data.get('batch_id'):
                 self._refresh_batch(session,job.data['batch_id'],owner_id)
+            if following.data.get('batch_id') and following.data.get('batch_id') != job.data.get('batch_id'):
+                self._refresh_batch(session,following.data['batch_id'],owner_id)
             return True
 
     @staticmethod
@@ -940,7 +1226,8 @@ class Repository:
                 owner_job_id = lease_data.get("owner_job_id")
                 if not owner_job_id:
                     return None
-                jobs = session.scalars(select(GpuJobRow).where(GpuJobRow.owner_id == owner_id)).all()
+                stmt = self._related_jobs(instance_id, current_job_id, owner_job_id).where(GpuJobRow.owner_id == owner_id)
+                jobs = session.scalars(self._light_jobs(stmt)).all()
                 by_id = {row.id: row for row in jobs}
                 related = [row for row in jobs if row.id in {current_job_id, owner_job_id}
                            or ((row.data or {}).get("instance_id") or row.instance_id) == instance_id]
@@ -1153,57 +1440,627 @@ class Repository:
                 raise
             return existing
 
-    def retry_attempt(self, job_id, owner_id, key):
-        """Requeue a cleaned failed Mock job; immutable snapshot and executions survive."""
-        if not key or len(key)>200:
-            raise ValueError('idempotency key required')
+    def accept_smoke_evidence(self, owner_id, workflow, model, job, assets, tested):
+        """Recheck versions after external file I/O and publish all three changes atomically."""
         with self.store.db_lock(), self.store.Session.begin() as session:
-            job=session.scalar(select(GpuJobRow).where(GpuJobRow.id==job_id,GpuJobRow.owner_id==owner_id).with_for_update())
+            if self.store.engine.dialect.name == "sqlite":
+                session.execute(text("BEGIN IMMEDIATE"))
+
+            def checked(entity, original):
+                row = session.get(entity, original["id"], with_for_update=True)
+                if not row or row.owner_id != owner_id:
+                    raise APIError("NOT_FOUND", "试跑记录或输出已不存在", 404)
+                if row.version != original.get("version", 0):
+                    raise APIError("SMOKE_CHANGED", "验收期间试跑记录发生变化，请刷新后重试", 409)
+                return row
+
+            smoke = checked(GpuJobRow, job)
+            target = checked(GpuWorkflowRow, workflow)
+            reviewed = checked(GpuModelRow, model)
+            for asset in assets:
+                checked(AssetRow, asset)
+            smoke.data = {**smoke.data, "smoke_accepted": True, "acceptance_state": "accepted"}
+            target.data = {
+                **target.data, "smoke_test_passed": True, "smoke_test_kind": "real", "smoke_job_id": smoke.id,
+            }
+            reviewed.data = {
+                **reviewed.data, "enabled": True, "disabled_reason": None,
+                "tested_compute_specs": tested, "enabled_at": time.time(),
+            }
+            for row in (smoke, target, reviewed):
+                row.version += 1
+                row.updated_at = utcnow()
+            session.flush()
+            return self._row(target)
+
+    def delete_jobs(self, owner_id: str, job_ids: list[str], *, delete_outputs: bool = False) -> list[dict]:
+        """Delete history as one unit. Only return file snapshots after a successful commit."""
+        from . import cache_gc
+
+        job_id_set = set(job_ids)
+        with self.store.admission_lock() as acquired:
+            if not acquired:
+                raise APIError("SCHEDULER_BUSY", "调度器繁忙，请稍后重试", 503, True)
+            with self.store.db_lock(), self.store.Session.begin() as session:
+                # SQLite ignores FOR UPDATE. Acquire its write lock before the first read.
+                dialect = self.store.engine.dialect.name
+                if dialect == "sqlite":
+                    session.execute(text("BEGIN IMMEDIATE"))
+                jobs = self._check_job_deletion(session, owner_id, job_ids)
+                source = AssetRow.data["source_job_id"].as_string()
+                legacy = AssetRow.data["gpu_job_id"].as_string()
+                rows = session.scalars(
+                    select(AssetRow).where(
+                        AssetRow.owner_id == owner_id,
+                        source.in_(job_ids) | legacy.in_(job_ids),
+                    ).order_by(AssetRow.id).with_for_update()
+                )
+                assets = []
+                for row in rows:
+                    # An explicit null is an upload. Only legacy rows omit the key.
+                    origin = row.data.get("source_job_id", row.data.get("gpu_job_id"))
+                    if not isinstance(origin, str) or origin not in job_id_set:
+                        continue
+                    if delete_outputs:
+                        assets.append(self.store._row(row))
+                        session.delete(row)
+                    else:
+                        data = dict(row.data)
+                        data.pop("source_job_eviction_ready", None)
+                        if cache_gc.source_job_ready(jobs[origin], self.store, session=session):
+                            data["source_job_eviction_ready"] = True
+                        if data != row.data:
+                            row.data = data
+                            row.version += 1
+                            row.updated_at = utcnow()
+                if assets:
+                    self._check_active_inputs(session, owner_id, {asset["id"] for asset in assets})
+
+                # CU ledgers, reservations, leases and Drive bindings have independent lifetimes.
+                job_id = literal_column(_job_id_sql(dialect), String())
+                for model in (GpuEventRow, GpuExecutionRow):
+                    session.execute(delete(model).where(
+                        model.owner_id == owner_id, job_id.in_(job_ids),
+                    ).execution_options(synchronize_session=False))
+                result = session.execute(delete(GpuJobRow).where(
+                    GpuJobRow.owner_id == owner_id, GpuJobRow.id.in_(job_ids),
+                    GpuJobRow.state.in_(TERMINAL_STATES),
+                ))
+                if result.rowcount != len(job_ids):
+                    raise APIError("JOB_ACTIVE", f"任务 {job_ids[0][:8]} 等状态已变化，请刷新后重试", 409)
+        return assets
+
+    @staticmethod
+    def _check_active_inputs(session, owner_id, asset_ids):
+        from .cache_gc import INPUT_FIELDS, input_asset_ids
+        from .scheduler import ACTIVE_STATES
+
+        stmt = select(GpuJobRow).where(GpuJobRow.owner_id == owner_id, GpuJobRow.state.in_(ACTIVE_STATES))
+        for job in session.execute(_project_jobs(stmt, INPUT_FIELDS)).mappings():
+            for aid in input_asset_ids(job):
+                if isinstance(aid, str) and aid in asset_ids:
+                    raise APIError(
+                        "ASSET_IN_USE", f"作品 {aid[:8]} 正被进行中任务 {job['id'][:8]} 用作参考图，请保留作品", 409,
+                    )
+
+    def _check_job_deletion(self, session, owner_id, job_ids):
+        from .cache_gc import SOURCE_FIELDS
+
+        stmt = select(GpuJobRow).where(
+            GpuJobRow.owner_id == owner_id, GpuJobRow.id.in_(job_ids),
+        ).order_by(GpuJobRow.id).with_for_update()
+        fields = ("lease_id", "claim_token", "claim_until", *SOURCE_FIELDS)
+        jobs = {row["id"]: row for row in session.execute(_project_jobs(stmt, fields)).mappings()}
+        if len(jobs) != len(job_ids):
+            raise APIError("NOT_FOUND", "资源不存在或不属于当前用户", 404)
+        conflicts = self._deletion_conflicts(session, owner_id, jobs, lock=True)
+        for jid in job_ids:
+            if jid in conflicts:
+                raise APIError("JOB_ACTIVE", f"任务 {jid[:8]} {conflicts[jid]}", 409)
+        return jobs
+
+    def protected_archived_jobs(self, owner_id, rows):
+        """Expose only a hint for archive selection. Deletion always rechecks under lock."""
+        archived = [job for job in rows if job.get("archived_at")]
+        blocked = set()
+        if archived:
+            with self.store.db_lock(), self.store.Session() as session:
+                for start in range(0, len(archived), 200):
+                    jobs = {job["id"]: job for job in archived[start:start + 200]}
+                    blocked.update(self._deletion_conflicts(session, owner_id, jobs, lock=False))
+        return blocked
+
+    @staticmethod
+    def _deletion_conflicts(session, owner_id, jobs, *, lock):
+        def read(stmt):
+            return session.execute(stmt.with_for_update() if lock else stmt)
+
+        ids = set(jobs)
+        conflicts = {}
+        now = time.time()
+        for jid, job in jobs.items():
+            if job["state"] not in TERMINAL_STATES:
+                conflicts[jid] = "尚未结束，请先取消后再删除"
+            elif job.get("claim_token") and float(job.get("claim_until") or 0) > now:
+                conflicts[jid] = "仍在收尾，请稍后再删除"
+
+        active = "仍关联活跃实例或租约，请等待释放后再删除"
+        instance = GpuInstanceRow
+        current = instance.data["current_job_id"].as_string()
+        for typed, legacy in read(select(instance.current_job_id, current).where(
+            instance.state.is_distinct_from("deleted"),
+            instance.current_job_id.in_(ids) | current.in_(ids),
+        )):
+            for jid in ids.intersection((typed, legacy)):
+                conflicts.setdefault(jid, active)
+
+        lease = GpuLeaseRow
+        lease_ids = {job["lease_id"] for job in jobs.values() if job.get("lease_id")}
+        owner_job = lease.data["owner_job_id"].as_string()
+        current_job = lease.data["current_job_id"].as_string()
+        legacy_job = lease.data["job_id"].as_string()
+        live = set()
+        for lid, *bindings in read(select(lease.id, owner_job, current_job, legacy_job).where(
+            lease.state.is_distinct_from("deleted"),
+            lease.id.in_(lease_ids) | owner_job.in_(ids) | current_job.in_(ids) | legacy_job.in_(ids),
+        )):
+            live.add(lid)
+            for jid in ids.intersection(bindings):
+                conflicts.setdefault(jid, active)
+        for jid, job in jobs.items():
+            if job.get("lease_id") in live:
+                conflicts.setdefault(jid, active)
+
+        # Issue #6: old handoffs can leave an unconfirmed "deleted" lease.
+        # The watchdog must still verify its owner job before releasing the reservation.
+        orphan = select(owner_job).select_from(lease).join(
+            instance, instance.data["lease_id"].as_string() == lease.id,
+        ).where(
+            instance.state.is_distinct_from("deleted"), owner_job.in_(ids),
+            func.coalesce(lease.data["remote_delete_source"].as_string(), "") == "",
+        )
+        for jid in read(orphan).scalars():
+            conflicts.setdefault(jid, "仍用于核对历史实例的释放状态，请稍后再删除")
+
+        smoke = GpuWorkflowRow.data["smoke_job_id"].as_string()
+        evidence = select(smoke).where(
+            GpuWorkflowRow.owner_id == owner_id,
+            GpuWorkflowRow.data["smoke_test_kind"].as_string() == "real",
+            GpuWorkflowRow.data["smoke_test_passed"].as_boolean().is_(True),
+            smoke.in_(ids),
+        )
+        for jid in read(evidence).scalars():
+            conflicts.setdefault(jid, "的试跑验收记录仍被工作流使用，无法删除")
+        return conflicts
+
+    def set_job_archived(self, job_id: str, owner_id: str, archived: bool):
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            job = session.scalar(
+                select(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id).with_for_update()
+            )
+            if job is None:
+                raise KeyError(job_id)
+            if archived and job.state not in {"completed", "failed", "cancelled"}:
+                raise ValueError("任务结束后才能归档")
+            data = copy.deepcopy(job.data)
+            if bool(data.get("archived_at")) == archived:
+                return self._row(job)
+            if archived:
+                data["archived_at"] = utc_isoformat(utcnow())
+            else:
+                data.pop("archived_at", None)
+            changed = session.execute(
+                update(GpuJobRow).where(
+                    GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id,
+                    GpuJobRow.version == job.version, GpuJobRow.state == job.state,
+                ).values(data=data, version=job.version + 1, updated_at=utcnow())
+                .execution_options(synchronize_session=False)
+            )
+            if changed.rowcount != 1:
+                raise ValueError("任务状态已变化，请刷新后重试")
+            session.refresh(job)
+            return self._row(job)
+
+    @staticmethod
+    def _mcp_cooldown_id(owner_id: str, account_id: str | None) -> str:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, digest(["colab-mcp-cooldown", owner_id, account_id])))
+
+    def mcp_cooldown_until(self, owner_id: str, account_id: str | None) -> float:
+        row = self.get("operations", self._mcp_cooldown_id(owner_id, account_id), owner_id)
+        return float(row["retry_at"]) if row else 0
+
+    def extend_mcp_cooldown(self, owner_id: str, account_id: str | None, retry_at: float) -> None:
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            insert = postgres_insert if self.store.engine.dialect.name == "postgresql" else sqlite_insert
+            now = utcnow()
+            row = GpuOperationRow.__table__
+            statement = insert(row).values(
+                id=self._mcp_cooldown_id(owner_id, account_id), owner_id=owner_id, account_id=account_id,
+                state="mcp_cooldown", data={"retry_at": retry_at}, created_at=now, updated_at=now, version=0,
+            )
+            session.execute(statement.on_conflict_do_update(
+                index_elements=[row.c.id],
+                set_={"data": statement.excluded.data, "updated_at": now, "version": row.c.version + 1},
+                where=row.c.data["retry_at"].as_float() < retry_at,
+            ))
+
+    _RETRY_TRANSIENT_FIELDS = {
+        "execution_id", "lease_id", "outputs", "output_asset_ids", "persisted_outputs", "error_code", "error_message",
+        "cancel_requested", "requested_outcome", "cleanup_final_state", "cleanup_attempts", "cleanup_next_epoch",
+        "upload_attempts", "started_epoch", "stopped_at", "deadline_epoch", "validated_epoch", "budget_reserved",
+        "runtime_deleted", "actual_units", "prep_report", "progress", "awaiting_prep",
+        "instance_completion_recorded", "instance_id", "instance_state", "instance_bound", "instance_label",
+        "requested_instance_id", "account_alias_snapshot", "selection_reason", "allocation_key",
+        "hard_deadline_at", "idle_deadline_at", "retained_until", "retention_mode",
+        "attempt_id", "runtime_id", "request_id", "stage", "worker_timings", "output_bytes",
+        "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
+        "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",
+        "queue_state", "queue_gpu", "queue_message",
+        "claim_token", "claim_until",
+        "ccu_after", "ccu_attribution", "ccu_source",
+    }
+
+    def _prepare_retry_inputs(self, original: dict) -> _RetryInputs:
+        snapshot = original.get("snapshot")
+        files = copy.deepcopy(snapshot.get("input_files")) if isinstance(snapshot, dict) else None
+        owner_id = original["owner_id"]
+        assets = {}
+
+        def own_asset(asset_id):
+            if owner_id is None:
+                return None
+            if asset_id not in assets:
+                assets[asset_id] = self.store.get("assets", asset_id, owner_id)
+            return assets[asset_id]
+
+        restore_input_files({"input_files": files}, original["project_id"], own_asset, self)
+        return _RetryInputs(
+            original["id"], owner_id, original["project_id"], original.get("version", 0), files, assets,
+        )
+
+    @staticmethod
+    def _retry_attempt_provider(data, state):
+        if state not in {"failed", "cancelled"}:
+            raise ValueError("job must be failed or cancelled")
+        provider = data.get("provider", (data.get("execution_policy") or {}).get("provider", "mock"))
+        if provider not in {"mock", "colab"}:
+            raise ValueError("unsupported provider for same-job retry")
+        snapshot = data.get("snapshot") or {}
+        if (
+            data.get("prep")
+            or any(snapshot.get(k) or data.get(k) for k in ("system_smoke", "workflow_smoke", "prep"))
+            or (data.get("request_body") or {}).get("kind")
+        ):
+            raise ValueError("special job requires its confirmation entry")
+        return provider
+
+    def prepare_retry_attempt(self, original: dict, key: str | None) -> _RetryInputs:
+        """Validate and encode compacted reference images before taking admission or write locks."""
+        if not key or len(key) > 200:
+            raise ValueError("idempotency key required")
+        self._retry_attempt_provider(original, original.get("state"))
+        return self._prepare_retry_inputs(original)
+
+    @staticmethod
+    def _auto_retry_allowed(data, state, expected_attempt_id):
+        return (
+            state in {"cleaning_up", "cleanup_pending", "failed"} and not data.get("cancel_requested")
+            and (expected_attempt_id is ... or data.get("attempt_id") == expected_attempt_id)
+        )
+
+    def _prepare_auto_retry(self, job_id, owner_id, expected_attempt_id):
+        original = self.get("jobs", job_id, owner_id)
+        if original is None or original["owner_id"] != owner_id:
+            raise KeyError(job_id)
+        if not self._auto_retry_allowed(original, original.get("state"), expected_attempt_id):
+            return None
+        return self._prepare_retry_inputs(original)
+
+    @staticmethod
+    def _has_retry_lease(session, job_id, owner_id):
+        return session.scalar(
+            select(GpuLeaseRow.id).where(
+                GpuLeaseRow.owner_id == owner_id,
+                GpuLeaseRow.data["owner_job_id"].as_string() == job_id,
+                GpuLeaseRow.state.is_distinct_from("deleted"),
+            ).limit(1)
+        ) is not None
+
+    @staticmethod
+    def _retry_data(job, prepared):
+        if (job.id, job.owner_id, job.project_id, job.version) != (
+            prepared.job_id, prepared.owner_id, prepared.project_id, prepared.version,
+        ):
+            raise ValueError("job changed while preparing retry")
+        data = copy.deepcopy(job.data)
+        if prepared.assets:
+            data["snapshot"]["input_files"] = prepared.files
+        return data
+
+    def _recheck_retry_assets(self, session, job, prepared):
+        for asset_id, original in prepared.assets.items():
+            row = session.scalar(
+                select(AssetRow).where(AssetRow.id == asset_id, AssetRow.owner_id == job.owner_id)
+                .with_for_update(read=True)
+            )
+            asset = self.store._row(row)
+            validate_input_asset(asset, job.project_id)
+            if any(asset.get(field) != original.get(field) for field in ("storage_key", "mime", "sha256")):
+                raise APIError("INPUT_ASSET_CHANGED", "参考图内容已变更，请重新选择参考图", 409)
+
+    def retry_attempt(
+        self, job_id, owner_id, key, *, policy_update: dict | None = None, prepared_inputs: _RetryInputs | None = None,
+    ):
+        """Requeue a cleaned failed/cancelled job in-place; immutable snapshot and executions survive."""
+        if not key or len(key) > 200:
+            raise ValueError("idempotency key required")
+        if prepared_inputs is None:
+            original = self.get("jobs", job_id, owner_id)
+            if original is None or original["owner_id"] != owner_id:
+                raise KeyError(job_id)
+            if key in (original.get("attempt_retry_keys") or []):
+                return original
+            prepared_inputs = self.prepare_retry_attempt(original, key)
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            job = session.scalar(
+                select(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id).with_for_update()
+            )
             if not job:
                 raise KeyError(job_id)
-            data=copy.deepcopy(job.data)
-            keys=data.get('attempt_retry_keys') or []
+            data = job.data
+            keys = data.get("attempt_retry_keys") or []
             if key in keys:
                 return self._row(job)
-            if job.state not in {'failed','cancelled'}:
-                raise ValueError('job must be failed or cancelled')
-            if data.get('provider',(data.get('execution_policy') or {}).get('provider','mock'))!='mock':
-                raise ValueError('same-job retry is currently Mock only')
-            snapshot=data.get('snapshot') or {}
-            if data.get('prep') or any(snapshot.get(k) or data.get(k) for k in ('system_smoke','workflow_smoke','prep')) or (data.get('request_body') or {}).get('kind'):
-                raise ValueError('special job requires its confirmation entry')
-            leases=session.scalars(select(GpuLeaseRow).where(GpuLeaseRow.owner_id==owner_id)).all()
-            if any(row.data.get('owner_job_id')==job_id and row.state!='deleted' for row in leases):
-                raise ValueError('lease cleanup must be confirmed before retry')
-            history=data.get('attempt_history') or []
-            history.append({k:copy.deepcopy(v) for k,v in data.items() if k not in {'snapshot','request_body','attempt_history','attempt_retry_keys'}})
-            transient={
-                'execution_id','lease_id','outputs','output_asset_ids','persisted_outputs','error_code','error_message',
-                'cancel_requested','requested_outcome','cleanup_final_state','cleanup_attempts','cleanup_next_epoch',
-                'upload_attempts','started_epoch','stopped_at','deadline_epoch','validated_epoch','budget_reserved',
-                'runtime_deleted','actual_units','prep_report','progress','awaiting_prep',
-                'instance_completion_recorded','instance_id','instance_state','instance_bound','account_id',
-                'requested_instance_id',
-                'account_alias_snapshot','selection_reason','allocation_key','attempt_id','runtime_id','request_id',
-                'stage','worker_timings','output_bytes','started_at','finished_at','poll_retry_count','poll_retry_at',
-                'gpu_reported','gpu_diagnostics',
-            }
-            for k in transient:
-                data.pop(k,None)
-            policy=data.get('execution_policy')
-            if isinstance(policy, Mapping) and ('instance_id' in policy or 'requested_instance_id' in policy):
-                data['execution_policy']={**policy,'instance_id':None,'requested_instance_id':None}
-            data.update(state='queued',attempt_history=history,attempt_retry_keys=[*keys,key],attempt_id=key)
-            job.data=data
-            job.state='queued'
+            provider = self._retry_attempt_provider(data, job.state)
+            data = self._retry_data(job, prepared_inputs)
+            history = data.get("attempt_history") or []
+            history.append(
+                {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
+            )
+            for k in self._RETRY_TRANSIENT_FIELDS | {
+                "account_id", "archived_at", "exhausted_spec_keys", "alloc_retry_count", "alloc_retry_at",
+                "requested_spec", "avoid_instance_ids", "drive_account_id", "prep_job_id", "prep_seconds",
+            }:
+                data.pop(k, None)
+            if policy_update is not None:
+                data["execution_policy"] = copy.deepcopy(policy_update["execution_policy"])
+                data["requested_account_id"] = policy_update.get("requested_account_id")
+                data["requested_instance_id"] = policy_update.get("requested_instance_id")
+                if policy_update.get("drive_account_id"):
+                    data["drive_account_id"] = policy_update["drive_account_id"]
+                if policy_update.get("max_runtime_minutes") is not None:
+                    data["max_runtime_minutes"] = int(policy_update["max_runtime_minutes"])
+                for field in ("estimated_units", "unit_rate", "budget_units"):
+                    if field in policy_update:
+                        data[field] = policy_update[field]
+            else:
+                policy = data.get("execution_policy")
+                if isinstance(policy, Mapping) and (
+                    "instance_id" in policy or "requested_instance_id" in policy or policy.get("allocation") == "existing"
+                ):
+                    data["execution_policy"] = {
+                        **policy,
+                        "instance_id": None,
+                        "requested_instance_id": None,
+                        **({"allocation": "auto"} if policy.get("allocation") == "existing" else {}),
+                    }
+            data.update(state="queued", attempt_history=history, attempt_retry_keys=[*keys, key], attempt_id=key)
+            # SQLite ignores FOR UPDATE, so also fence concurrent writes by version.
+            result = session.execute(
+                update(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.version == job.version).values(
+                    data=data, state="queued", instance_id=None, account_id=None,
+                    version=job.version + 1, updated_at=utcnow(),
+                )
+            )
+            if result.rowcount != 1:
+                current = session.get(GpuJobRow, job_id, populate_existing=True)
+                if current and key in (current.data.get("attempt_retry_keys") or []):
+                    return self._row(current)
+                raise ValueError("job changed while preparing retry")
+            # Recheck against the same transaction that publishes the retry.
+            if self._has_retry_lease(session, job_id, owner_id):
+                raise ValueError("lease cleanup must be confirmed before retry")
+            self._recheck_retry_assets(session, job, prepared_inputs)
+            retry_msg = (
+                "Mock retry attempt queued; previous evidence retained"
+                if provider == "mock"
+                else (
+                    "已更新云参数并原地重新入队重试，保留上次失败记录"
+                    if policy_update is not None
+                    else "任务已原地重新入队重试，保留上次失败记录"
+                )
+            )
+            session.add(
+                GpuEventRow(
+                    id=str(uuid.uuid4()),
+                    owner_id=owner_id,
+                    project_id=job.project_id,
+                    state="queued",
+                    version=0,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                    data={"job_id": job_id, "state": "queued", "message": retry_msg},
+                )
+            )
+            if data.get("batch_id"):
+                self._refresh_batch(session, data["batch_id"], owner_id)
+            session.flush()
+            return self._row(job)
+
+    def requeue_allocation_retry(
+        self,
+        job_id: str,
+        owner_id: str,
+        *,
+        retry_count: int,
+        retry_at: float,
+        queue_gpu: str,
+        message: str,
+        queue_state: str = "allocation_retry",
+        reset_exhausted: bool = False,
+        avoid_instance_id: str | None = None,
+        expected_attempt_id=...,
+    ):
+        """Atomically requeue a cleaned capacity/create-failed Colab job after a cooldown backoff."""
+        retry_key = f"alloc-retry-{retry_count}-{uuid.uuid4().hex[:12]}"
+        prepared = self._prepare_auto_retry(job_id, owner_id, expected_attempt_id)
+        if prepared is None:
+            return None
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            job = session.scalar(
+                select(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id).with_for_update()
+            )
+            if not job:
+                raise KeyError(job_id)
+            if job.version != prepared.version or not self._auto_retry_allowed(job.data, job.state, expected_attempt_id):
+                return None
+            if self._has_retry_lease(session, job_id, owner_id):
+                return None
+            data = self._retry_data(job, prepared)
+            policy = data.get("execution_policy")
+            # Preserve an explicit user-pinned account, but clear any auto-selected
+            # account so subsequent retries can fail over across the owner's pool.
+            explicit_account = data.get("requested_account_id") or (
+                policy.get("account_id") if isinstance(policy, Mapping) else None
+            )
+            account_id = explicit_account or None
+            data["account_id"] = account_id
+            keys = data.get("attempt_retry_keys") or []
+            history = data.get("attempt_history") or []
+            history.append(
+                {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
+            )
+            # Keep bounded audit tails so unlimited retries (-1) never bloat the SQLite JSON payload.
+            if len(history) > 30:
+                history = history[-30:]
+            next_keys = [*keys, retry_key]
+            if len(next_keys) > 50:
+                next_keys = next_keys[-50:]
+            for k in self._RETRY_TRANSIENT_FIELDS:
+                data.pop(k, None)
+            if avoid_instance_id:
+                avoid = [item for item in (data.get("avoid_instance_ids") or []) if item != avoid_instance_id]
+                avoid.append(avoid_instance_id)
+                data["avoid_instance_ids"] = avoid[-20:]
+            if reset_exhausted:
+                data.pop("exhausted_spec_keys", None)
+                data.pop("requested_spec", None)
+            policy = data.get("execution_policy")
+            if isinstance(policy, Mapping) and (
+                "instance_id" in policy or "requested_instance_id" in policy or policy.get("allocation") == "existing"
+            ):
+                data["execution_policy"] = {
+                    **policy,
+                    "instance_id": None,
+                    "requested_instance_id": None,
+                    **({"allocation": "auto"} if policy.get("allocation") == "existing" else {}),
+                }
+            data.update(
+                state="waiting_for_capacity",
+                alloc_retry_count=retry_count,
+                alloc_retry_at=retry_at,
+                queue_state=queue_state,
+                queue_gpu=queue_gpu,
+                queue_message=message,
+                attempt_history=history,
+                attempt_retry_keys=next_keys,
+                attempt_id=retry_key,
+            )
+            job.data = data
+            job.state = "waiting_for_capacity"
             job.instance_id = None
-            job.account_id = None
-            job.version+=1
-            job.updated_at=utcnow()
-            session.add(GpuEventRow(id=str(uuid.uuid4()),owner_id=owner_id,project_id=job.project_id,state='queued',
-                version=0,created_at=utcnow(),updated_at=utcnow(),data={'job_id':job_id,'state':'queued','message':'Mock retry attempt queued; previous evidence retained'}))
-            if data.get('batch_id'):
-                self._refresh_batch(session,data['batch_id'],owner_id)
+            job.account_id = account_id
+            job.version += 1
+            job.updated_at = utcnow()
+            self._recheck_retry_assets(session, job, prepared)
+            session.add(
+                GpuEventRow(
+                    id=str(uuid.uuid4()),
+                    owner_id=owner_id,
+                    project_id=job.project_id,
+                    state="waiting_for_capacity",
+                    version=0,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                    data={"job_id": job_id, "state": "waiting_for_capacity", "message": message},
+                )
+            )
+            if data.get("batch_id"):
+                self._refresh_batch(session, data["batch_id"], owner_id)
+            session.flush()
+            return self._row(job)
+
+    def requeue_spec_fallback(
+        self,
+        job_id: str,
+        owner_id: str,
+        exhausted_spec_keys: list[str],
+        next_spec: dict,
+        message: str,
+        *,
+        expected_attempt_id=...,
+    ):
+        """Atomically requeue a cleaned capacity-failed Colab job onto a fallback GPU spec."""
+        retry_key = f"spec-fallback-{len(exhausted_spec_keys)}-{uuid.uuid4().hex[:12]}"
+        prepared = self._prepare_auto_retry(job_id, owner_id, expected_attempt_id)
+        if prepared is None:
+            return None
+        with self.store.db_lock(), self.store.Session.begin() as session:
+            job = session.scalar(
+                select(GpuJobRow).where(GpuJobRow.id == job_id, GpuJobRow.owner_id == owner_id).with_for_update()
+            )
+            if not job:
+                raise KeyError(job_id)
+            if job.version != prepared.version or not self._auto_retry_allowed(job.data, job.state, expected_attempt_id):
+                return None
+            if self._has_retry_lease(session, job_id, owner_id):
+                return None
+            data = self._retry_data(job, prepared)
+            # GPU fallback keeps the selected Google identity across validation
+            # and the next instance allocation. Older rows may store it only in
+            # the typed column.
+            account_id = job.account_id or data.get("account_id")
+            if account_id is not None:
+                data["account_id"] = account_id
+            keys = data.get("attempt_retry_keys") or []
+            history = data.get("attempt_history") or []
+            history.append(
+                {k: copy.deepcopy(v) for k, v in data.items() if k not in {"snapshot", "request_body", "attempt_history", "attempt_retry_keys"}}
+            )
+            for k in self._RETRY_TRANSIENT_FIELDS:
+                data.pop(k, None)
+            policy = data.get("execution_policy")
+            if isinstance(policy, Mapping) and ("instance_id" in policy or "requested_instance_id" in policy):
+                data["execution_policy"] = {**policy, "instance_id": None, "requested_instance_id": None}
+            data.update(
+                state="queued",
+                exhausted_spec_keys=list(exhausted_spec_keys),
+                requested_spec=copy.deepcopy(next_spec),
+                attempt_history=history,
+                attempt_retry_keys=[*keys, retry_key],
+                attempt_id=retry_key,
+            )
+            job.data = data
+            job.state = "queued"
+            job.instance_id = None
+            job.account_id = account_id
+            job.version += 1
+            job.updated_at = utcnow()
+            self._recheck_retry_assets(session, job, prepared)
+            session.add(
+                GpuEventRow(
+                    id=str(uuid.uuid4()),
+                    owner_id=owner_id,
+                    project_id=job.project_id,
+                    state="queued",
+                    version=0,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                    data={"job_id": job_id, "state": "queued", "message": message},
+                )
+            )
+            if data.get("batch_id"):
+                self._refresh_batch(session, data["batch_id"], owner_id)
             session.flush()
             return self._row(job)
 
@@ -1266,9 +2123,19 @@ class Repository:
             session.flush()
             return self._row(job)
 
-    def transition_job(self, job_id, owner_id, state, message, patch, now, expected_state=None, expected_execution_id=...):
+    def transition_job(
+        self,
+        job_id,
+        owner_id,
+        state,
+        message,
+        patch,
+        now,
+        expected_state=None,
+        expected_execution_id=...,
+        expected_attempt_id=...,
+    ):
         """Commit job, execution, batch aggregate and audit event together."""
-        terminal={'completed','failed','cancelled'}
         progress=patch.get('progress')
         if progress is not None and (isinstance(progress,bool) or not isinstance(progress,(int,float)) or not 0<=progress<=1):
             raise ValueError('progress必须在0到1之间')
@@ -1280,14 +2147,21 @@ class Repository:
                 return self._row(job)
             if expected_execution_id is not ... and job.data.get('execution_id')!=expected_execution_id:
                 return self._row(job)
-            if job.state in terminal:
+            if expected_attempt_id is not ... and job.data.get('attempt_id')!=expected_attempt_id:
+                return self._row(job)
+            if job.state in TERMINAL_STATES:
                 return self._row(job)
             job.state=state
             job.data={**job.data,**copy.deepcopy(patch),'state':state}
+            if state in TERMINAL_STATES:
+                compact_input_files(job.data.get('snapshot'))
+            for field in ("account_id", "instance_id"):
+                if field in patch:
+                    setattr(job, field, patch[field])
             job.version+=1
             job.updated_at=utcnow()
             execution_id=job.data.get('execution_id')
-            if execution_id and state in terminal|{'running','uploading'}:
+            if execution_id and state in TERMINAL_STATES|{'running','uploading'}:
                 execution=session.get(GpuExecutionRow,execution_id)
                 if execution and execution.owner_id!=owner_id:
                     raise ValueError('execution owner mismatch')
@@ -1295,7 +2169,7 @@ class Repository:
                     raise ValueError('execution job identity mismatch')
                 if execution:
                     changes={'state':state}
-                    if state in terminal:
+                    if state in TERMINAL_STATES:
                         changes.update(finished_at=now,error_code=job.data.get('error_code'))
                     execution.state=state
                     execution.data={**execution.data,**changes}

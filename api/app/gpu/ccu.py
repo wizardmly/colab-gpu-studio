@@ -15,10 +15,13 @@ import json
 import logging
 import os
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from app.config import settings
+
+from .scheduler import ACTIVE_STATES
 
 log = logging.getLogger(__name__)
 
@@ -27,8 +30,6 @@ MAX_ANOMALIES = 20
 ACTIVE_LEASE_STATES = frozenset(
     {"creating", "active", "busy", "idle", "cleanup_pending", "quarantined", "releasing"}
 )
-TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled", "expired"})
-
 _BALANCE_KEYS = (
     "paidComputeUnitsBalance",
     "paid_compute_units_balance",
@@ -93,9 +94,12 @@ def sample_account_balance(repo, owner_id: str, account_id: str | None, *, timeo
         return None
     provider = None
     try:
+        from app.users import credential_owner_for_account
+
         from .colab import GoogleColabProvider
 
-        provider = GoogleColabProvider(repo, owner_id, account_id=account_id, timeout=timeout)
+        cred_owner = credential_owner_for_account(repo, owner_id, account_id)
+        provider = GoogleColabProvider(repo, cred_owner, account_id=account_id, timeout=timeout)
         payload = provider.subscription()
         sample = normalize_subscription(payload)
         if sample["balance"] is None:
@@ -124,7 +128,8 @@ def active_lease_count(repo, owner_id: str, account_id: str | None, *, exclude_l
     if not account_id:
         return 0
     total = 0
-    for lease in repo.list("leases", owner_id):
+    # Scan across all owners because a shared pool Google account can serve multiple users.
+    for lease in repo.list("leases"):
         if lease.get("account_id") != account_id:
             continue
         if lease.get("state") not in ACTIVE_LEASE_STATES:
@@ -135,17 +140,14 @@ def active_lease_count(repo, owner_id: str, account_id: str | None, *, exclude_l
     return total
 
 
+def _active_job_counts(repo):
+    return Counter(
+        row.get("account_id") for row in repo.list("jobs", states=ACTIVE_STATES, include_snapshot=False)
+    )
+
+
 def active_job_count(repo, owner_id: str, account_id: str | None) -> int:
-    if not account_id:
-        return 0
-    total = 0
-    for job in repo.list("jobs", owner_id):
-        if job.get("account_id") != account_id:
-            continue
-        if job.get("state") in TERMINAL_JOB_STATES:
-            continue
-        total += 1
-    return total
+    return _active_job_counts(repo)[account_id] if account_id else 0
 
 
 def reconcile(before: Any, after: Any) -> float | None:
@@ -219,29 +221,46 @@ def _detect(snapshots: dict[str, dict], previous: list[dict], now: float) -> lis
     return anomalies[:MAX_ANOMALIES]
 
 
-def tick_ccu(repo, owner_id: str, *, sampler=None, now: float | None = None) -> dict[str, Any]:
-    """Refresh per-account balance snapshots and idle-runtime anomalies."""
+def tick_ccu(repo, owner_id: str | None = None, *, sampler=None, now: float | None = None) -> dict[str, Any]:
+    """Always refresh all owners together, even for legacy callers passing an owner id."""
     sample = sampler or maybe_sample_balance
     moment = time.time() if now is None else now
     state = read_state()
     previous = state.get("anomalies") or []
     snapshots: dict[str, dict] = {}
 
-    for account in repo.list("accounts", owner_id):
-        account_id = account.get("account_id")
-        if not account_id or account.get("enabled") is False:
-            continue
-        if account.get("provider", "colab") != "colab":
-            continue
+    # Legacy Google accounts predate the provider field. Mock accounts are always explicit.
+    accounts = [
+        account for account in repo.list("accounts")
+        if account.get("owner_id") and account.get("account_id")
+        and account.get("provider", "colab") == "colab" and not account.get("is_mock")
+        and account.get("enabled") is not False and not account.get("removed")
+    ]
+    if not accounts and not state.get("snapshots") and not any(
+        isinstance(item, dict) and not item.get("resolved_at") for item in previous
+    ):
+        return state
+    # A shared pool account may be busy on behalf of a different owner.
+    jobs = _active_job_counts(repo) if accounts else Counter()
+    leases = Counter(
+        row.get("account_id") for row in repo.list("leases", states=ACTIVE_LEASE_STATES)
+    ) if accounts else Counter()
+    for account in accounts:
+        owner_id, account_id = account["owner_id"], account["account_id"]
         sample_value = sample(repo, owner_id, account_id)
+        last = state.get("snapshots", {}).get(account_id)
+        if sample_value is None and last:
+            # A failed poll is not evidence that a previously idle assignment stopped.
+            snapshots[account_id] = {**last, "error": "sample_failed"}
+            continue
         snapshot = {
             "alias": account.get("alias"),
             "balance": (sample_value or {}).get("balance"),
             "rate": (sample_value or {}).get("rate"),
             "assignments": (sample_value or {}).get("assignments"),
             "sampled_at": (sample_value or {}).get("at"),
-            "active_jobs": active_job_count(repo, owner_id, account_id),
-            "active_leases": active_lease_count(repo, owner_id, account_id),
+            "active_jobs": jobs[account_id],
+            "active_leases": leases[account_id],
         }
         if sample_value is None:
             snapshot["error"] = "sample_failed"

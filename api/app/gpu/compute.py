@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import os
+import wave
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -38,6 +41,9 @@ class GpuConfig:
     max_job_units: float = 5.0
     create_retries: int = 2
     create_timeout_seconds: float = 30.0
+    capacity_retries: int = 0
+    capacity_retry_base_seconds: float = 15.0
+    capacity_retry_max_seconds: float = 60.0
     cleanup_retry_base_seconds: float = 2.0
     cleanup_retry_max_seconds: float = 300.0
     claim_ttl_seconds: float = 120.0
@@ -88,6 +94,9 @@ class GpuConfig:
             max_job_units=cls._number("GPU_MAX_JOB_UNITS", 5),
             create_retries=retries,
             create_timeout_seconds=cls._number("GPU_CREATE_TIMEOUT_SECONDS", 30),
+            capacity_retries=max(0, int(cls._number("GPU_CAPACITY_RETRIES", 5))),
+            capacity_retry_base_seconds=max(0.0, cls._number("GPU_CAPACITY_RETRY_BASE_SECONDS", 15)),
+            capacity_retry_max_seconds=max(0.0, cls._number("GPU_CAPACITY_RETRY_MAX_SECONDS", 60)),
             cleanup_retry_base_seconds=max(0.0, cls._number("GPU_CLEANUP_RETRY_BASE_SECONDS", 2)),
             cleanup_retry_max_seconds=max(0.0, cls._number("GPU_CLEANUP_RETRY_MAX_SECONDS", 300)),
             claim_ttl_seconds=max(1.0, cls._number("GPU_CLAIM_TTL_SECONDS", 120)),
@@ -209,6 +218,36 @@ class MockColabProvider:
         return True
 
 
+def _mock_audio_output(fmt: str) -> dict:
+    """1.2 seconds of stereo silence, decodable without a server-side codec dependency."""
+    if fmt == "wav":
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(57600 * 4))
+        mime, content = "audio/wav", buffer.getvalue()
+    elif fmt == "flac":
+        # FLAC STREAMINFO + constant frames encoded from the same PCM (no tags or padding).
+        mime = "audio/flac"
+        content = base64.b64decode(
+            "ZkxhQ4AAACISABIAAAAOAAAOC7gC8AAA4QBj/3eaMQjgAwHSqZZEQy1x//haGADWAAAAAAAABmb/+FoY"
+            "AdEAAAAAAACRE//4WhgC2AAAAAAAAKiJ//haGAPfAAAAAAAAP/z/+FoYBMoAAAAAAADbvf/4WhgFzQAA"
+            "AAAAAEzI//haGAbEAAAAAAAAdVL/+FoYB8MAAAAAAADiJ//4WhgI7gAAAAAAAD3V//haGAnpAAAAAAAA"
+            "qqD/+FoYCuAAAAAAAACTOv/4WhgL5wAAAAAAAARP//hKGAxQAAAAAAAASXo="
+        )
+    elif fmt == "mp3":
+        # 50 MPEG-1 Layer III frames at 128 kbps / 48 kHz, zero granule data.
+        mime, content = "audio/mpeg", (b"\xff\xfb\x94\x00" + bytes(380)) * 50
+    else:
+        raise ComputeError("unsupported mock audio format")
+    return {
+        "filename": f"mock-output.{fmt}",
+        "content": content,
+        "mime": mime,
+        "metadata": {"mock": True, "label": "MOCK", "duration_seconds": 1.2, "sample_rate": 48000, "channels": 2},
+    }
+
+
 class MockGPUExecutor:
     """Deterministic executor; execution IDs make start idempotent across restart."""
 
@@ -230,7 +269,7 @@ class MockGPUExecutor:
         self.fail_on_poll = bool(faults.get("poll", fail_on_poll))
         # Valid 1x1 PNG so the independent asset validator accepts the mock
         # artifact; the metadata and filename also visibly identify MOCK.
-        self.output = output or __import__("base64").b64decode(
+        self.output = output or base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         )
         self.started: list[str] = []
@@ -295,12 +334,16 @@ class MockGPUExecutor:
         from .mock_sessions import MockWorkerSessions
         MockWorkerSessions.finish(state['runtime'],state['owner_id'],job['execution_id'])
         self._active = max(0, self._active - 1)
-        output = {
-            "filename": "mock-output.png",
-            "content": state["output"],
-            "mime": "image/png",
-            "metadata": {"mock": True, "label": "MOCK"},
-        }
+        snapshot = job.get("snapshot") or {}
+        if (snapshot.get("manifest") or {}).get("modality") == "audio" and not snapshot.get("prep"):
+            output = _mock_audio_output((snapshot.get("resolved_params") or {}).get("output_format", "mp3"))
+        else:
+            output = {
+                "filename": "mock-output.png",
+                "content": state["output"],
+                "mime": "image/png",
+                "metadata": {"mock": True, "label": "MOCK"},
+            }
         self.outputs.append(output)
         timings = {"warm_reuse": 0.0} if state.get("restore_skipped") else {"restore_weights": 0.0}
         return {"state": "completed", "outputs": [output], "timings": timings}
@@ -333,6 +376,14 @@ class DisabledExecutor:
         raise ProviderUnavailable("real GPU executor is disabled")
 
 
+def _job_account_id(job: dict) -> str | None:
+    policy = job.get("execution_policy") or {}
+    return (
+        job.get("account_id") or job.get("requested_account_id")
+        or policy.get("account_id") or policy.get("requested_account_id")
+    )
+
+
 def default_provider_factory(
     job: dict, config: GpuConfig | None = None, *, store=None, owner_id: str | None = None
 ):
@@ -345,7 +396,10 @@ def default_provider_factory(
     if name == "colab":
         from .colab import GoogleColabProvider
 
-        return GoogleColabProvider(store, owner_id or job.get("owner_id"), account_id=job.get("account_id"))
+        return GoogleColabProvider(
+            store, owner_id or job.get("owner_id"), account_id=_job_account_id(job),
+            **({"lease_id": job["lease_id"]} if job.get("lease_id") else {}),
+        )
     return DisabledProvider(f"unknown GPU provider: {name}")
 
 
@@ -378,7 +432,7 @@ def _mcp_executor(job: dict, *, store=None, owner_id: str | None = None):
     return MCPGPUExecutor.from_environment(
         store=store,
         owner_id=owner_id or job.get("owner_id"),
-        account_id=job.get("account_id"),
+        account_id=_job_account_id(job),
     )
 
 

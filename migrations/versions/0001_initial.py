@@ -1,7 +1,8 @@
 """Independent initial database; no changes to Atelier tables."""
 from alembic import op
 from app.db import Base
-from app.gpu import repository
+from app.gpu import repository  # noqa: F401 - register GPU tables
+
 revision = '0001_initial'
 down_revision = None
 branch_labels = None

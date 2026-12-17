@@ -11,9 +11,12 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -22,8 +25,10 @@ import httpx
 
 from app.security import decrypt_secret
 
+from .colab import _GoogleAdapter
 from .google import GoogleService
-from .runtime_worker import MAX_OUTPUT_BYTES
+from .inline_outputs import MAX_INLINE_OUTPUT_BYTES, inline_content
+from .runtime_logs import MAX_LOG_BYTES
 
 log = logging.getLogger("studio.mcp")
 MCP_ENDPOINT = "https://colaboratory.googleapis.com/mcp"
@@ -42,6 +47,30 @@ class MCPTransient(MCPError):
     """Colab answered "unavailable"; every call made here is idempotent, so it is retried."""
 
 
+class MCPRateLimited(MCPTransient):
+    def __init__(self, message: str, headers: Any = None):
+        super().__init__(message)
+        self.retry_after = 0
+        value = (headers or {}).get("retry-after", "").strip()
+        try:
+            if re.fullmatch(r"[0-9]+", value):
+                seconds = float(value)
+            else:
+                retry_at = parsedate_to_datetime(value)
+                if retry_at.tzinfo is None:
+                    retry_at = retry_at.replace(tzinfo=timezone.utc)
+                seconds = retry_at.timestamp() - time.time()
+            if math.isfinite(seconds):
+                self.retry_after = max(0, math.ceil(seconds))
+        except (ValueError, OverflowError, TypeError, OSError):
+            pass
+
+
+class MCPSessionMissing(MCPError):
+    """The remote session must be recreated on its existing runtime."""
+
+
+_SESSION_MISSING = re.compile(r"session[^\n]{0,100}(?:not found|does not exist|expired)", re.I)
 _TRANSIENT = re.compile(r"unavailable|\b503\b|deadline|timed? ?out|temporar", re.I)
 _SECRET = re.compile(r"(ya29\.[\w.-]+|Bearer\s+\S+|[A-Za-z0-9_-]{40,})")
 
@@ -120,7 +149,7 @@ else:
         _payload.write_bytes(_base64.b64decode({payload_b64!r}))
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved"}}, sort_keys=True), encoding="utf-8")
         _log_handle = _log.open("ab")
-        _proc = _subprocess.Popen([_sys.executable, str(_worker), str(_payload)], cwd=str(_dir),
+        _proc = _subprocess.Popen([_sys.executable, "-u", str(_worker), str(_payload)], cwd=str(_dir),
                                   stdin=_subprocess.DEVNULL, stdout=_log_handle, stderr=_subprocess.STDOUT,
                                   shell=False, start_new_session=True)
         _log_handle.close()
@@ -131,69 +160,105 @@ print(_json.dumps(_result, separators=(",", ":")))
 
 
 def build_poll_code(execution_id: str) -> str:
-    """Return a read-only status reader with a hard 100MB output bound."""
+    """Return a read-only status reader with a separate bound for legacy inline outputs."""
     execution_id = _uuid4(execution_id)
     encoded = base64.b64encode(execution_id.encode()).decode("ascii")
     return f"""# Colab GPU Studio fixed read-only recovery probe.
 import base64 as _base64
 import json as _json
+import time as _time
 from pathlib import Path as _Path
 
 _execution_id = _base64.b64decode({encoded!r}).decode("ascii")
-_dir = _Path("/content/ai-studio") / _execution_id
+_dir = _Path(r"/content/ai-studio") / _execution_id
 _status_path = _dir / "status.json"
 _meta_path = _dir / "meta.json"
-_limit = 100 * 1024 * 1024
+_limit = {MAX_INLINE_OUTPUT_BYTES}
 _result = {{"execution_id": _execution_id, "state": "running", "outputs": []}}
-if not _status_path.exists():
+_status = _json.loads(_status_path.read_text(encoding="utf-8")) if _status_path.exists() else {{}}
+if not isinstance(_status, dict):
+    _status = {{}}
+if not _status:
     _result["marker"] = (_dir / "marker.json").exists()
-else:
-    _status = _json.loads(_status_path.read_text(encoding="utf-8"))
-    if isinstance(_status, dict):
-        _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "gpu_diagnostics") if key in _status}})
-    if _result.get("state") == "completed" and _meta_path.exists():
-        _meta = _json.loads(_meta_path.read_text(encoding="utf-8"))
-        _artifacts = _meta.get("artifacts") if isinstance(_meta, dict) else None
-        if isinstance(_artifacts, list):
-            if len(_artifacts) > 100 or len(_json.dumps(_artifacts)) > 1048576:
-                raise ValueError("artifact metadata exceeds limit")
-            _result["artifacts"] = _artifacts
-        _total = 0
-        for _item in (_meta.get("outputs", []) if isinstance(_meta, dict) and _artifacts is None else []):
-            if not isinstance(_item, dict):
-                continue
-            _relative = _item.get("path")
-            if not isinstance(_relative, str):
-                continue
-            _file = (_dir / _relative).resolve()
-            if _dir.resolve() not in _file.parents or not _file.is_file():
-                continue
-            _size = _file.stat().st_size
-            if _size > _limit or _total + _size > _limit:
-                _result = {{"execution_id": _execution_id, "state": "failed", "error_code": "gpu_output_too_large", "error_message": "output exceeds 100MB"}}
-                break
-            _content = _file.read_bytes()
-            _total += len(_content)
-            _result.setdefault("outputs", []).append({{**_item, "content": _base64.b64encode(_content).decode("ascii"), "content_encoding": "base64"}})
-# A terminal status wins. For older markers without PID retain timeout recovery.
-if _result.get('state') in ('running', 'starting', 'reserved'):
+if _status.get("state", "running") in ("running", "starting", "reserved"):
     _marker_path = _dir / 'marker.json'
     if _marker_path.is_file():
-        _marker_data = _json.loads(_marker_path.read_text())
-        _pid = _marker_data.get('pid')
+        _pid = _json.loads(_marker_path.read_text()).get('pid')
         if type(_pid) is int and _pid > 0:
             import os as _os
             try:
-                _os.kill(_pid, 0)
-                _proc_stat = _Path('/proc') / str(_pid) / 'stat'
-                _dead = _proc_stat.is_file() and _proc_stat.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
-            except ProcessLookupError:
+                if _os.name == "nt":  # os.kill(pid, 0) terminates a process on Windows.
+                    import _winapi
+                    _process = _winapi.OpenProcess(0x00100000, False, _pid)
+                    try:
+                        _dead = _winapi.WaitForSingleObject(_process, 0) == _winapi.WAIT_OBJECT_0
+                    finally:
+                        _winapi.CloseHandle(_process)
+                else:
+                    _os.kill(_pid, 0)
+                    _proc = _Path('/proc')
+                    _stat = _proc / str(_pid) / 'stat'
+                    _dead = _proc.is_dir() and _stat.read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+            except (FileNotFoundError, ProcessLookupError):
                 _dead = True
-            except PermissionError:
-                _dead = False
+            except OSError as _error:
+                _dead = getattr(_error, 'winerror', None) == 87
             if _dead:
-                _result.update({{'state':'failed', 'error_code':'gpu_worker_exited',
-                    'error_message':'Worker process exited before completion'}})
+                # The worker can publish its terminal status between the first read and exit.
+                for _path in (_status_path, _dir / "result.json"):
+                    if _path.is_file():
+                        _latest = _json.loads(_path.read_text(encoding="utf-8"))
+                        if isinstance(_latest, dict) and _latest.get("state") in ("completed", "failed", "cancelled"):
+                            _status = _latest
+                            break
+                else:
+                    _status.update({{'state':'failed', 'error_code':'gpu_worker_exited',
+                        'error_message':'Worker process exited before completion'}})
+if _status:
+    _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "gpu_diagnostics") if key in _status}})
+if _result.get("state") == "completed" and _meta_path.exists():
+    _meta = _json.loads(_meta_path.read_text(encoding="utf-8"))
+    _artifacts = _meta.get("artifacts") if isinstance(_meta, dict) else None
+    if isinstance(_artifacts, list):
+        if len(_artifacts) > 100 or len(_json.dumps(_artifacts)) > 1048576:
+            raise ValueError("artifact metadata exceeds limit")
+        _result["artifacts"] = _artifacts
+    _total = 0
+    for _item in (_meta.get("outputs", []) if isinstance(_meta, dict) and _artifacts is None else []):
+        if not isinstance(_item, dict):
+            continue
+        _relative = _item.get("path")
+        if not isinstance(_relative, str):
+            continue
+        _file = (_dir / _relative).resolve()
+        if _dir.resolve() not in _file.parents or not _file.is_file():
+            continue
+        _size = _file.stat().st_size
+        if _size > _limit or _total + _size > _limit:
+            _result = {{"execution_id": _execution_id, "state": "failed", "error_code": "gpu_output_too_large", "error_message": "inline output exceeds 16 MiB"}}
+            break
+        with _file.open("rb") as _stream:
+            _content = _stream.read(_size + 1)
+        if len(_content) != _size:
+            raise ValueError("inline output size changed")
+        _total += len(_content)
+        _result.setdefault("outputs", []).append({{**_item, "content": _base64.b64encode(_content).decode("ascii"), "content_encoding": "base64"}})
+_logs = {{"collected_at": _time.time()}}
+for _name, _filename in (("worker", "worker.log"), ("comfyui", "comfy.log")):
+    _log_path = _dir / _filename
+    try:
+        if _log_path.is_symlink():
+            continue
+        with _log_path.open("rb") as _stream:
+            _size = _stream.seek(0, 2)
+            _stream.seek(max(0, _size - {MAX_LOG_BYTES}))
+            _raw = _stream.read({MAX_LOG_BYTES})
+        if _size > {MAX_LOG_BYTES}:
+            _raw = _raw.partition(b"\\n")[2]
+        _logs[_name] = _raw.decode("utf-8", "replace")
+    except OSError:
+        pass
+_result["runtime_logs"] = _logs
 print(_json.dumps(_result, separators=(",", ":")))
 """
 
@@ -232,7 +297,7 @@ def _walk(value: Any):
             yield from _walk(child)
 
 
-class MCPGPUExecutor:
+class MCPGPUExecutor(_GoogleAdapter):
     is_mock = False
 
     def __init__(
@@ -252,11 +317,13 @@ class MCPGPUExecutor:
         self.artifact_store = artifact_store
         self.store = store
         self.owner_id, self.account_id = owner_id, account_id
-        self.client = client or httpx.Client(timeout=httpx.Timeout(timeout), follow_redirects=False)
-        self._owns_client = client is None
-        self.google = google or GoogleService(store, owner_id, account_id=account_id, client=self.client)
+        cred_owner = None
+        if google is None:
+            from app.users import credential_owner_for_account
+
+            cred_owner = credential_owner_for_account(store, owner_id, account_id)
+        super().__init__(client, timeout, google, cred_owner)
         self.endpoint = endpoint.rstrip("/")
-        self.timeout = timeout
         if self.endpoint != MCP_ENDPOINT:
             # Tests may inject a MockTransport endpoint, but production code must
             # not turn this adapter into an arbitrary outbound proxy.
@@ -290,7 +357,12 @@ class MCPGPUExecutor:
                 time.sleep(2 * (attempt + 1))
             except httpx.HTTPError as exc:
                 raise MCPError(f"Colab MCP网络请求失败（{type(exc).__name__}）") from exc
-        if response.status_code in {408, 429, 500, 502, 503, 504}:
+        tool = params.get("name")
+        if response.status_code == 429:
+            raise MCPRateLimited("Colab MCP 请求限流（HTTP 429）", response.headers)
+        if response.status_code == 404 and tool == "execute_code":
+            raise MCPSessionMissing("Colab MCP 会话不可用")
+        if response.status_code in {408, 500, 502, 503, 504}:
             raise MCPTransient(f'Colab MCP temporarily unavailable (HTTP {response.status_code})')
         if response.status_code < 200 or response.status_code >= 300:
             raise MCPError(f"Colab MCP请求失败（HTTP {response.status_code}）")
@@ -301,10 +373,14 @@ class MCPGPUExecutor:
             error = envelope['error']
             message = error.get('message', '') if isinstance(error, dict) else ''
             code = error.get('code') if isinstance(error, dict) else None
+            if type(code) is int and code == 429:
+                raise MCPRateLimited("Colab MCP 请求限流（RPC 429）", response.headers)
             # Protocol/authorization failures are permanent, even if text happens
             # to contain a transient phrase. Never echo upstream messages.
             if code not in (-32700, -32600, -32601, -32602, 401, 403) and isinstance(message, str):
                 permanent = re.search(r'permission|unauthori|forbidden|invalid|denied', message, re.I)
+                if not permanent and tool == "execute_code" and (code == 404 or _SESSION_MISSING.search(message)):
+                    raise MCPSessionMissing("Colab MCP 会话不可用")
                 if not permanent and _TRANSIENT.search(message):
                     raise MCPTransient('Colab MCP temporary RPC failure')
             raise MCPError("Colab MCP工具调用失败")
@@ -344,6 +420,8 @@ class MCPGPUExecutor:
             raise MCPError("Colab MCP工具返回无效结构")
         if result.get("isError") or result.get("executionError"):
             detail = _error_detail(result)
+            if result.get("isError") and not result.get("executionError") and _SESSION_MISSING.search(detail):
+                raise MCPSessionMissing("Colab MCP 会话不可用")
             log.warning("Colab executor error: %s", detail)  # restricted backend log only
             name = (result.get("executionError") or {}).get("name") if isinstance(result.get("executionError"), dict) else None
             error = MCPTransient if _TRANSIENT.search(detail) else MCPError
@@ -382,12 +460,14 @@ class MCPGPUExecutor:
         for attempt in range(_NETWORK_ATTEMPTS):
             try:
                 return self._tool_value(self._rpc("tools/call", {"name": name, "arguments": arguments}))
+            except MCPRateLimited:
+                raise  # The scheduler owns the cooldown, including Retry-After.
             except MCPTransient:
                 if attempt == _NETWORK_ATTEMPTS - 1:
                     raise
                 time.sleep(3 * (attempt + 1))
 
-    def _tunnel_lease(self, handle: dict) -> dict | None:
+    def _runtime_lease(self, handle: dict) -> dict | None:
         if not isinstance(handle, dict) or handle.get("owner_id") != self.owner_id:
             return None
         runtime_id = handle.get("runtime_id")
@@ -404,8 +484,9 @@ class MCPGPUExecutor:
                 continue
             if job_id and lease.get("owner_job_id") != job_id:
                 continue
-            if lease.get("tunnel_endpoint"):
-                return lease
+            if self.account_id is not None and lease.get("account_id") not in (None, self.account_id):
+                continue
+            return lease
         return None
 
     @staticmethod
@@ -440,6 +521,7 @@ class MCPGPUExecutor:
         return json.loads(raw[offsets[0] : json_stop].decode("utf-8"))
 
     def _refresh_tunnel_proxy(self, lease: dict) -> tuple[str, str]:
+        lease = self.store.get("leases", lease["id"], self.owner_id) or lease
         url = lease.get("proxy_url")
         enc_tok = lease.get("encrypted_proxy_token")
         exp = float(lease.get("proxy_token_expires_at") or 0)
@@ -447,14 +529,14 @@ class MCPGPUExecutor:
             return str(url).rstrip("/"), decrypt_secret(enc_tok)
         from .colab import GoogleColabProvider
 
-        provider = GoogleColabProvider(
+        with GoogleColabProvider(
             self.store,
             self.owner_id,
             account_id=self.account_id or lease.get("account_id"),
             client=self.client,
             google=self.google,
-        )
-        matched = provider._sync_tunnel_lease(lease)
+        ) as provider:
+            matched = provider._sync_tunnel_lease(lease)
         if matched is None:
             raise MCPError("Colab 隧道运行时已释放或不存在")
         fresh = self.store.get("leases", lease["id"], self.owner_id) or lease
@@ -482,10 +564,20 @@ class MCPGPUExecutor:
                 if r.status_code == 404:
                     kernel_id = None
                 elif r.status_code >= 400:
+                    if r.status_code == 429:
+                        raise MCPRateLimited("Colab Kernel 状态查询限流（HTTP 429）", r.headers)
+                    if r.status_code in (401, 403):
+                        self.store.update("leases", lease["id"], {"proxy_token_expires_at": 1}, self.owner_id)
                     raise MCPTransient(f"Colab kernel inspect HTTP {r.status_code}")
             if not kernel_id:
                 rk = self.client.get(f"{proxy_url}/api/kernels", headers=headers, params=auth_params)
-                existing = rk.json() if rk.status_code == 200 else None
+                if rk.status_code >= 400:
+                    if rk.status_code == 429:
+                        raise MCPRateLimited("Colab Kernel 列表查询限流（HTTP 429）", rk.headers)
+                    if rk.status_code in (401, 403):
+                        self.store.update("leases", lease["id"], {"proxy_token_expires_at": 1}, self.owner_id)
+                    raise MCPTransient(f"Colab kernel list HTTP {rk.status_code}")
+                existing = rk.json()
                 if isinstance(existing, list) and existing:
                     kernel_id = existing[0].get("id")
                 else:
@@ -493,6 +585,10 @@ class MCPGPUExecutor:
                         f"{proxy_url}/api/kernels", json={"name": "python3"}, headers=headers, params=auth_params
                     )
                     if rc.status_code >= 400:
+                        if rc.status_code == 429:
+                            raise MCPRateLimited("Colab Kernel 启动限流（HTTP 429）", rc.headers)
+                        if rc.status_code in (401, 403):
+                            self.store.update("leases", lease["id"], {"proxy_token_expires_at": 1}, self.owner_id)
                         raise MCPTransient(f"Colab kernel start HTTP {rc.status_code}")
                     kernel_id = rc.json().get("id")
                 if not isinstance(kernel_id, str) or not kernel_id:
@@ -580,10 +676,26 @@ class MCPGPUExecutor:
         except Exception as exc:
             if isinstance(exc, (MCPError, MCPTransient)):
                 raise
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status == 429:
+                raise MCPRateLimited("Colab 隧道连接限流（HTTP 429）", exc.response.headers) from exc
+            if type(status) is int:
+                if status in (401, 403):
+                    self.store.update("leases", lease["id"], {"proxy_token_expires_at": 1}, self.owner_id)
+                raise MCPTransient(f"Colab 隧道 WebSocket 建立失败（HTTP {status}）") from exc
             raise MCPTransient(f"Colab 隧道 WebSocket 异常（{type(exc).__name__}）") from exc
         if error_info is not None:
             return {"isError": True, "executionError": error_info, "stdout": "".join(stdout_parts)}
         return {"stdout": "".join(stdout_parts)}
+
+    @staticmethod
+    def _cached_session(lease: dict, parent: str, job_id: str) -> str | None:
+        session = lease.get("mcp_session")
+        if (lease.get("owner_job_id") == job_id == lease.get("mcp_session_job_id")
+                and isinstance(session, str)
+                and re.fullmatch(re.escape(parent) + r"/sessions/[a-z][a-z0-9-]{0,62}", session)):
+            return session
+        return None
 
     def _session(self, handle: dict, job_id: str) -> str:
         if not isinstance(handle, dict) or handle.get("owner_id") != self.owner_id:
@@ -594,8 +706,14 @@ class MCPGPUExecutor:
         if not isinstance(job_id, str) or not _SAFE_ID.fullmatch(job_id):
             raise MCPError("job id不适合作为稳定MCP sessionId")
         session_id = "studio-" + hashlib.sha256(job_id.encode()).hexdigest()[:32]
-        if self._tunnel_lease(handle) is not None:
+        lease = self._runtime_lease(handle)
+        if lease and lease.get("tunnel_endpoint"):
             return f"{parent}/sessions/{session_id}"
+        session_pattern = re.escape(parent) + r"/sessions/[a-z][a-z0-9-]{0,62}"
+        if lease:
+            cached = self._cached_session(lease, parent, job_id)
+            if cached:
+                return cached
         result = self._tool("create_session", {"parent": parent, "sessionId": session_id})
         session = next(
             (
@@ -607,8 +725,10 @@ class MCPGPUExecutor:
             ),
             None,
         )
-        if not session or not re.fullmatch(re.escape(parent) + r"/sessions/[a-z][a-z0-9-]{0,62}", session):
+        if not session or not re.fullmatch(session_pattern, session):
             raise MCPError("Colab MCP create_session未返回合法完整session资源名")
+        if lease and lease.get("owner_job_id") == job_id:
+            self.store.update("leases", lease["id"], {"mcp_session": session, "mcp_session_job_id": job_id}, self.owner_id)
         return session
 
     @staticmethod
@@ -639,16 +759,31 @@ class MCPGPUExecutor:
         return payload
 
     def _exec_code_on_handle(self, handle: dict, session: str, execution_id: str, code: str) -> Any:
-        tunnel_lease = self._tunnel_lease(handle)
-        if tunnel_lease is not None:
+        lease = self._runtime_lease(handle)
+        if lease and lease.get("tunnel_endpoint"):
             for attempt in range(_NETWORK_ATTEMPTS):
                 try:
-                    return self._tool_value(self._execute_tunnel_code(tunnel_lease, code))
+                    return self._tool_value(self._execute_tunnel_code(lease, code))
+                except MCPRateLimited:
+                    raise
                 except MCPTransient:
                     if attempt == _NETWORK_ATTEMPTS - 1:
                         raise
                     time.sleep(2 * (attempt + 1))
-        return self._tool("execute_code", {"session": session, "executionId": execution_id, "code": code})
+        job_id = handle.get("owner_job_id") or handle.get("job_id")
+        if lease and job_id:
+            # An earlier chunk in this poll may have refreshed the session.
+            session = self._cached_session(lease, handle["runtime_name"], job_id) or session
+        arguments = {"session": session, "executionId": execution_id, "code": code}
+        try:
+            return self._tool("execute_code", arguments)
+        except MCPSessionMissing:
+            if not lease or not job_id or lease.get("owner_job_id") != job_id:
+                raise
+            # Discard the stale session even if recreation has to wait due to a 429.
+            self.store.update("leases", lease["id"], {"mcp_session": None}, self.owner_id)
+            arguments["session"] = self._session(handle, job_id)
+            return self._tool("execute_code", arguments)
 
     def start(self, handle: dict, job: dict, execution_id: str) -> dict:
         execution_id = _uuid4(execution_id)
@@ -679,7 +814,11 @@ class MCPGPUExecutor:
             raise MCPError("Colab状态执行标识不匹配")
         state = result.get("state", "running")
         # The scheduler cleans gpu_diagnostics before saving it.
-        evidence = {"execution_id": execution_id, "gpu_diagnostics": result.get("gpu_diagnostics")}
+        evidence = {
+            "execution_id": execution_id,
+            "gpu_diagnostics": result.get("gpu_diagnostics"),
+            "runtime_logs": result.get("runtime_logs"),
+        }
         if state in {"reserved", "starting", "running", None}:
             stage = result.get("stage")
             return {
@@ -733,7 +872,10 @@ class MCPGPUExecutor:
                         if not chunk or len(chunk) > 1024**2:
                             raise MCPError('artifact chunk size invalid')
                         offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
-                    local.append(objects.verify(key, self.owner_id, execution_id))
+                    verified = objects.verify(key, self.owner_id, execution_id)
+                    if verified["mime"].startswith("audio/"):
+                        verified["metadata"] = item.get("metadata", {})
+                    local.append(verified)
                 artifacts = local
             return {**evidence, 'state':'completed','artifacts':artifacts,
                     'timings':result.get('timings') or {}}
@@ -743,12 +885,10 @@ class MCPGPUExecutor:
             if not isinstance(item, dict) or not isinstance(item.get("content"), str):
                 continue
             try:
-                content = base64.b64decode(item["content"], validate=True)
-            except (ValueError, TypeError) as exc:
-                raise MCPError("Colab输出编码无效") from exc
+                content = inline_content(item["content"], MAX_INLINE_OUTPUT_BYTES - total, encoded=True)
+            except ValueError as exc:
+                raise MCPError("Colab内联输出编码无效或超过16 MiB上限") from exc
             total += len(content)
-            if total > MAX_OUTPUT_BYTES:
-                raise MCPError("Colab输出超过100MB上限")
             outputs.append(
                 {
                     "filename": str(item.get("filename", "output.bin")),
@@ -759,10 +899,6 @@ class MCPGPUExecutor:
             )
         timings = result.get("timings") if isinstance(result.get("timings"), dict) else {}
         return {**evidence, "state": "completed", "outputs": outputs, "timings": timings}
-
-    def close(self) -> None:
-        if self._owns_client:
-            self.client.close()
 
 
 __all__ = ["MCP_ENDPOINT", "MCPError", "MCPGPUExecutor", "build_bootstrap_code", "build_poll_code"]

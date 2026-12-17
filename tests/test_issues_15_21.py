@@ -133,7 +133,7 @@ def test_real_smoke_still_rejects_a_missing_required_image(monkeypatch):
             store,
         )
     assert exc.value.code == "WORKFLOW_INVALID"
-    assert "first_frame" in exc.value.message
+    assert exc.value.message == "请先选择或上传必填图片：首帧图"
     assert repo.list("jobs", OWNER["id"]) == []
 
 

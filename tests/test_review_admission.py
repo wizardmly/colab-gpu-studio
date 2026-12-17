@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from app import review_routes
+from app.common import APIError
 from app.config import settings
 from app.db import Store
 from app.gpu.repository import Repository
@@ -162,7 +163,8 @@ def test_real_smoke_rejects_over_budget_before_create(monkeypatch):
     assert repo.list("jobs", OWNER["id"]) == []
 
 
-def test_accept_smoke_uses_server_job_and_verified_output(monkeypatch, tmp_path):
+@pytest.mark.parametrize("delete_during_validation", [False, True])
+def test_accept_smoke_uses_server_job_and_verified_output(monkeypatch, tmp_path, delete_during_validation):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     st = Store("sqlite:///:memory:")
     repo = Repository(st)
@@ -211,11 +213,29 @@ def test_accept_smoke_uses_server_job_and_verified_output(monkeypatch, tmp_path)
         },
     )
 
+    if delete_during_validation:
+        diagnostics = review_routes._job_gpu_diagnostics
+
+        def delete_before_acceptance(*args):
+            repo.delete_jobs("owner", [job["id"]])
+            return diagnostics(*args)
+
+        monkeypatch.setattr(review_routes, "_job_gpu_diagnostics", delete_before_acceptance)
+        with pytest.raises(APIError) as rejected:
+            review_routes.accept_smoke(workflow["id"], {"job_id": job["id"], "confirmed": True}, request(), OWNER, st)
+        assert rejected.value.status == 404
+        assert not repo.get("workflows", workflow["id"]).get("smoke_job_id")
+        assert not repo.get("models", model["id"])["enabled"]
+        return
+
     result = review_routes.accept_smoke(
         workflow["id"], {"job_id": job["id"], "confirmed": True}, request(), OWNER, st
     )
 
     assert body(result)["smoke_test_passed"] is True
+    with pytest.raises(APIError) as rejected:
+        repo.delete_jobs("owner", [job["id"]])
+    assert rejected.value.code == "JOB_ACTIVE"
     assert repo.get("models", model["id"], OWNER["id"])["enabled"] is True
     assert (
         repo.get("models", model["id"], OWNER["id"])["tested_compute_specs"]["actual_gpu"]["device_name"]

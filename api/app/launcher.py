@@ -99,7 +99,7 @@ def main() -> None:
 
     procs: list[subprocess.Popen] = []
 
-    def _shutdown(*_a):
+    def _shutdown(*_a, code=0):
         for p in procs:
             if p.poll() is None:
                 p.terminate()
@@ -108,7 +108,7 @@ def main() -> None:
                 p.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 p.kill()
-        raise SystemExit(0)
+        raise SystemExit(code)
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
@@ -116,17 +116,19 @@ def main() -> None:
     for cmd in cmds:
         procs.append(subprocess.Popen(cmd, cwd=root, env=child_env))
 
-    url = f"http://127.0.0.1:{args.port}" if args.host in {"0.0.0.0", "127.0.0.1", "localhost"} else f"http://{args.host}:{args.port}"
+    host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
+    url = f"http://[{host}]:{args.port}" if ":" in host else f"http://{host}:{args.port}"
     print(f"正在启动 Colab GPU Studio ({url}) ...")
 
     import urllib.request
 
     ready = False
     for _ in range(40):
-        if any(p.poll() is not None for p in procs):
-            _shutdown()
+        for p in procs:
+            if (code := p.poll()) is not None:
+                _shutdown(code=code or 1)
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/api/health", timeout=2) as resp:
+            with urllib.request.urlopen(f"{url}/api/health", timeout=2) as resp:
                 if resp.status == 200:
                     ready = True
                     break
@@ -135,7 +137,7 @@ def main() -> None:
 
     if not ready:
         print("启动超时，请检查端口是否被占用。", file=sys.stderr)
-        _shutdown()
+        _shutdown(code=1)
 
     print(f"Colab GPU Studio 已就绪：{url}")
     print("按 Ctrl+C 可停止全部服务。")
@@ -152,8 +154,8 @@ def main() -> None:
 
     while True:
         for p in procs:
-            if p.poll() is not None:
-                _shutdown()
+            if (code := p.poll()) is not None:
+                _shutdown(code=code or 1)
         time.sleep(1)
 
 

@@ -151,6 +151,30 @@ def test_tick_ccu_does_not_flag_when_a_job_owns_the_assignment(tmp_path, monkeyp
     assert state["snapshots"]["acc-1"]["active_jobs"] == 1
 
 
+@pytest.mark.parametrize("removed", [False, True], ids=["disabled", "removed"])
+def test_tick_ccu_clears_state_after_last_real_account_goes_away(tmp_path, monkeypatch, removed):
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(ccu, "_state_path", lambda: tmp_path / "ccu_state.json")
+    repo.create("accounts", OWNER, {"account_id": "acc", "provider": "colab"}, record_id="acc")
+    repo.create("accounts", OWNER, {"account_id": "mock", "provider": "mock"})
+    state = ccu.tick_ccu(
+        repo, sampler=lambda *_: {"balance": 42.0, "assignments": 1}, now=1000.0,
+    )
+    assert state["snapshots"]["acc"]["balance"] == 42.0
+    anomaly, = state["anomalies"]
+    assert anomaly["resolved_at"] is None
+
+    repo.update("accounts", "acc", {"enabled": False, "removed": removed}, OWNER)
+
+    def no_sample(*_):
+        pytest.fail("only enabled Colab accounts are sampled")
+
+    cleared = ccu.tick_ccu(repo, sampler=no_sample, now=1060.0)
+    assert cleared == {"snapshots": {}, "anomalies": [{**anomaly, "resolved_at": 1060.0}], "updated_at": 1060.0}
+    assert ccu.read_state() == cleared
+    assert ccu.tick_ccu(repo, sampler=no_sample, now=1120.0) == cleared
+
+
 def test_usage_reports_measured_versus_estimated(tmp_path, monkeypatch):
     from app import main
 
@@ -194,3 +218,49 @@ def test_usage_reports_measured_versus_estimated(tmp_path, monkeypatch):
     assert reconciliation["variance_units"] == pytest.approx(0.175 - 0.26)
     assert result["actual_units"] == pytest.approx(0.175)
     assert "ccu" in result and result["ccu"]["sampled_at"] == 5.0
+
+
+def test_worker_aggregates_real_owners_once_and_ignores_mock_users(tmp_path, monkeypatch):
+    import sys
+
+    from app import worker
+
+    repo = make_repo(tmp_path)
+    monkeypatch.setattr(ccu, "_state_path", lambda: tmp_path / "ccu_state.json")
+    for owner, account, provider in (("owner", "a", "colab"), ("owner-2", "b", "colab"), ("user-1", "mock-1", "mock")):
+        repo.create("accounts", owner, {"account_id": account, "provider": provider}, record_id=account)
+    repo.create("jobs", "user-1", {"state": "running", "account_id": "b", "provider": "colab"})
+    sampled, writes = [], []
+    write = ccu._write_state
+
+    def sample(repo, owner, account):
+        sampled.append((owner, account))
+        return {"balance": 42, "assignments": 1}
+
+    def save(state):
+        writes.append(state)
+        write(state)
+
+    monkeypatch.setattr(ccu, "maybe_sample_balance", sample)
+    monkeypatch.setattr(ccu, "_write_state", save)
+    monkeypatch.setattr(worker, "Store", lambda url: repo.store)
+    monkeypatch.setattr(worker.Scheduler, "tick", lambda self: {})
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["worker", "--once"])
+    monkeypatch.setenv("STUDIO_ATELIER_ENABLED", "0")
+    worker.main()
+    assert sorted(sampled) == [("owner", "a"), ("owner-2", "b")]
+    assert writes == [ccu.read_state()]
+    assert writes[0]["snapshots"]["a"]["balance"] == 42
+    assert writes[0]["snapshots"]["b"]["active_jobs"] == 1
+    anomaly, = writes[0]["anomalies"]
+    assert anomaly["account_id"] == "a" and anomaly["resolved_at"] is None
+    worker.main()
+    assert len(writes) == 2
+    assert writes[-1]["anomalies"][0]["first_seen"] == anomaly["first_seen"]
+    assert writes[-1]["anomalies"][0]["resolved_at"] is None
+    monkeypatch.setattr(ccu, "maybe_sample_balance", lambda *_: None)
+    worker.main()
+    assert writes[-1]["snapshots"]["a"]["balance"] == 42
+    assert writes[-1]["snapshots"]["a"]["error"] == "sample_failed"
+    assert writes[-1]["anomalies"][0]["resolved_at"] is None

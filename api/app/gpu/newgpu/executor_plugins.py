@@ -13,8 +13,6 @@ workflow graph.  Plugin selection is entirely configuration-driven.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import importlib
 import json
@@ -23,10 +21,11 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from ..inline_outputs import MAX_INLINE_OUTPUT_BYTES, inline_content
+
 PLUGIN_INPUT_SCHEMA = "trusted-executor-input-v1"
 PLUGIN_OUTPUT_SCHEMA = "trusted-executor-output-v1"
 PLUGIN_CONTRACT_VERSION = "1"
-MAX_OUTPUT_BYTES = 100 * 1024 * 1024
 _MAX_OUTPUTS = 100
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
@@ -367,12 +366,10 @@ def _validate_plugin_result(payload: dict, result: Any) -> dict:
         if not isinstance(encoded, str):
             raise TrustedExecutorError("trusted executor output must use base64 JSON")
         try:
-            content = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError, TypeError) as exc:
-            raise TrustedExecutorError("trusted executor output base64 is invalid") from exc
+            content = inline_content(encoded, MAX_INLINE_OUTPUT_BYTES - total, encoded=True)
+        except ValueError as exc:
+            raise TrustedExecutorError("trusted executor output base64 is invalid or exceeds 16 MiB") from exc
         total += len(content)
-        if total > MAX_OUTPUT_BYTES:
-            raise TrustedExecutorError("trusted executor output exceeds 100MB")
         metadata = item.get("metadata", {})
         if not isinstance(metadata, dict):
             raise TrustedExecutorError("trusted executor output metadata is invalid")

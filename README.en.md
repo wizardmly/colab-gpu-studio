@@ -6,6 +6,19 @@ Generate images, H3 videos and ACE Music tracks with ComfyUI on your phone or de
 
 This guide covers the default `main` branch. The `deploy` branch stays in sync with it. Use the current source for [quick deployment](#quick-deployment) or follow the [2 GB RAM / 20 GB disk VPS guide](deploy/README.md) (Chinese). Versions 0.3.1 and 0.3.0 at the end are historical upstream releases.
 
+## Screenshots
+
+![Gallery with images, a video, a shared music track and controls to share, download, rename and favorite each work](docs/screenshots/gallery-desktop.png)
+
+These screenshots show a local offline demo with synthetic media, accounts and resource usage.
+
+<details>
+<summary>View the desktop workspace and smart retention settings</summary>
+
+![Desktop sidebar grouped by image, video and music, with a Krea-2 + MOSS 1.3.0 prompt, machine selection and idle retention policy](docs/screenshots/create-desktop.png)
+
+</details>
+
 ## Multi-user workspace
 
 - The super administrator creates users, manages a shared pool of Google compute accounts and a common model and workflow catalog, and assigns accounts, CU budgets, runtime limits and concurrent instance limits per user. Administrators can review usage, request job cancellation and release idle instances.
@@ -33,6 +46,17 @@ Choose Share on a gallery card or detail page to create a `/s/<token>` link for 
 
 Anyone with the link can view the filename as the title, see the image or play the media, and read available lyrics without signing in. **Prompt visibility and the download button are off by default** and can be enabled independently. Media defaults to `inline`. Requests with `?download=1` return `403` when downloads are disabled. Playback still delivers the original bytes. Check filenames, lyrics and embedded metadata such as location before sharing.
 
+| Signed-out playback on desktop | Mobile |
+| :---: | :---: |
+| ![Public desktop player with a record, seek bar, ACE Music credit and expanded lyrics](docs/screenshots/public-share-audio.png) | ![Public mobile page with the track title, player and full lyrics in a single column](docs/screenshots/public-share-mobile.png) |
+
+<details>
+<summary>View public link expiry and permissions</summary>
+
+![Sharing dialog for a track with a seven-day link, downloads disabled and the prompt hidden](docs/screenshots/share-dialog-desktop.png)
+
+</details>
+
 ### Five safeguards for public Drive access
 
 Defaults are in [`.env.example`](.env.example). Concurrency limits, rate limits, shared cache fills and the circuit breaker apply per API process.
@@ -50,6 +74,13 @@ Defaults are in [`.env.example`](.env.example). Concurrency limits, rate limits,
 With `GPU_STORAGE=drive`, `LOCAL_ARTIFACT_CACHE_MAX_MB` defaults to `0` in code (eviction disabled). The 2 GB / 20 GB setup script sets `4096` (4 GB) when unspecified. Above the limit, the watchdog evicts eligible local outputs with verified Drive copies in least recently used (LRU) order, targeting 80% of the limit by default. **Manually uploaded reference images are never evicted.** Allow extra disk space for uploads and protected files.
 
 Previews and downloads automatically stream evicted works asynchronously from Drive in 64 KiB chunks. Single HTTP byte ranges receive `206` responses for seeking. Signed-in streaming does not refill the cache. Public links can trigger the refill described above. Keep the Drive originals and account authorization available.
+
+<details>
+<summary>View resource management and the instance center</summary>
+
+![Resource settings showing the 4 GB hot cache limit, current usage, Drive archive count and a retained compute instance](docs/screenshots/settings-storage-desktop.png)
+
+</details>
 
 ## Built-in Workflows
 
@@ -74,6 +105,13 @@ Describe the style, instruments and rhythm in `caption`. Enter the words in `lyr
 Before activation, review the [ACE Music community license](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE), particularly the terms on commercial use, hosted services, voice imitation and model training. Keep a visible, clickable [ACE Music](https://acemusic.ai) credit in music creation and playback interfaces.
 
 ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
+<details>
+<summary>View the ACE Music V1 Flash editor</summary>
+
+![Music editor with a style description, Chinese lyrics, track duration and MP3, WAV and FLAC output options](docs/screenshots/music-create-desktop.png)
+
+</details>
 
 ## Quick Deployment
 

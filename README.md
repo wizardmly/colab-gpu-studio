@@ -6,6 +6,19 @@
 
 本文以默认分支 `main` 为准，`deploy` 分支与其保持同步。请使用当前源码进行[快速部署](#快速部署)，或按 [2 GB 内存 / 20 GB 磁盘 VPS 指南](deploy/README.md) 安装。文末的 0.3.1 和 0.3.0 是上游历史版本。
 
+## 界面预览
+
+![作品库中的图片、视频和已分享的音乐卡片，以及分享、下载、重命名和收藏操作](docs/screenshots/gallery-desktop.png)
+
+截图来自本地离线演示，作品、账号和资源用量均为合成示例。
+
+<details>
+<summary>查看桌面创作工作台与智能保留设置</summary>
+
+![桌面工作台左侧按图片、视频和音乐分组，右侧显示 Krea-2 + MOSS 1.3.0 的提示词、机器分配与空闲保留策略](docs/screenshots/create-desktop.png)
+
+</details>
+
 ## 多用户工作台
 
 - 超级管理员创建用户，维护共享 Google 算力账号池、模型和工作流目录，按用户分配可用账号、CU 预算、运行时长和并发实例上限。管理员可以查看用量、请求停止任务并释放空闲实例。
@@ -33,6 +46,17 @@
 
 拿到链接的人无需登录即可查看以文件名为标题的页面，浏览图片、播放音视频并阅读已有歌词。**提示词和下载按钮默认关闭**，可分别开启。媒体默认以 `inline` 返回，未开放下载时请求 `?download=1` 会收到 `403`。播放仍会传输原文件字节，请先检查文件名、歌词及文件内嵌的位置等元数据。
 
+| 免登录试听 · 桌面端 | 手机端 |
+| :---: | :---: |
+| ![桌面端公开试听页，显示唱片、播放进度、ACE Music 署名和展开的歌词](docs/screenshots/public-share-audio.png) | ![手机端公开试听页，单栏显示曲名、播放器和完整歌词](docs/screenshots/public-share-mobile.png) |
+
+<details>
+<summary>查看公开链接的有效期和访问权限</summary>
+
+![音乐作品的公开分享弹窗，链接有效期为 7 天，允许下载和展示提示词均未勾选](docs/screenshots/share-dialog-desktop.png)
+
+</details>
+
 ### 五层公网回源防护
 
 以下默认值见 [`.env.example`](.env.example)。并发、限流、回填合并与熔断均按 API 进程生效。
@@ -50,6 +74,13 @@
 在 `GPU_STORAGE=drive` 下，`LOCAL_ARTIFACT_CACHE_MAX_MB` 的代码默认值为 `0`（关闭淘汰）。2G20G 安装脚本在未设置时写入 `4096`（4 GB）。超限后，watchdog 按最近最少使用（LRU）顺序淘汰已有可验证 Drive 副本且符合清理条件的本地成品，默认目标为上限的 80%。**手工上传的参考图始终不参与淘汰**，请为上传素材和受保护文件另留空间。
 
 已淘汰作品在预览或下载时自动从 Drive 以 64 KiB 分块异步读取，支持单段 HTTP Range 请求和 `206` 响应，方便拖动播放进度。登录用户的流式读取不自动回填，公开分享按上述条件尝试回填。请保留 Drive 原件和有效授权。
+
+<details>
+<summary>查看资源管理与实例中心</summary>
+
+![资源管理页显示 4 GB 本地热缓存上限、当前用量、云盘归档数和保留中的算力实例](docs/screenshots/settings-storage-desktop.png)
+
+</details>
 
 ## 内置工作流一览
 
@@ -74,6 +105,13 @@ Powered by [ACE Music](https://acemusic.ai)
 启用前请阅读 [ACE Music 社区许可](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE)，特别留意商业使用、对外托管、声音模仿和模型训练的限制。部署或改造创作、播放界面时，请保留清晰可点击的 [ACE Music](https://acemusic.ai) 署名。
 
 ACE Music v1 Flash is licensed under the ACE Music v1 Flash Community License Agreement, Copyright © 2026 TimeDomain, Inc. All Rights Reserved.
+
+<details>
+<summary>查看 ACE Music V1 Flash 创作页</summary>
+
+![音乐创作页中的曲风描述、中文歌词、歌曲时长和 MP3、WAV、FLAC 输出选项](docs/screenshots/music-create-desktop.png)
+
+</details>
 
 ## 快速部署
 

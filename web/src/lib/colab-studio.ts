@@ -3,6 +3,7 @@ import type { RuntimeChoice } from '../pages/CreatePage';
 import { isColabAccountQueryable, isColabAccountUsable, resolveGpuCheckRequest } from './colab-check';
 import { parameterKey, parameterList } from './ui-helpers';
 import type { GalleryAsset, GpuJob, GpuSettings, GpuWorkflow, Provider } from './gpu-api';
+import { keepaliveLabel, sharedGpu, sharedState } from './shared-instance';
 import { instanceIdentity, instanceReusable } from './instance-submission';
 
 export type ColabRuntimeTone = 'warm' | 'busy' | 'ready' | 'attention' | 'mock';
@@ -29,6 +30,8 @@ export interface ColabPipelineStep {
 const LIVE_INSTANCE_STATES = new Set([
   'requested',
   'allocating',
+  'warming',
+  'draining',
   'ready',
   'busy',
   'retained_idle',
@@ -102,13 +105,15 @@ export function describeColabRuntime({
   runtimeChoice: Pick<RuntimeChoice, 'accountId' | 'instanceId'>;
 }): ColabRuntimeSummary {
   const liveInstances = instances.filter(
-    (item) => item.provider !== 'mock' && LIVE_INSTANCE_STATES.has(String(item.state || '').toLowerCase()),
+    (item) => (item.is_shared || item.provider !== 'mock') && LIVE_INSTANCE_STATES.has(String(item.state || '').toLowerCase()),
   );
   const reusableInstances = liveInstances.filter((item) => instanceReusable(item));
   const pinnedInstance = runtimeChoice.instanceId
     ? liveInstances.find((item) => instanceIdentity(item) === runtimeChoice.instanceId) || null
     : null;
+  const shared = liveInstances.filter(item => item.is_shared && item.state !== 'releasing');
   const primaryInstance = pinnedInstance
+    || shared.find(instanceReusable) || shared[0]
     || liveInstances.find((item) => String(item.state || '').toLowerCase() === 'busy')
     || reusableInstances[0]
     || liveInstances[0]
@@ -135,6 +140,17 @@ export function describeColabRuntime({
     || null;
 
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
+
+  if (primaryInstance?.is_shared) {
+    const inst = primaryInstance;
+    const queue = inst.queue_depth ? `（排队 ${inst.queue_depth}）` : '';
+    return {
+      tone: instanceReusable(inst) ? 'warm' : 'busy',
+      pillLabel: `共享热机 · ${sharedGpu(inst)} · ${sharedState(inst)}${queue}`,
+      pillSub: `已预热 ${inst.warmup?.warmed_workflows?.length || 0} 项 · ${keepaliveLabel(inst)}`,
+      liveInstances, reusableInstances, primaryInstance, activeAccount, usableAccounts, needsDriveAccount, needsAllocationAccount,
+    };
+  }
 
   if (!realAvailable) {
     return {

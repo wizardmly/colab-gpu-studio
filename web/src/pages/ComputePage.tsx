@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Cpu, Layers, Monitor, HardDrive, Leaf, Boxes, Sparkles, ChevronDown, Info, Square, Search } from 'lucide-react';
 import type { ComputeSpec, GpuSettings, GpuUsage } from '../lib/gpu-api';
 import { ComputeSpecs } from '../components/ComputeSpecs';
+import type { SharedResources } from '../components/SharedInstanceModal';
 import { InstanceCenter } from '../components/InstanceCenter';
 import type { GpuInstance } from '../components/AccountDirectory';
 import { Meter, Quota } from '../components/Meter';
@@ -18,13 +19,12 @@ const STORAGE_LABEL = {
   local: '本站服务器',
 };
 
-export interface ComputeResourcesProps {
+export interface ComputeResourcesProps extends SharedResources {
   settings: GpuSettings | null;
   usage: GpuUsage | null;
   instances?: GpuInstance[];
   onStop?: () => void;
   onManageFiles?: () => void;
-  isAdmin?: boolean;
   onCheck?: () => void;
   onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
@@ -108,7 +108,7 @@ export function ComputeUsageSection({ settings, usage, isAdmin = false }: Pick<C
 export function ComputeResourcesSection({
   settings,
   usage,
-  instances = [],
+  instances = [], isAdmin = false, users, accounts, workflows, models,
   onStop,
   onManageFiles,
   onCheck,
@@ -128,6 +128,9 @@ export function ComputeResourcesSection({
 
   return (
     <div className={styles.stack}>
+      <InstanceCenter instances={instances} isAdmin={isAdmin} users={users} models={models} workflows={workflows} accounts={accounts}
+        provider={realEnabled ? 'colab' : 'mock'} snapshots={usage?.ccu?.snapshots}
+        onContinue={onContinue} onOpenWorkbench={onOpenWorkbench} onRefresh={onRefreshInstances} />
       <Card
         icon={<Monitor size={17} strokeWidth={1.6} aria-hidden />}
         title="当前设备与运行环境"
@@ -166,15 +169,13 @@ export function ComputeResourcesSection({
           <button className="button" disabled={loadingCheck} type="button" onClick={onCheck}>
             <Search size={16} strokeWidth={1.8} aria-hidden />{loadingCheck ? '检查中…' : '检查可用 GPU'}
           </button>
-          <button className="button danger" disabled={loadingStop} type="button" onClick={onStop}>
+          {(isAdmin || !instances.some(i => i.is_shared && i.state !== 'deleted')) && <button className="button danger" disabled={loadingStop} type="button" onClick={onStop}>
             <Square size={14} strokeWidth={1.8} aria-hidden />{loadingStop ? '停止中…' : '停止全部任务'}
-          </button>
+          </button>}
         </div>
         {specsNote && <p className="muted small" role="status">{specsNote}</p>}
         {specs.length > 0 && <ComputeSpecs specs={specs} />}
       </Card>
-
-      <InstanceCenter instances={instances} onContinue={onContinue} onOpenWorkbench={onOpenWorkbench} onRefresh={onRefreshInstances} />
       {error && <p className="status error" role="alert">{error}</p>}
     </div>
   );

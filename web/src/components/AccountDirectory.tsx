@@ -1,3 +1,4 @@
+import type { SharedInstanceFields } from '../lib/v020-types';
 import { useDialogDismiss } from './ui';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Check, LoaderCircle, Pencil, RefreshCw, X } from 'lucide-react';
@@ -33,14 +34,16 @@ export interface GpuAccount {
   [key: string]: unknown;
 }
 
-export interface GpuInstance {
+export interface GpuInstance extends SharedInstanceFields {
+  version?: number;
+  runtime_spec_requested?: Record<string, unknown>;
   /** Backend presents the durable resource id as `id`; instance_id is legacy input compatibility. */
   id?: string;
   instance_id?: string;
   instance_label?: string;
   label?: string;
   account_id?: string | null;
-  account_alias_snapshot?: string;
+  account_alias_snapshot?: string | null;
   provider?: 'mock' | 'colab' | string;
   state?: string;
   lifecycle?: string;

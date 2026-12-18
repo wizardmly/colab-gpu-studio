@@ -161,9 +161,10 @@ export function JobCover({ asset, onOpen }: { asset: GalleryAsset; onOpen: () =>
 }
 
 export function TasksPanel({
-  workflows = [], gallery = [], galleryProjectId, onOpen, onRandom, submitting, onDelete,
+  isAdmin = false, workflows = [], gallery = [], galleryProjectId, onOpen, onRandom, submitting, onDelete,
   jobs, error, refreshing, onRefresh, onCancel, onRetry, onDetail, onRetain, onCancelRetain, onInstance, onArchive, onRelease,
 }: {
+  isAdmin?: boolean;
   workflows?: GpuWorkflow[];
   gallery?: GalleryAsset[];
   galleryProjectId?: string;
@@ -402,14 +403,15 @@ export function TasksPanel({
             const size = jobSize(job);
             const err = job.error_message || job.error;
             const instanceId = String(job.instance_id || '');
-            const accountSnapshot = String(job.account_alias_snapshot || job.account_id || '');
+            const sharedReadOnly = job.shared_instance && !isAdmin;
+            const accountSnapshot = sharedReadOnly ? '' : String(job.account_alias_snapshot || job.account_id || '');
             const machineInfo = [
               accountSnapshot,
               String(job.instance_label || instanceId.slice(0, 8)),
               awaitingPrep ? 'CPU 准备缓存' : gpuLabel(job),
               instanceId ? readableState(String(job.instance_state || '未知')) : awaitingPrep ? '缓存完成后申请 GPU' : terminalStates.has(s) ? '未分配机器' : '等待分配机器',
             ].filter(Boolean).map((part, i) => <span key={i}>{part}</span>);
-            const liveInstance = canRetainJobInstance(job);
+            const liveInstance = !job.shared_instance && canRetainJobInstance(job);
             const retained = liveInstance && (
               job.instance_state === 'retained_idle'
               || job.retention_mode === 'retain'
@@ -438,7 +440,8 @@ export function TasksPanel({
                     <p className="muted small">
                       {[formatDateTime(job.created_at), audio ? '音乐' : video ? '视频' : '图片', size, job.provider === 'mock' ? '模拟' : job.provider === 'colab' ? 'Colab' : ''].filter(Boolean).join(' · ')}
                     </p>
-                    {instanceId ? <button type="button" className={`${styles.linkButton} ${styles.jobMachine}`} onClick={() => onInstance?.(job)}>{machineInfo}</button>
+                    {job.shared_instance && <span className="pill">{job.queue_state === 'waiting_shared_instance' && waiting ? '共享热机排队中' : '运行于共享热机'}</span>}
+                    {instanceId && !sharedReadOnly ? <button type="button" className={`${styles.linkButton} ${styles.jobMachine}`} onClick={() => onInstance?.(job)}>{machineInfo}</button>
                       : <p className={styles.jobMachine}>{machineInfo}</p>}
                   </div>
                 </div>
@@ -446,7 +449,7 @@ export function TasksPanel({
                 {(running || waiting) && (
                   <div className={styles.progressBlock}>
                     <div className={styles.progressText}>
-                      <span>{awaitingPrep ? '等待 CPU 缓存准备完成' : running ? (job.stage ? jobStageLabel(job.stage) : pct !== null ? `生成中 ${pct}%` : '生成中…') : (job.queue_message || '排队等待中')}</span>
+                      <span>{job.queue_state === 'waiting_shared_instance' ? '等待共享热机接力' : awaitingPrep ? '等待 CPU 缓存准备完成' : running ? (job.stage ? jobStageLabel(job.stage) : pct !== null ? `生成中 ${pct}%` : '生成中…') : (job.queue_message || '排队等待中')}</span>
                     </div>
                     <div className={styles.progress} data-indeterminate={pct === null}><span style={pct !== null ? { width: `${pct}%` } : undefined} /></div>
                   </div>
@@ -486,7 +489,7 @@ export function TasksPanel({
                   </button>}
                   {canDeleteJob(job) && onDelete && <button data-slot="delete" className="button danger small"
                     type="button" disabled={Boolean(busy) || submitting} onClick={() => onDelete(jobDeletion([job], gallery, galleryProjectId))}>删除</button>}
-                  {terminalStates.has(s) && instanceId && !job.runtime_deleted && job.instance_state !== 'deleted' && onRelease && <button
+                  {!job.shared_instance && terminalStates.has(s) && instanceId && !job.runtime_deleted && job.instance_state !== 'deleted' && onRelease && <button
                     className="button danger small" type="button" disabled={Boolean(busy) || job.instance_state === 'releasing'}
                     onClick={() => { setActionError(''); setReleaseTarget(job); }}
                   ><Square size={13} aria-hidden />{job.instance_state === 'releasing' ? '释放中' : '释放关联实例'}</button>}

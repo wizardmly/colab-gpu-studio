@@ -1,0 +1,259 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+import { build } from 'esbuild';
+import { JSDOM } from 'jsdom';
+import { act, createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+const dom = new JSDOM('<main></main>');
+const { window } = dom;
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+const { createRoot } = await import('react-dom/client');
+const { outputFiles } = await build({
+  stdin: { contents: `
+    export * from './src/lib/instance-submission';
+    export * from './src/lib/shared-instance';
+    export { InstanceCenter } from './src/components/InstanceCenter';
+    export { ColabRuntimeBar } from './src/components/ColabRuntimeBar';
+    export { RuntimeSelection } from './src/components/RuntimeSelection';
+    export { buildInitialRetryDraft, buildRetryExecutionPolicy } from './src/components/RetryCloudDialog';
+    export { CreatePanel } from './src/pages/CreatePage';
+    export { TasksPanel } from './src/pages/JobsPage';
+  `, resolveDir: process.cwd() },
+  bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false,
+  external: ['react', 'react-dom', 'lucide-react'], loader: { '.module.css': 'empty' },
+  define: { 'import.meta.env.VITE_API_BASE_URL': '""' },
+});
+const mod = { exports: {} };
+new Function('require', 'module', 'exports', outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
+const {
+  instancePollInterval, canManageInstance, resolveInstanceSubmission, sharedIncompatibility,
+  sharedCandidate, sharedWorkflow, buildRetryExecutionPolicy, buildInitialRetryDraft, RuntimeSelection,
+  InstanceCenter, ColabRuntimeBar, CreatePanel, TasksPanel,
+} = mod.exports;
+
+const spec = (accelerator, shape = 'SHAPE_STANDARD') => ({ variant: 'VARIANT_GPU', accelerator, shape });
+const manifest = {
+  title: '绘图', compute_spec: { key: spec('L4') }, resource_profile: { min_vram_gb: 24 },
+  parameters: [{ key: 'prompt', type: 'text' }],
+};
+const workflow = { id: 'wf', workflow_key: 'draw', workflow_version: '1', model_id: 'model', manifest, state: 'published', active: true };
+const shared = {
+  id: 'hot', state: 'ready', provider: 'colab', account_id: null, is_shared: true, can_manage: false,
+  runtime_spec_reported: spec('L4'), hardware_profile: { vram_total_mb: 23034 },
+  keepalive_policy: { mode: 'timed', remaining_seconds: 13200 }, warmup: { warmed_workflows: ['draw'] },
+};
+const managed = {
+  ...shared, version: 3, can_manage: true, account_id: 'pool', sharing_scope: 'all_enabled',
+  keepalive_policy: { ...shared.keepalive_policy, max_minutes: 240 },
+};
+const low = { ...shared, id: 'low', runtime_spec_reported: spec('T4') };
+const choice = { instanceId: null, accountId: null, lifecycle: 'smart', retainIdleMinutes: 15, queueMode: 'queue' };
+const noop = () => {};
+const base = {
+  runtime: 'colab', settings: { real_enabled: true }, runtimeChoice: choice, accounts: [], instances: [shared], specs: [],
+  workflows: [workflow], onContinue: noop, onOpenWorkbench: noop, onStopInstance: noop, onRetainInstance: noop,
+};
+const query = (css, parent = document) => parent.querySelector(css);
+const buttons = parent => [...parent.querySelectorAll('button')];
+const button = text => {
+  const el = buttons(document).find(node => node.textContent.trim() === text);
+  assert.ok(el, text);
+  return el;
+};
+const click = async el => act(async () => (typeof el === 'string' ? button(el) : el).click());
+const change = async (el, value) => act(async () => {
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, value);
+  el.dispatchEvent(new window.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+});
+const markup = (Component, props) => JSDOM.fragment(renderToStaticMarkup(createElement(Component, props)));
+function readOnly(parent) {
+  for (const el of buttons(parent)) {
+    assert.doesNotMatch([el.textContent, el.title, el.getAttribute('aria-label')].join(' '),
+      /申请共享|停止|急停|保留|释放|调整保活|共享范围|增量预热|调试|延长/);
+  }
+}
+async function mount(t, Component, props) {
+  const root = createRoot(query('main'));
+  t.after(async () => act(async () => root.unmount()));
+  await act(async () => root.render(createElement(Component, props)));
+}
+async function admin(t, instance = managed) {
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    writes.push({ path, method: init.method, body: JSON.parse(init.body), key: init.headers.get('Idempotency-Key') });
+    return Response.json({ data: instance }, { status: path.endsWith('/sharing') ? 200 : 202 });
+  });
+  await mount(t, InstanceCenter, {
+    ...base, isAdmin: true, instances: [instance],
+    users: [{ id: 'member', username: 'member', display_name: '成员', compute_policy: { allow_real_gpu: true } }],
+  });
+  return writes;
+}
+
+test('shared admission, compatibility floors, overrides, queue eligibility and adaptive polling', () => {
+  assert.equal(canManageInstance(shared, false), false);
+  assert.equal(canManageInstance(managed, false), false);
+  assert.equal(canManageInstance(managed, true), true);
+  assert.equal(canManageInstance({ is_shared: false, can_manage: true }, false), true);
+  assert.equal(canManageInstance({ can_manage: false }, false), false);
+  assert.equal(sharedIncompatibility(shared, workflow), '');
+  assert.match(sharedIncompatibility(low, workflow), /不足/);
+  assert.match(sharedIncompatibility(shared, workflow, spec('A100')), /指定/);
+  const demanding = sharedWorkflow(workflow, [{ model_id: 'model', resource_profile: { min_vram_gb: 40 } }]);
+  assert.match(sharedIncompatibility(shared, demanding), /显存/);
+  const hardware = { ...shared, hardware_profile: { ram_total_mb: 12000, disk_free_gb: 1 } };
+  const profile = resource_profile => ({ ...workflow, manifest: { resource_profile } });
+  assert.match(sharedIncompatibility(hardware, profile({ min_ram_gb: 13 })), /内存/);
+  assert.match(sharedIncompatibility(hardware, profile({ min_vram_mb: 24000 })), /显存/);
+  assert.equal(sharedIncompatibility(hardware, profile({ disk_gb: 50 })), '');
+  assert.match(sharedIncompatibility(hardware, { ...profile({ disk_gb: 50 }), workflow_key: 'other' }), /磁盘/);
+  const override = { compatible_accelerators: ['L4'], compute_spec: spec('A100') };
+  assert.equal(sharedIncompatibility(shared, { manifest: override }), '');
+  assert.match(sharedIncompatibility(shared, { manifest: { ...override, compute_spec: spec('A100', 'SHAPE_HIGHMEM') } }), /不足/);
+  assert.equal(sharedCandidate([low, { ...shared, id: 'cold', warmup: {} }, shared], 'colab', workflow, choice), shared);
+  for (const state of ['requested', 'allocating', 'warming', 'draining']) {
+    assert.equal(instancePollInterval([{ ...shared, state }]), 3000);
+    assert.equal(instancePollInterval([{ state }]), 5000);
+  }
+  assert.equal(instancePollInterval([shared]), 5000);
+  for (const state of ['draining', 'requested', 'allocating', 'deleted']) {
+    assert.equal(resolveInstanceSubmission({ instanceId: 'hot' }, [{ ...shared, state }]).ok, false);
+  }
+});
+
+test('redacted pins clear stale account on create and retry, including waiting and random reruns', () => {
+  const expected = { allocation: 'reuse_instance', instance_id: 'hot', account_id: null };
+  for (const state of ['ready', 'busy', 'warming']) {
+    const instances = [{ ...shared, state }];
+    const pinned = { ...choice, accountId: 'old', instanceId: 'hot' };
+    const decision = resolveInstanceSubmission(pinned, instances);
+    assert.ok(decision.ok);
+    assert.deepEqual({ allocation: decision.allocation, instance_id: decision.instanceId, account_id: decision.accountId }, expected);
+    const draft = buildInitialRetryDraft({ execution_policy: { instance_id: 'hot' }, shared_instance: true }, pinned, instances, 60, true);
+    assert.equal(draft.choice.accountId, null);
+    const { allocation, instance_id, account_id } = buildRetryExecutionPolicy(draft.choice, 60, instances, [], workflow).policy;
+    assert.deepEqual({ allocation, instance_id, account_id }, expected);
+  }
+  const autoRetry = buildInitialRetryDraft({ shared_instance: true }, { ...choice, accountId: 'old' }, [shared], 60);
+  assert.equal(autoRetry.choice.accountId, null);
+  const mock = { ...managed, provider: 'mock', account_id: 'mock-pool' };
+  assert.equal(resolveInstanceSubmission({ instanceId: mock.id, accountId: mock.account_id }, [mock]).accountId, null);
+  assert.equal(buildRetryExecutionPolicy({ ...choice, instanceId: low.id }, 60, [low], [], workflow).ok, false);
+});
+
+test('member runtime popover and instance center only offer a shared pin, even with privileged callbacks', async t => {
+  const row = { ...managed, current_job_id: 'private-job', busy: true, state: 'busy', queue_depth: 1 };
+  const props = { ...base, instances: [row], isAdmin: false, activeJobsCount: 1 };
+  const center = markup(InstanceCenter, props);
+  readOnly(center);
+  assert.match(center.textContent, /团队共享保活热机（只读）/);
+  assert.doesNotMatch(center.textContent, /private-job|pool/);
+  assert.deepEqual(buttons(query('article', center)).map(el => el.textContent), ['去创作并锁定此机']);
+  await mount(t, ColabRuntimeBar, props);
+  await click(query('[aria-haspopup="dialog"]'));
+  readOnly(document);
+  assert.match(document.body.textContent, /在创作页锁定此热机/);
+  assert.doesNotMatch(document.body.textContent, /private-job|pool/);
+});
+
+test('selection, creation and job rows are read-only for members and show eligibility and handoff', async t => {
+  let changed;
+  await mount(t, RuntimeSelection, { ...base, provider: 'colab', workflow, instances: [low, shared],
+    value: { ...choice, accountId: 'old' }, onChange: next => { changed = next; } });
+  const group = query('optgroup[label="团队共享保活热机"]');
+  assert.equal(query('[value="low"]', group).disabled, true);
+  assert.match(group.textContent, /显存或内存不足/);
+  assert.match(group.textContent, /已预热 · 兼容/);
+  await change(query('#runtime-instance'), 'hot');
+  assert.equal(changed.accountId, null);
+  assert.equal(changed.instanceId, 'hot');
+  readOnly(document);
+  for (const busy of [false, true]) {
+    const page = markup(CreatePanel, {
+      ...base, projectId: 'p', models: [], modelId: 'model', workflowId: 'wf', manifest, params: { prompt: '图' },
+      instances: [{ ...shared, state: busy ? 'busy' : 'ready', busy, queue_depth: 1 }],
+      presets: [], gallery: [], outputs: [], selectedAssets: [], jobs: [], uploadProgress: {}, batchCount: 1, maxRuntime: 60,
+    });
+    readOnly(page);
+    assert.match(page.textContent, busy ? /前方排队 1 个任务.*自动排队接力/ : /自动秒复用/);
+    assert.equal(buttons(page).find(b => b.textContent.includes('立即生成')).disabled, false);
+  }
+  const job = { project_id: 'p', shared_instance: true, instance_id: 'hot', instance_state: 'ready', state: 'completed' };
+  const tasks = markup(TasksPanel, {
+    jobs: [{ ...job, id: 'done' }, { ...job, id: 'retained', retention_mode: 'retain' },
+      { ...job, id: 'waiting', state: 'waiting_for_capacity', queue_state: 'waiting_shared_instance' }],
+    onRetain: noop, onCancelRetain: noop, onRelease: noop,
+  });
+  readOnly(tasks);
+  assert.match(tasks.textContent, /运行于共享热机/);
+  assert.match(tasks.textContent, /等待共享热机接力/);
+});
+
+test('admin create validates bounds, selected workflows and members, and supports unlimited', async t => {
+  const writes = await admin(t);
+  await click('申请共享保活机器');
+  const minutes = query('input[type=number]');
+  for (const n of [29, 30, 720, 721, 30.5]) {
+    await change(minutes, String(n));
+    assert.equal(button('确认申请').disabled, n !== 30 && n !== 720);
+  }
+  await click(query('form input[type=checkbox]'));
+  await change(query('option[value="selected"]').parentElement, 'selected');
+  assert.ok(button('确认申请').disabled);
+  await click(query('form [role=group] input'));
+  await change(query('option[value="selected_users"]').parentElement, 'selected_users');
+  assert.ok(button('确认申请').disabled);
+  await change(query('input[type=search]'), 'member');
+  await click([...document.querySelectorAll('label')].find(el => el.textContent.includes('允许真实 GPU')).querySelector('input'));
+  await change(query('option[value="L4:SHAPE_STANDARD"]').parentElement, 'L4:SHAPE_STANDARD');
+  await click('确认申请');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].path, '/api/gpu/instances/shared');
+  assert.equal(writes[0].method, 'POST');
+  assert.ok(writes[0].key);
+  assert.deepEqual(writes[0].body, {
+    provider: 'colab', account_id: null, gpu_selection: 'specific', requested_spec: spec('L4'),
+    warmup_mode: 'selected', warmup_workflows: ['draw'], sharing_scope: 'selected_users',
+    shared_user_ids: ['member'], keepalive_mode: 'unlimited',
+  });
+});
+
+test('admin edits carry versions and unique keys, idle stop does not consent to interruption', async t => {
+  const writes = await admin(t);
+  await click('调整保活');
+  await click('+120m');
+  await click('保存修改');
+  await click('共享范围');
+  await change(query('option[value=account_assigned]').parentElement, 'account_assigned');
+  await click('保存修改');
+  await click('增量预热');
+  await click(query('form [role=group] input'));
+  await click('开始预热');
+  await click('停止释放');
+  await click('确认停止释放');
+  assert.deepEqual(writes.map(w => [w.method, w.path, w.body]), [
+    ['PATCH', '/api/gpu/instances/hot/keepalive', { expected_version: 3, keepalive_mode: 'timed', extend_minutes: 120 }],
+    ['PATCH', '/api/gpu/instances/hot/sharing', { expected_version: 3, sharing_scope: 'account_assigned', shared_user_ids: [] }],
+    ['POST', '/api/gpu/instances/hot/warmup', { expected_version: 3, warmup_mode: 'selected', warmup_workflows: ['draw'] }],
+    ['POST', '/api/gpu/instances/hot/stop', { confirmed: true, stop_mode: 'force' }],
+  ]);
+  assert.equal(new Set(writes.map(w => w.key).filter(Boolean)).size, 4);
+});
+
+test('busy shared stop defaults to graceful and requires separate consent for force', async t => {
+  const writes = await admin(t, { ...managed, busy: true, state: 'busy' });
+  await click('停止释放');
+  await click('确认排空');
+  await click('停止释放');
+  await click(query('input[type=radio]:not(:checked)'));
+  assert.ok(button('确认停止释放').disabled);
+  await click(query('form input[type=checkbox]'));
+  await click('确认停止释放');
+  assert.deepEqual(writes.map(w => w.body), [
+    { confirmed: true, stop_mode: 'graceful' },
+    { confirmed: true, stop_mode: 'force', force_interrupt_active_job: true },
+  ]);
+});

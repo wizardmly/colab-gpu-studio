@@ -3,6 +3,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, RefreshCw, Square, Timer, Wrench } from 'lucide-react';
 import { ApiError, apiMessage, getGpuInstance, setInstanceRetention, stopInstance } from '../lib/gpu-api';
 import type { GpuInstance } from './AccountDirectory';
+import { SharedInstanceModal, type SharedAction, type SharedResources } from './SharedInstanceModal';
+import { canManageInstance, instanceQueueable, instanceReusable } from '../lib/instance-submission';
+import { keepaliveLabel, sharedGpu, sharedState, sharingLabels } from '../lib/shared-instance';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
@@ -22,7 +25,7 @@ const emptyMessages: Record<Filter, { title: string; description: string }> = {
   history: { title: '还没有历史实例', description: '实例确认释放后，会保存在这里。' },
 };
 
-export interface InstanceCenterProps {
+export interface InstanceCenterProps extends SharedResources {
   instances?: GpuInstance[];
   onContinue?: (instance: GpuInstance) => void;
   onOpenWorkbench?: (instance: GpuInstance) => void;
@@ -85,7 +88,14 @@ function clampIdleMinutes(value: number): number {
   return Math.max(0, Math.min(30, Math.trunc(value) || 0));
 }
 
-export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, onRefresh }: InstanceCenterProps) {
+export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, onRefresh, ...resources }: InstanceCenterProps) {
+  const isAdmin = resources.isAdmin === true;
+  const [modal, setModal] = useState<{ action: SharedAction; instance?: GpuInstance } | null>(null);
+  const [highlight, setHighlight] = useState('');
+  const shared = instances.filter(item => item.is_shared && !isHistory(item))
+    .sort((a, b) => Number(instanceId(b) === highlight) - Number(instanceId(a) === highlight));
+  const targetId = modal?.instance && instanceId(modal.instance);
+  const target = shared.find(item => instanceId(item) === targetId);
   const [filter, setFilter] = useState<Filter>('current');
   const [selectedId, setSelectedId] = useState('');
   const [detail, setDetail] = useState<Detail | null>(null);
@@ -103,7 +113,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     const seen = new Set<string>();
     return instances.map(normalizedInstance).filter((item) => {
       const id = instanceId(item);
-      if (!id || seen.has(id)) return false;
+      if (item.is_shared || !id || seen.has(id)) return false;
       seen.add(id);
       return true;
     });
@@ -160,7 +170,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     if (!confirm || busy) return;
     const { action, id } = confirm;
     const instance = rows.find((row) => instanceId(row) === id);
-    if (!instance) {
+    if (!instance || !canManageInstance(instance, isAdmin)) {
       setError('实例已不在列表中，请刷新后重新选择。');
       setConfirm(null);
       onRefresh?.();
@@ -203,7 +213,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     setWorkbench(normalizedInstance(instance));
   }
 
-  if (workbench) {
+  if (workbench && canManageInstance(currentWorkbench || workbench, isAdmin)) {
     return <div className={styles.center}>
       <InstanceWorkbench instance={currentWorkbench || workbench} onBack={() => setWorkbench(null)} onQueued={() => onRefresh?.()} />
     </div>;
@@ -212,10 +222,69 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
   return <section className={styles.center} aria-label="实例中心">
     <div className={styles.sectionHeader}>
       <h2>实例中心</h2>
+      {isAdmin && <button type="button" className={styles.button} onClick={() => setModal({ action: 'create' })}>申请共享保活机器</button>}
       <button type="button" className={styles.iconButton} aria-label="刷新实例" onClick={onRefresh}><RefreshCw size={18} aria-hidden /></button>
     </div>
     {status && <p className={styles.status} role="status">{status}</p>}
     {error && <p className={styles.error} role="alert">{error}</p>}
+    {shared.length > 0 && <section className={styles.instanceMeta} aria-label="共享实例">
+      <strong>{isAdmin ? '共享保活算力' : '团队共享保活热机（只读）'}</strong>
+      {shared.map(instance => {
+        const id = instanceId(instance);
+        const manage = canManageInstance(instance, isAdmin);
+        const editable = ['requested', 'allocating', 'warming', 'ready', 'retained_idle', 'busy'].includes(instance.state || '');
+        const hw = instance.hardware_profile;
+        const warm = instance.warmup;
+        const progress = Math.round(Math.min(1, Math.max(0, warm?.progress || 0)) * 100);
+        const warmed = warm?.warmed_workflows || [];
+        const scope = instance.sharing_scope;
+        return <article key={id} className={styles.instanceCard} data-highlight={highlight === id}>
+          <div className={styles.cardTop}>
+            <div className={styles.minWidth}><h3>{sharedGpu(instance)} · {label(instance)}</h3>
+              {manage && <p className={styles.muted}>{instance.account_alias_snapshot || (instance.provider === 'mock' ? '模拟账号' : shortId(instance.account_id))}
+                {scope && ` · ${scope === 'selected_users' ? '已选 ' + (instance.shared_user_ids?.length || 0) + ' 人' : sharingLabels[scope]}`}</p>}
+            </div>
+            <span className={`${styles.badge} ${instanceReusable(instance) ? styles.good : ''}`}>{sharedState(instance)}</span>
+          </div>
+          <div className={styles.cardActions}>
+            <strong>{keepaliveLabel(instance)}</strong><span>排队 {instance.queue_depth || 0}</span>
+            {hw?.gpu_name && <span>{hw.gpu_name}</span>}
+            {hw?.vram_total_mb != null && <span>显存 {(hw.vram_total_mb / 1024).toFixed(1)} GB</span>}
+            {hw?.ram_total_mb != null && <span>内存 {(hw.ram_total_mb / 1024).toFixed(1)} GB</span>}
+          </div>
+          {instance.state === 'warming' && <div>
+            <span>预热 {progress}% · {warm?.current_workflow_key || '准备环境'} {warm?.current_stage === 'env_setup' ? '配置环境' : warm?.current_stage}</span>
+            <progress aria-label="预热进度" max={100} value={progress} />
+          </div>}
+          <div className={styles.cardActions}>
+            <span className={styles.muted}>已预热 {warmed.length} 项</span>
+            {warmed.map(key => <span className={`${styles.badge} ${styles.good}`} key={key}>{key}</span>)}
+            {warm?.items?.filter(item => /failed|skip/.test(item.state)).map(item =>
+              <span className={styles.warmWarning} key={item.workflow_key} title={item.reason || item.error_message || item.state}>
+                {item.workflow_key} · {item.state === 'failed' ? '失败' : '跳过'}
+              </span>)}
+          </div>
+          <div className={styles.cardActions}>
+            {manage ? <>
+              {editable && <>
+                <button type="button" className={styles.buttonSecondary} onClick={() => setModal({ action: 'keepalive', instance })}>调整保活</button>
+                <button type="button" className={styles.buttonSecondary} onClick={() => setModal({ action: 'sharing', instance })}>共享范围</button>
+                <button type="button" className={styles.buttonSecondary} disabled={!instanceReusable(instance)} onClick={() => setModal({ action: 'warmup', instance })}>增量预热</button>
+              </>}
+              <button type="button" className={styles.debugLink} onClick={() => chooseWorkbench(instance)}><Wrench size={15} />实例调试面板</button>
+              {instance.state !== 'releasing' && <button type="button" className={styles.buttonDanger} onClick={() => setModal({ action: 'stop', instance })}>停止释放</button>}
+            </> : <button type="button" className={styles.buttonSecondary} disabled={!instanceQueueable(instance) || !onContinue}
+              onClick={() => onContinue?.(instance)}>去创作并锁定此机</button>}
+          </div>
+        </article>;
+      })}
+    </section>}
+    {isAdmin && modal && (modal.action === 'create' || (target && canManageInstance(target, isAdmin))) &&
+      <SharedInstanceModal {...resources} action={modal.action} instance={modal.action === 'stop' ? target : modal.instance}
+        key={modal.action === 'stop' ? target?.current_job_id || target?.state : modal.action}
+        onClose={() => setModal(null)} onConflict={onRefresh}
+        onSaved={id => { setHighlight(id); setModal(null); setError(''); setStatus('共享机器操作已提交。'); onRefresh?.(); }} />}
+    {(rows.length > 0 || !shared.length) && <>
     <div className={styles.toolbar}>
       <div className={styles.filterGroup} role="group" aria-label="实例筛选">
         {([
@@ -235,7 +304,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       {filtered.map((instance) => {
         const id = instanceId(instance);
         const isSelected = selectedId === id;
-        const canMutate = isActive(instance) && String(instance.state || '').toLowerCase() !== 'releasing';
+        const canMutate = canManageInstance(instance, isAdmin) && isActive(instance) && String(instance.state || '').toLowerCase() !== 'releasing';
         const currentTask = instance.current_job_id ? shortId(instance.current_job_id) : '空闲';
         return <article className={styles.instanceCard} key={id}>
           <div className={styles.cardTop}><div className={styles.minWidth}><h3 title={id}>{label(instance)}</h3><p className={styles.muted}>{instance.account_alias_snapshot || (instance.account_id ? `账号 ${shortId(instance.account_id)}` : '账号未确认')} · {instance.provider || '运行时未确认'}</p></div><span className={`${styles.badge} ${instance.state === 'ready' || instance.state === 'busy' || instance.state === 'retained_idle' ? styles.good : ''}`}>{stateLabel(instance.state)}</span></div>
@@ -248,7 +317,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
           <div className={styles.cardActions}>
             <button type="button" className={styles.buttonSecondary} onClick={() => void openDetail(instance)}><ChevronDown size={15} aria-hidden />{isSelected ? '刷新详情' : '查看详情'}</button>
             {onContinue && canMutate && <button type="button" className={styles.buttonSecondary} onClick={() => onContinue(instance)}>续用</button>}
-            {onOpenWorkbench && <button type="button" className={styles.debugLink} onClick={() => chooseWorkbench(instance)}><Wrench size={15} aria-hidden />{canMutate ? '实例调试面板（高级）' : '查看调试历史'}</button>}
+            {canManageInstance(instance, isAdmin) && onOpenWorkbench && <button type="button" className={styles.debugLink} onClick={() => chooseWorkbench(instance)}><Wrench size={15} aria-hidden />{canMutate ? '实例调试面板（高级）' : '查看调试历史'}</button>}
             {canMutate && <button type="button" className={styles.buttonSecondary} disabled={busy === `retain:${id}`} onClick={() => setConfirm({ action: 'retain', id })}><Timer size={15} aria-hidden />{isRetained(instance) && '延长'}保留</button>}
             {canMutate && isRetained(instance) && <button type="button" className={styles.buttonSecondary} disabled={busy === `unretain:${id}`} onClick={() => setConfirm({ action: 'unretain', id })}>取消保留</button>}
             {canMutate && <button type="button" className={styles.buttonDanger} disabled={busy === `stop:${id}`} onClick={() => setConfirm({ action: 'stop', id })}><Square size={14} aria-hidden />停止</button>}
@@ -263,6 +332,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
         </article>;
       })}
     </div>}
+    </>}
     {confirm && <div className={styles.sheetBackdrop} role="presentation" onClick={dismissBackdrop}><div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="instance-confirm-title"><h3 id="instance-confirm-title">{confirm.action === 'stop' ? '确认停止实例？' : confirm.action === 'unretain' ? '确认取消保留实例？' : '确认保留实例？'}</h3><p className={styles.muted}>{confirm.action === 'stop' ? '停止请求提交后，实例进入释放中，远端释放完成后显示为已释放。' : confirm.action === 'unretain' ? '取消保留不会中断当前运行中的任务：运行结束后将按默认策略释放机器；若机器当前处于空闲保留，则会立即进入释放。' : '实例会保持可续用状态，并按服务端策略在空闲后释放。'}</p>{confirm.action === 'retain' && <label className={styles.field}>空闲保留分钟数<input type="number" min={0} max={30} value={retainMinutes} onChange={(event) => setRetainMinutes(clampIdleMinutes(Number(event.target.value)))} /></label>}{error && <p className={styles.error} role="alert">{error}</p>}<div className={styles.sheetActions}><button type="button" className={styles.buttonSecondary} disabled={Boolean(busy)} onClick={() => { setConfirm(null); setError(''); }}>取消</button><button type="button" className={confirm.action === 'stop' ? styles.buttonDanger : styles.button} disabled={Boolean(busy)} onClick={() => void submitAction()}>{busy ? '提交中…' : confirm.action === 'stop' ? '确认停止' : confirm.action === 'unretain' ? '确认取消保留' : '确认保留'}</button></div></div></div>}
   </section>;
 }

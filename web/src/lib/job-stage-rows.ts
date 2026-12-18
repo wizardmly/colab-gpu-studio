@@ -36,6 +36,7 @@ export function jobStateLabel(
 ): string {
   const raw = String(value ?? '').trim();
   const key = raw.toLowerCase();
+  if (job?.queue_state === 'waiting_shared_instance' && ['queued', 'validating', 'waiting_for_capacity'].includes(key)) return '等待共享热机接力';
   if (key === 'waiting_for_capacity') {
     if (job?.awaiting_prep) return '准备缓存';
     if (job?.queue_state === 'allocation_retry') return job?.queue_gpu ? `重试申请 ${job.queue_gpu}` : '自动重试中';

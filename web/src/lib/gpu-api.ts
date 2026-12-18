@@ -1,5 +1,5 @@
 import type {
-  AccountRuntime,
+  AccountRuntime, KeepaliveRequest, SharedCreateRequest, SharingRequest, StopOptions, WarmupRequest,
   GoogleAccount,
   GoogleAccountCreateRequest,
   GoogleAccountUpdateRequest,
@@ -64,6 +64,7 @@ export interface LoraCatalog {
 export interface GpuJobRequest extends GpuJobRequestV020 { loras?: LoraPick[] }
 export interface RuntimeLogSnapshot { collected_at?: number; worker?: string; comfyui?: string; }
 export interface GpuJob {
+  shared_instance?: boolean;
   loras?: LoraPick[];
   id: string;
   job_id?: string;
@@ -100,7 +101,7 @@ export interface GpuJob {
   execution_policy?: {
     provider?: Provider;
     max_runtime_minutes?: number;
-    allocation?: 'auto' | 'existing';
+    allocation?: 'auto' | 'existing' | 'reuse_instance';
     gpu_selection?: 'workflow' | 'auto' | 'specific';
     requested_spec?: { variant?: string; accelerator?: string; shape?: string } | null;
     queue_mode?: 'queue' | 'new_instance';
@@ -686,8 +687,17 @@ export const getInstanceEvents = (instanceId: string) =>
   apiFetch<GpuEvent[]>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/events`);
 export const setInstanceRetention = (instanceId: string, body: InstanceRetentionRequest, idempotencyKey: string) =>
   apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/retention`, write('PATCH', body, idempotencyKey));
-export const stopInstance = (instanceId: string, idempotencyKey: string) =>
-  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/stop`, write('POST', { confirmed: true }, idempotencyKey));
+export const createSharedInstance = (body: SharedCreateRequest, key: string) =>
+  apiFetch<GpuInstance>('/api/gpu/instances/shared', write('POST', body, key));
+export const updateSharedKeepalive = (id: string, body: KeepaliveRequest, key: string) =>
+  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(id)}/keepalive`, write('PATCH', body, key));
+export const updateSharedSharing = (id: string, body: SharingRequest, key: string) =>
+  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(id)}/sharing`, write('PATCH', body, key));
+export const triggerSharedWarmup = (id: string, body: WarmupRequest, key: string) =>
+  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(id)}/warmup`, write('POST', body, key));
+export const stopGpuInstance = (instanceId: string, idempotencyKey: string, options?: StopOptions) =>
+  apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/stop`, write('POST', { confirmed: true, ...options }, idempotencyKey));
+export const stopInstance = stopGpuInstance;
 export const getWorkbench = (instanceId: string) =>
   apiFetch<Workbench>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/workbench`);
 export const workbenchAction = (instanceId: string, action: WorkbenchAction, params: Record<string, unknown> = {}, idempotencyKey: string) =>

@@ -15,7 +15,8 @@ import {
 } from '../lib/colab-studio';
 import { RuntimePolicyFields } from './RuntimePolicyFields';
 import { formatInstanceTime } from '../lib/instance-time';
-import { instanceIdentity, instanceQueueable, instanceReusable } from '../lib/instance-submission';
+import { keepaliveLabel, sharedGpu, sharedState } from '../lib/shared-instance';
+import { canManageInstance, instanceIdentity, instanceQueueable, instanceReusable } from '../lib/instance-submission';
 import { cuNumber, keyId, readableState } from '../lib/ui-helpers';
 import type { RuntimeChoice } from '../pages/CreatePage';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
@@ -53,10 +54,12 @@ export interface ColabRuntimeBarProps {
   onCheckGpu: () => void;
   onRetainInstance: (instance: GpuInstance) => void;
   onCancelRetainInstance?: (instance: GpuInstance) => void;
+  onContinueInstance?: (instance: GpuInstance) => void;
   onStopInstance: (instance: GpuInstance) => void;
   onEmergencyStop: () => void;
   onOpenCompute: () => void;
   onOpenSettings: () => void;
+  onManageShared?: () => void;
   isAdmin?: boolean;
 }
 
@@ -81,10 +84,10 @@ export function ColabRuntimeBar({
   onCheckGpu,
   onRetainInstance,
   onCancelRetainInstance,
-  onStopInstance,
+  onStopInstance, onContinueInstance,
   onEmergencyStop,
   onOpenCompute,
-  onOpenSettings,
+  onOpenSettings, onManageShared,
   isAdmin = false,
 }: ColabRuntimeBarProps) {
   const [open, setOpen] = useState(false);
@@ -94,6 +97,8 @@ export function ColabRuntimeBar({
   const enableKeys = useRef<Record<string, string>>({});
 
   const summary = describeColabRuntime({ runtime, settings, accounts, instances, runtimeChoice });
+  const hasShared = summary.liveInstances.some(item => item.is_shared);
+  const sharedPrimary = summary.primaryInstance?.is_shared ? summary.primaryInstance : null;
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const dailyCap = Number(usage?.daily_limit ?? settings?.budget?.daily_units ?? 0);
   const used = usage?.daily_estimated_units;
@@ -150,14 +155,18 @@ export function ColabRuntimeBar({
       <button
         type="button"
         className="runtimePill"
+        data-shared={summary.primaryInstance?.is_shared}
         data-tone={summary.tone}
         aria-expanded={open}
         aria-haspopup="dialog"
-        aria-label={`Colab 运行时状态：${summary.pillLabel}`}
+        aria-label={`Colab 运行时状态：${summary.pillLabel} ${summary.pillSub}`}
         onClick={() => setOpen((current) => !current)}
       >
         <span className="runtimeDot" data-tone={summary.tone} aria-hidden />
         <span className="runtimePillTitle">{summary.pillLabel}</span>
+        {sharedPrimary && <span className="runtimePillCompact" aria-hidden>
+          <span>共享 {sharedGpu(sharedPrimary)}</span><small>{sharedState(sharedPrimary)}</small>
+        </span>}
         {summary.pillSub && <small className="runtimePillSub">{summary.pillSub}</small>}
         <ChevronDown size={14} strokeWidth={1.8} aria-hidden className={open ? 'runtimeChevOpen' : undefined} />
       </button>
@@ -195,7 +204,7 @@ export function ColabRuntimeBar({
             </button>
           </div>
 
-          {realAvailable && !summary.activeAccount && (
+          {realAvailable && !hasShared && !summary.activeAccount && (
             <div className="runtimeNotice">
               <p className="small">
                 {isAdmin
@@ -214,7 +223,7 @@ export function ColabRuntimeBar({
             </div>
           )}
 
-          {realAvailable && summary.needsDriveAccount && (
+          {realAvailable && !hasShared && summary.needsDriveAccount && (
             <div className="runtimeNotice">
               <p className="small">
                 {isAdmin
@@ -234,7 +243,7 @@ export function ColabRuntimeBar({
             </div>
           )}
 
-          {realAvailable && !summary.usableAccounts.length && summary.needsAllocationAccount && (
+          {realAvailable && !hasShared && !summary.usableAccounts.length && summary.needsAllocationAccount && (
             <div className="runtimeNotice">
               <p className="small">
                 {isAdmin
@@ -269,6 +278,24 @@ export function ColabRuntimeBar({
                 const reusable = instanceReusable(inst);
                 const queueable = instanceQueueable(inst);
                 const pinned = runtimeChoice.instanceId === id && runtimeChoice.queueMode !== 'new_instance';
+                if (inst.is_shared) return (
+                  <div className="runtimeMachineRow" key={id} data-pinned={pinned}>
+                    <div className="runtimeMachineMeta">
+                      <strong>{sharedGpu(inst)} · {inst.instance_label || '共享热机'} · {sharedState(inst)}</strong>
+                      <small>{keepaliveLabel(inst)} · 排队 {inst.queue_depth || 0}</small>
+                      <small className="muted">已预热 {inst.warmup?.warmed_workflows?.join('、') || '0 项'}</small>
+                    </div>
+                    <div className="runtimeMachineBtns">
+                      <button type="button" className="button small secondary" disabled={!queueable} onClick={() => {
+                        setOpen(false);
+                        if (onContinueInstance) onContinueInstance(inst);
+                        else updateChoice({ accountId: inst.account_id || null, instanceId: id, queueMode: 'queue' });
+                      }}>在创作页锁定此热机</button>
+                      {onManageShared && canManageInstance(inst, isAdmin) && <button type="button" className="button small secondary"
+                        onClick={() => { setOpen(false); onManageShared(); }}>管理共享机器</button>}
+                    </div>
+                  </div>
+                );
                 const cutoff = inst.retained_until || inst.idle_deadline_at || inst.hard_deadline_at;
                 const alias = (inst.account_id && accounts.find((a) => a.account_id === inst.account_id)?.alias)
                   || inst.account_alias_snapshot
@@ -298,7 +325,7 @@ export function ColabRuntimeBar({
                           {pinned ? (reusable ? '已锁定复用' : '已锁定接力') : (reusable ? '复用此热机' : '排队接力此机')}
                         </button>
                       )}
-                      {state !== 'releasing' && (() => {
+                      {canManageInstance(inst, isAdmin) && state !== 'releasing' && (() => {
                         const instRetained = state === 'retained_idle'
                           || inst.retention_mode === 'retain'
                           || inst.retention_mode === 'smart'
@@ -343,7 +370,7 @@ export function ColabRuntimeBar({
 
           {runtime === 'colab' && (
             <details className="foldable" open={runtimeError ? true : undefined}>
-              <summary>高级调度设置（{lifecycleSummary[runtimeChoice.lifecycle]} · 限时 {maxRuntime || '—'}m）</summary>
+              <summary>高级调度设置（{sharedPrimary ? '共享热机由管理员保活' : lifecycleSummary[runtimeChoice.lifecycle]} · 限时 {maxRuntime || '—'}m）</summary>
               <div className="foldContent runtimeControls">
                 <label className="field">
                   <span>调度账号</span>
@@ -366,6 +393,7 @@ export function ColabRuntimeBar({
                   </select>
                 </label>
 
+                {!sharedPrimary && <>
                 <label className="field">
                   <span>任务结束后策略</span>
                   <select
@@ -396,6 +424,7 @@ export function ColabRuntimeBar({
                   </label>
                 )}
 
+                </>}
                 <label className="field">
                   <span>并发与排队策略</span>
                   <select
@@ -450,7 +479,7 @@ export function ColabRuntimeBar({
             >
               <Wrench size={13} aria-hidden />{isAdmin ? '算力与对账' : '算力用量'}
             </button>
-            {activeJobsCount > 0 && (
+            {activeJobsCount > 0 && (isAdmin || !hasShared) && (
               <button
                 type="button"
                 className="button danger small"

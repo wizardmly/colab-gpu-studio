@@ -17,7 +17,7 @@ import { Sparkles, Zap, Image as ImageIcon, Images, Music, Settings as SettingsI
 import {
   apiMessage, assetUrl, batchDeleteAssets, cancelGpuJob, createGpuJob, createGpuBatch, createProject, renameProject, deleteAsset,
   apiFetch, batchDeleteGpuJobs, deleteGpuJob, getMe, logoutSession, probeAssetMediaError, type AssetMediaError,
-  getGpuComputeSpecs, getGpuGallery, getGpuInstance, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances,
+  getGpuComputeSpecs, getGpuGallery, getGpuInstance, getGpuJob, getGpuJobs, getGpuModels, listGpuInstances, listAdminUsers,
   getGpuPresets, getGpuSettings, getGpuUsage, getGpuWorkflowSchema, getGpuWorkflows, getProjects, getReferenceAssets, importGpuWorkflow,
   isLoggedIn, login, prepareWorkflowCache, publishGpuWorkflow, renameAsset, retryGpuJob, retryGpuAttempt, stopOwnGpuCompute, updateAsset, updateGoogleAccount, uploadAsset,
   validateGpuWorkflow, rollbackGpuWorkflow, deactivateGpuWorkflow, saveGpuPreset, setGpuJobArchived, stopInstance, ApiError, type ComputeSpec, type GalleryAsset, type GpuJob, type GpuPreset,
@@ -39,7 +39,8 @@ import { jobStateLabel } from './lib/job-stage-rows';
 import { friendlyLabel } from './lib/labels';
 import { assetIdsFromParams, formatBytes, jobSize, keyId, record, terminalStates } from './lib/ui-helpers';
 import { errorSummary, localLog, paramRows, taskStatusNote } from './lib/job-detail-copy';
-import { resolveInstanceSubmission } from './lib/instance-submission';
+import { sharedIncompatibility, sharedWorkflow } from './lib/shared-instance';
+import { instancePollInterval, instanceQueueable, resolveInstanceSubmission } from './lib/instance-submission';
 import { projectOptionLabel } from './lib/project-label';
 import { clearMemoryDrafts, promptKeyOf, carriedDraft, draftStorageKey, mergeWorkflowDraft, readWorkflowDraft, writeWorkflowDraft } from './lib/workflow-draft';
 import { formatInstanceTime } from './lib/instance-time';
@@ -608,6 +609,15 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
   });
   const [accounts, setAccounts] = useState<GpuAccount[]>([]);
   const [instances, setInstances] = useState<GpuInstance[]>([]);
+  const resourceInterval = instancePollInterval(instances);
+  const [sharedUsers, setSharedUsers] = useState<UserProfile[]>([]);
+  useEffect(() => {
+    if (!isAdmin || tab !== '设置' || settingsSection !== 'resources') return;
+    let alive = true;
+    listAdminUsers().then(users => { if (alive) setSharedUsers(users); })
+      .catch(cause => { if (alive) setToast({ tone: 'error', message: apiMessage(cause) }); });
+    return () => { alive = false; };
+  }, [isAdmin, tab, settingsSection]);
   const [resourceError, setResourceError] = useState('');
   const resourceRefresh = useRef<(() => Promise<void>) | null>(null);
   const submitting = useRef(false);
@@ -801,6 +811,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
     const unretained = instance.retention_mode === 'save' && instance.state !== 'retained_idle';
     return {
       ...job,
+      shared_instance: job.shared_instance || instance.is_shared,
       instance_state: instance.state,
       retention_mode: instance.retention_mode ?? job.retention_mode,
       idle_deadline_at: unretained ? null : (instance.idle_deadline_at ?? job.idle_deadline_at),
@@ -904,10 +915,11 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
       setRuntime('mock');
       return;
     }
-    if (!userSelectedRuntime.current && resolveDefaultProvider(settings, accounts, runtimeChoice.accountId) === 'colab') {
+    const sharedOnline = instances.some(item => item.is_shared && item.provider === 'colab' && instanceQueueable(item));
+    if (!userSelectedRuntime.current && (sharedOnline || resolveDefaultProvider(settings, accounts, runtimeChoice.accountId) === 'colab')) {
       setRuntime('colab');
     }
-  }, [settings, accounts, runtimeChoice.accountId]);
+  }, [settings, accounts, instances, runtimeChoice.accountId]);
 
   useEffect(() => {
     let alive = true;
@@ -1015,7 +1027,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void refreshResources();
-    }, 5000);
+    }, resourceInterval);
     const onVisibility = () => {
       if (!document.hidden) void refreshResources();
     };
@@ -1026,7 +1038,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
       window.clearInterval(timer);
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [loggedIn]);
+  }, [loggedIn, resourceInterval]);
 
   useEffect(() => {
     if (!modelId) return;
@@ -1333,6 +1345,14 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
         setError(decision.message);
         return;
       }
+      const pinned = instances.find(item => decision.instanceId && instanceIdOf(item) === decision.instanceId);
+      if (pinned?.is_shared) {
+        const reason = sharedIncompatibility(pinned, sharedWorkflow(activeWorkflow, models, manifest));
+        if (pinned.provider !== runtime || reason) {
+          setError(reason || '所选共享机与运行方式不匹配');
+          return;
+        }
+      }
       const validAssetIds = new Set(projectReferenceAssets.filter((a) => a.project_id === projectId).map((a) => a.id));
       const hasAssetParamSlots = splitParams(manifest).assets.length > 0;
       const effectiveGpuSelection = runtime === 'colab' && !decision.instanceId
@@ -1402,7 +1422,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
     } catch (cause) {
       const code = cause instanceof ApiError ? cause.code : '';
       if (code !== 'NETWORK_TIMEOUT') idempotencyKey.current = '';
-      if (code === 'INSTANCE_UNAVAILABLE' || code === 'INSTANCE_NOT_FOUND') {
+      if (code === 'INSTANCE_UNAVAILABLE' || code === 'INSTANCE_NOT_FOUND' || code === 'SHARED_INSTANCE_DRAINING' || (code === 'NOT_FOUND' && runtimeChoice.instanceId)) {
         const decision = resolveInstanceSubmission(runtimeChoice, instances);
         setRuntimeChoice({ ...runtimeChoice, accountId: decision.accountId || runtimeChoice.accountId, instanceId: null });
         setError('所选 GPU 机器已释放或不能复用。这次没有提交任务，也没有换账号。请再点一次立即生成，改为自动分配，或另选一台可用机器。');
@@ -1713,7 +1733,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
   function continueInstance(instance: GpuInstance) {
     const id = instanceIdOf(instance);
     if (!id) return;
-    changeRuntimeChoice({ ...runtimeChoice, accountId: instance.account_id || null, instanceId: id });
+    changeRuntimeChoice({ ...runtimeChoice, accountId: instance.account_id || null, instanceId: id, queueMode: 'queue' });
     selectRuntime(instance.provider === 'mock' ? 'mock' : 'colab');
     setTab('创作');
   }
@@ -1785,6 +1805,8 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
     });
   }
 
+  const retryWorkflow = retryTarget ? workflows.find(w => w.workflow_key === retryTarget.job.workflow_key
+    && String(w.workflow_version) === String(retryTarget.job.workflow_version)) : undefined;
   const detailOutput = useMemo(() => detail ? indexOutputs(gallery, workflows)(detail) : undefined, [gallery, workflows, detail]);
   function repeatRandom(job: GpuJob) {
     if (retryPending.current || job.prep || job.workflow_smoke || !['completed', 'succeeded'].includes(job.state || '')) return;
@@ -2119,10 +2141,12 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
             onCheckGpu={() => void checkGpu()}
             onRetainInstance={(instance) => void retainInstance(instance)}
             onCancelRetainInstance={(instance) => void cancelRetainInstance(instance)}
+            onContinueInstance={continueInstance}
             onStopInstance={(instance) => setStopTarget(instance)}
             onEmergencyStop={() => setConfirm('stop')}
             onOpenCompute={() => openSettings('usage')}
             onOpenSettings={() => openSettings(isAdmin ? 'accounts' : 'resources')}
+            onManageShared={() => openSettings('resources')}
           />
           <button className="projectChip" type="button" aria-label="切换项目" onClick={() => setShowProjectSheet(true)}>
             <Folder size={15} strokeWidth={1.6} aria-hidden />
@@ -2273,7 +2297,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
         )}
 
         {tab === '任务' && (
-          <TasksPanel
+          <TasksPanel isAdmin={isAdmin}
             gallery={gallery}
             galleryProjectId={galleryProjectId}
             workflows={workflows}
@@ -2325,7 +2349,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
         )}
 
         {tab === '设置' && (
-          <SettingsPanel
+          <SettingsPanel users={isAdmin ? sharedUsers : []} models={models}
             onManageFiles={() => openGallery('all', 'largest')}
             onSaved={message => setToast({ tone: 'success', message })}
             accounts={accounts}
@@ -2421,6 +2445,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
         <RetryCloudDialog
           key={retryTarget.job.id}
           job={retryTarget.job}
+          workflow={retryWorkflow && sharedWorkflow(retryWorkflow, models)}
           randomSeed={retryTarget.randomSeed}
           fallbackChoice={runtimeChoice}
           accounts={accounts}

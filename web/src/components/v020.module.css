@@ -405,6 +405,38 @@
   white-space: nowrap;
 }
 
+/* Shared instances */
+.center, .sharedSheet, .sharedSheet fieldset { grid-template-columns: minmax(0, 1fr); }
+.center .sectionHeader { align-items: center; flex-wrap: wrap; }
+.center .sectionHeader h2 { margin-inline-end: auto; }
+.instanceCard { overflow-wrap: anywhere; font-size: .85rem; }
+.instanceCard[data-highlight="true"] { border-color: var(--good-line); }
+.instanceCard progress { display: block; width: 100%; height: 8px; accent-color: var(--good); }
+.instanceCard .cardActions .badge { max-width: 100%; white-space: normal; }
+.warmWarning { color: var(--warn); font-size: .78rem; }
+.sharedSheet {
+  max-height: 94dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: .85rem;
+  overflow-wrap: anywhere;
+}
+.sharedSheet fieldset, .sharedSheet fieldset > label:not(.sharedCheck) {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: 12px;
+}
+.sharedSheet fieldset > label:not(.sharedCheck) { gap: 5px; grid-template-columns: minmax(0, 1fr); }
+.sharedSheet :is(input, select) { min-width: 0; max-width: 100%; }
+.sharedSheet :is(input[type="checkbox"], input[type="radio"]) { flex: none; width: 16px; height: 16px; }
+.sharedSheet .filterButton { padding-inline: 9px; }
+.sharedList { max-height: 155px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--r-sm); padding: 5px 10px; }
+.sharedList label, .sharedCheck { display: flex; align-items: center; gap: 8px; min-height: 34px; }
+.sharedSheet .sheetActions { position: sticky; bottom: 0; background: var(--card); padding-block: 8px; border-top: 1px solid var(--line); }
+
 /* Instance center */
 .toolbar {
   align-items: center;

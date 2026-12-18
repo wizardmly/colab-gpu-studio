@@ -7,6 +7,7 @@ import { buildGpuSpecOptions, normalizeRetryMax } from '../lib/colab-check';
 import { instanceIdentity, instanceQueueable, resolveInstanceSubmission } from '../lib/instance-submission';
 import type { GpuExecutionPolicyV020, FailureRetryMode, GpuSelectionMode, GpuSpecKey } from '../lib/v020-types';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
+import { sharedIncompatibility, type SharedWorkflow } from '../lib/shared-instance';
 import { isAccountSelectable, RuntimeSelection, type RuntimeLifecycle, type RuntimeSelectionValue } from './RuntimeSelection';
 import styles from '../gpu.module.css';
 
@@ -27,14 +28,14 @@ export function buildInitialRetryDraft(
   const policy = job.execution_policy || {};
   // A scheduled account is not an explicit pin for a new random generation.
   const requested = policy.account_id ?? job.requested_account_id ?? null;
-  const accountId = randomSeed ? requested : requested || job.account_id || fallbackChoice.accountId || null;
+  const accountId = randomSeed || job.shared_instance ? requested : requested || job.account_id || fallbackChoice.accountId || null;
   const rawInstanceId = (typeof policy.instance_id === 'string' && policy.instance_id)
     || (typeof job.requested_instance_id === 'string' && job.requested_instance_id)
     || null;
   const matchedInstance = rawInstanceId
     ? instances.find((item) => instanceIdentity(item) === rawInstanceId && instanceQueueable(item))
     : undefined;
-  const instanceId = matchedInstance && (!randomSeed || accountId) ? rawInstanceId : null;
+  const instanceId = matchedInstance && (matchedInstance.is_shared || !randomSeed || accountId) ? rawInstanceId : null;
 
   const policyGpu = policy.gpu_selection;
   const gpuSelection: GpuSelectionMode = policyGpu === 'workflow' || policyGpu === 'auto' || policyGpu === 'specific'
@@ -69,7 +70,7 @@ export function buildInitialRetryDraft(
 
   return {
     choice: {
-      accountId,
+      accountId: matchedInstance?.is_shared ? matchedInstance.account_id || null : accountId,
       instanceId,
       lifecycle,
       retainIdleMinutes,
@@ -88,10 +89,16 @@ export function buildRetryExecutionPolicy(
   maxRuntime: number,
   instances: GpuInstance[],
   specs: ComputeSpec[],
+  workflow?: SharedWorkflow,
 ): { ok: true; policy: GpuExecutionPolicyV020 & Record<string, unknown> } | { ok: false; message: string } {
   const decision = resolveInstanceSubmission(choice, instances);
   if (!decision.ok) return { ok: false, message: decision.message };
 
+  const target = instances.find(inst => decision.instanceId && instanceIdentity(inst) === decision.instanceId);
+  if (target?.is_shared) {
+    const reason = sharedIncompatibility(target, workflow);
+    if (target.provider !== 'colab' || reason) return { ok: false, message: reason || '所选共享机器不支持 Colab' };
+  }
   const effectiveGpuSelection: GpuSelectionMode = !decision.instanceId
     ? (choice.gpuSelection || 'workflow')
     : 'workflow';
@@ -126,7 +133,7 @@ export function buildRetryExecutionPolicy(
 }
 
 export function RetryCloudDialog({
-  job,
+  job, workflow,
   randomSeed = false,
   fallbackChoice,
   accounts,
@@ -142,6 +149,7 @@ export function RetryCloudDialog({
   onConfirm,
 }: {
   job: GpuJob;
+  workflow?: SharedWorkflow;
   randomSeed?: boolean;
   fallbackChoice: RuntimeSelectionValue;
   accounts: GpuAccount[];
@@ -191,7 +199,7 @@ export function RetryCloudDialog({
       setLocalError(runtimeInvalid);
       return;
     }
-    const built = buildRetryExecutionPolicy(choice, maxRuntime, instances, specs);
+    const built = buildRetryExecutionPolicy(choice, maxRuntime, instances, specs, workflow);
     if (!built.ok) {
       setLocalError(built.message);
       return;
@@ -258,7 +266,7 @@ export function RetryCloudDialog({
             ? '自动尝试' : choice.requestedSpec?.accelerator || '工作流默认配置'}</small>
         </div>
 
-        <RuntimeSelection
+        <RuntimeSelection workflow={workflow}
           idPrefix="retry-runtime"
           retryTimeout={
             <div className="field">

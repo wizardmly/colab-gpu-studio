@@ -24,6 +24,7 @@ import { formatGpuSpecLabel } from '../lib/colab-check';
 import { GpuParamForm, initialValue, optionSummary, splitParams, typicalMinutes } from '../components/GpuParamForm';
 import { ReferencePicker, supportsReferences } from '../components/ReferencePicker';
 import { VisualAssetSlots } from '../components/VisualAssetSlots';
+import { canAutoReuse, keepaliveLabel, sharedCandidate, sharedGpu, sharedIncompatibility, sharedState, sharedWorkflow } from '../lib/shared-instance';
 import { RuntimeSelection } from '../components/RuntimeSelection';
 import { lifecycleSummary } from '../components/ColabRuntimeBar';
 import type { RuntimeSelectionValue } from '../components/RuntimeSelection';
@@ -348,13 +349,27 @@ export function CreatePanel({
   const pinnedInstance = runtimeChoice.instanceId && effectiveQueueMode !== 'new_instance'
     ? instances.find((item) => instanceIdentity(item) === runtimeChoice.instanceId && instanceQueueable(item)) || null
     : null;
-  const warmInstance = summary.primaryInstance && instanceReusable(summary.primaryInstance)
+  const workflowUnpublished = !activeWorkflow || activeWorkflow.state !== 'published';
+  const selectedWorkflow = activeWorkflow && sharedWorkflow(activeWorkflow, models, manifest);
+  const shared = sharedCandidate(instances, runtime, selectedWorkflow, runtimeChoice);
+  const warmed = shared?.warmup?.warmed_workflows?.includes(selectedWorkflow?.workflow_key || '');
+  const selectedShared = instances.find(item => item.is_shared && instanceIdentity(item) === runtimeChoice.instanceId);
+  const sharedError = selectedShared && (!instanceQueueable(selectedShared) ? '所选共享机已不可用'
+    : selectedShared.provider !== runtime ? '所选共享机与运行方式不匹配' : sharedIncompatibility(selectedShared, selectedWorkflow));
+  const missingPin = runtimeChoice.instanceId && !instances.some(item => instanceIdentity(item) === runtimeChoice.instanceId);
+  const warmInstance = !summary.primaryInstance?.is_shared && summary.primaryInstance && instanceReusable(summary.primaryInstance)
     ? summary.primaryInstance
     : null;
   const specificGpu = runtimeChoice.gpuSelection === 'specific' && !runtimeChoice.instanceId
     ? runtimeChoice.requestedSpec || null
     : null;
-  const workflowGpu = pinnedInstance
+  const unmatched = !shared && !runtimeChoice.instanceId && effectiveQueueMode === 'queue' && selectedWorkflow
+    ? instances.find(item => item.is_shared && item.provider === runtime && instanceQueueable(item)
+      && (!runtimeChoice.accountId || runtimeChoice.accountId === item.account_id)) : undefined;
+  const mismatch = unmatched && sharedIncompatibility(unmatched, selectedWorkflow, specificGpu);
+  const accountNotice = !workflowUnpublished && !shared && !sharedError && !missingPin && !mismatch
+    && realAvailable && !summary.usableAccounts.length;
+  const workflowGpu = shared ? sharedGpu(shared) : pinnedInstance
     ? shortGpuName(pinnedInstance)
     : specificGpu?.accelerator?.toUpperCase()
       || (runtimeChoice.gpuSelection === 'auto' ? 'GPU' : specBadgeText(manifest ?? activeWorkflow?.manifest) || 'GPU');
@@ -387,8 +402,8 @@ export function CreatePanel({
   const activeLeadJob = activeJobs.find(j => j.id === highlightedJobId) ?? activeUserJobs[0] ?? activeJobs[0];
   const activeLeadPct = activeLeadJob ? progressPercent(activeLeadJob.progress) : null;
   const activeAccountAlias = summary.activeAccount?.alias || '自动账号';
-  const colabBlocked = runtime === 'colab' && summary.usableAccounts.length === 0;
-  const workflowUnpublished = !activeWorkflow || activeWorkflow.state !== 'published';
+  const hasCompute = summary.usableAccounts.length > 0 || Boolean(shared && (runtimeChoice.instanceId || canAutoReuse(shared)));
+  const colabBlocked = runtime === 'colab' && !hasCompute;
   function allocationLabel() {
     if (effectiveQueueMode === 'new_instance') return specificGpu ? `新开 ${formatGpuSpecLabel(specificGpu, true)} 并行` : '新开机器并行';
     if (pinnedReusable) return `复用热机 ${shortGpuName(pinnedReusable)}`;
@@ -397,7 +412,8 @@ export function CreatePanel({
     if (specificGpu) return `指定 ${formatGpuSpecLabel(specificGpu, true)}`;
     return runtimeChoice.gpuSelection === 'auto' ? '按列表自动选 GPU' : '自动分配 GPU';
   }
-  const summaryLine = runtime === 'mock'
+  const summaryLine = shared ? `${runtime === 'mock' ? '模拟 · ' : ''}共享热机 · ${sharedGpu(shared)} · ${sharedState(shared)}`
+    : runtime === 'mock'
     ? '离线模拟 · 不连接 Colab、不扣 CU'
     : summary.usableAccounts.length > 0
       ? `Colab GPU · ${activeAccountAlias} · ${allocationLabel()} · ${lifecycleSummary[runtimeChoice.lifecycle]}`
@@ -415,12 +431,12 @@ export function CreatePanel({
   const sizeLabel = hasSize ? (showCustom ? `${curW} × ${curH}` : matched?.label) : '';
   const optionLabels = optionSummary(split.options, params, category === 'audio');
   const settingsSummary = [sizeLabel, ...optionLabels].filter(Boolean).join(' · ');
-  const bannerBlocked = workflowUnpublished || (realAvailable && !summary.usableAccounts.length);
+  const bannerBlocked = workflowUnpublished || (realAvailable && !hasCompute);
   const advancedDefaults = Object.fromEntries(split.advanced.map(({ key, param }) => [key, initialValue(param)]));
   const changed = Object.keys(advancedDefaults).filter(k => params[k] !== undefined && params[k] !== advancedDefaults[k]).length;
   const minutes = typicalMinutes(manifest, params);
   const disabled = (music && (musicBudget(params).exceeded || !String(params.caption ?? '').trim())) || workflowUnpublished || !manifest || loading === 'submit' || loading === 'schema'
-    || Boolean(runtimeError) || colabBlocked;
+    || Boolean(runtimeError || sharedError) || colabBlocked;
   function submit() {
     if (disabled) return;
     closePanel();
@@ -550,10 +566,10 @@ export function CreatePanel({
           { value: 'mock', label: '离线模拟', sub: '不扣 CU', icon: <Monitor size={16} strokeWidth={1.6} aria-hidden /> },
         ]}
       />
-      <RuntimeSelection value={runtimeChoice} accounts={accounts} instances={instances} provider={runtime}
+      <RuntimeSelection workflow={selectedWorkflow} value={runtimeChoice} accounts={accounts} instances={instances} provider={runtime}
         specs={specs} loadingCheck={loadingCheck} onCheckGpu={onCheckGpu}
         onChange={onRuntimeChoiceChange} />
-      {batchMode === 'retain' && <p className="muted small">保留机器会继续产生 CU；Google 仍可能按配额回收空闲 VM。</p>}
+      {!shared && batchMode === 'retain' && <p className="muted small">保留机器会继续产生 CU；Google 仍可能按配额回收空闲 VM。</p>}
       {runtime === 'colab' && (
         <div className="field">
           <label htmlFor="max-runtime">单个任务最长运行（分钟）</label>
@@ -740,7 +756,7 @@ export function CreatePanel({
           )}
         </div>
       )}
-      {!workflowUnpublished && realAvailable && summary.needsAllocationAccount && !summary.usableAccounts.length && (
+      {accountNotice && summary.needsAllocationAccount && (
         <div className={styles.warmBanner} data-tone="attention">
           <span>Google 账号「{summary.needsAllocationAccount.alias}」已连接，开启算力分配即可开始 Colab 创作。</span>
           {onQuickEnableAccount && (
@@ -751,7 +767,7 @@ export function CreatePanel({
         </div>
       )}
 
-      {!workflowUnpublished && realAvailable && !summary.needsAllocationAccount && !summary.usableAccounts.length && (
+      {accountNotice && !summary.needsAllocationAccount && (
         <div className={styles.warmBanner} data-tone="attention">
           <span>
             {summary.needsDriveAccount
@@ -768,7 +784,28 @@ export function CreatePanel({
         </div>
       )}
 
-      {!bannerBlocked && !latestFailedJob && !activeLeadJob && runtime === 'colab' && warmInstance && (
+      {mismatch && unmatched && <div className={styles.warmBanner} data-tone="attention">
+        <span>共享热机 {sharedGpu(unmatched)} · {mismatch}，不支持当前选择。</span>
+      </div>}
+      {(sharedError || missingPin) && <div className={styles.warmBanner} data-tone="attention">
+        <span>{sharedError || '所选机器已不可用'}，请更换机器或工作流。</span>
+        <button type="button" className="button secondary small" onClick={() => onRuntimeChoiceChange({ ...runtimeChoice, instanceId: null })}>解除锁定</button>
+      </div>}
+      {!workflowUnpublished && shared && <div className={styles.warmBanner} data-tone={instanceReusable(shared) ? 'warm' : 'busy'}>
+        <span>共享热机 {sharedGpu(shared)} · {keepaliveLabel(shared)} · 兼容 · {sharedState(shared)}
+          {warmed && ' · 已预热当前工作流'}
+          {!instanceReusable(shared) && `（前方排队 ${shared.queue_depth || 0} 个任务）`}
+          {runtimeChoice.instanceId ? ' · 已锁定' : !canAutoReuse(shared) ? ' · 可手动锁定'
+            : !instanceReusable(shared) ? warmed ? ' · 自动排队接力，免冷启动' : ' · 自动排队接力'
+            : warmed ? ' · 自动秒复用' : ' · 自动优先复用'}
+        </span>
+        <button type="button" className="button secondary small" onClick={() => onRuntimeChoiceChange({
+          ...runtimeChoice, instanceId: runtimeChoice.instanceId ? null : instanceIdentity(shared),
+          accountId: runtimeChoice.instanceId ? null : shared.account_id || null, queueMode: 'queue',
+        })}>{runtimeChoice.instanceId ? '解除锁定' : '锁定此热机'}</button>
+      </div>}
+
+      {!shared && !bannerBlocked && !latestFailedJob && !activeLeadJob && runtime === 'colab' && warmInstance && (
         <div className={styles.warmBanner} data-tone="warm">
           <span>
             <Cpu size={15} strokeWidth={1.8} aria-hidden />
@@ -904,7 +941,7 @@ export function CreatePanel({
             )}
             <button type="button" data-warn={Boolean(runtimeError || colabBlocked)} onClick={() => setPanel('runtime')}>
               <Cpu size={17} aria-hidden />机器分配与运行设置
-              <small>{runtimeError || (runtime === 'mock' ? '离线模拟 · 不扣 CU' : `${activeAccountAlias} · ${workflowGpu} · 限时 ${maxRuntime}m`)}</small>
+              <small>{runtimeError || (shared ? summaryLine : runtime === 'mock' ? '离线模拟 · 不扣 CU' : `${activeAccountAlias} · ${workflowGpu} · 限时 ${maxRuntime}m`)}</small>
               <ChevronRight size={16} />
             </button>
           </div>
@@ -984,7 +1021,7 @@ export function CreatePanel({
       <div className={ui.dock}>
         {category === 'video' && batchCount >= 3 && <small>共 {batchCount} 条视频，{minutes ? `串行生成预计约 ${minutes * batchCount} 分钟，另需排队时间。` : '串行生成用时较长，请预留排队和生成时间。'}</small>}
         {runtimeError && <button type="button" className={ui.warning} onClick={() => setPanel('runtime')}>{runtimeError} · 调整限时</button>}
-        {colabBlocked && onOpenSettings && <button type="button" className={ui.warning} onClick={onOpenSettings}>请先设置算力账号</button>}
+        {colabBlocked && accountNotice && onOpenSettings && <button type="button" className={ui.warning} onClick={onOpenSettings}>请先设置算力账号</button>}
         <div className={ui.actions}>
           {phone ? quantity : (
             <>

@@ -1,10 +1,13 @@
+import type { SharedInstanceFields } from './v020-types';
+
 export type InstanceChoice = {
   accountId?: string | null;
   instanceId?: string | null;
   queueMode?: 'queue' | 'new_instance';
 };
 
-export type InstanceSnapshot = {
+export type InstanceSnapshot = SharedInstanceFields & {
+  provider?: string;
   id?: string;
   instance_id?: string;
   state?: string | null;
@@ -19,7 +22,7 @@ export type InstanceSnapshot = {
 
 export type SubmissionDecision = {
   ok: boolean;
-  allocation: 'auto' | 'existing';
+  allocation: 'auto' | 'existing' | 'reuse_instance';
   accountId: string | null;
   instanceId: string | null;
   queueMode: 'queue' | 'new_instance';
@@ -30,6 +33,15 @@ export type SubmissionDecision = {
 const REUSABLE = new Set(['ready', 'retained_idle']);
 const QUEUEABLE = new Set(['requested', 'allocating', 'preparing', 'loading', 'ready', 'busy', 'running', 'retained_idle']);
 
+export function canManageInstance(instance: SharedInstanceFields, isAdmin: boolean): boolean {
+  return instance.can_manage !== false && (!instance.is_shared || isAdmin === true);
+}
+
+export function instancePollInterval(instances: InstanceSnapshot[]) {
+  return instances.some(item => item.is_shared && ['requested', 'allocating', 'warming', 'draining'].includes(item.state || ''))
+    ? 3000 : 5000;
+}
+
 export function instanceIdentity(instance: InstanceSnapshot): string {
   return instance.id || instance.instance_id || '';
 }
@@ -38,7 +50,7 @@ export function instanceReusable(instance: InstanceSnapshot | null | undefined):
   if (!instance) return false;
   const state = String(instance.state || '').toLowerCase();
   if (!REUSABLE.has(state)) return false;
-  if (instance.current_job_id) return false;
+  if (instance.busy || instance.current_job_id) return false;
   return true;
 }
 
@@ -46,6 +58,10 @@ export function instanceQueueable(instance: InstanceSnapshot | null | undefined)
   if (!instance) return false;
   if (instance.manual_stop_requested || instance.runtime_deleted) return false;
   const state = String(instance.state || '').toLowerCase();
+  if (instance.is_shared) {
+    return ['ready', 'retained_idle', 'busy', 'warming'].includes(state)
+      && !instance.dirty_state && (instance.keepalive_policy?.remaining_seconds ?? Infinity) > 0;
+  }
   return QUEUEABLE.has(state);
 }
 
@@ -90,7 +106,8 @@ export function resolveInstanceSubmission(choice: InstanceChoice, instances: Ins
   }
   const selected = instances.find((instance) => instanceIdentity(instance) === instanceId) || null;
   if (instanceQueueable(selected) && selected) {
-    const owner = selected.account_id || null;
+    // Mock pool IDs are not UUIDs and cannot be sent as job account pins.
+    const owner = selected.is_shared && selected.provider === 'mock' ? null : selected.account_id || null;
     if (accountId && owner && accountId !== owner) {
       return {
         ok: false,
@@ -104,8 +121,8 @@ export function resolveInstanceSubmission(choice: InstanceChoice, instances: Ins
     }
     return {
       ok: true,
-      allocation: 'existing',
-      accountId: accountId || owner,
+      allocation: selected.is_shared ? 'reuse_instance' : 'existing',
+      accountId: selected.is_shared ? owner : accountId || owner,
       instanceId,
       queueMode,
       message: '',

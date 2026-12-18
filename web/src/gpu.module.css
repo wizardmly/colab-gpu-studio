@@ -176,6 +176,7 @@
   .warmBanner > :global(.button.small) { align-self: flex-end; min-height: 44px; }
 }
 .warmBanner[data-tone="warm"] { border-color: var(--good-line); background: var(--good-bg); }
+.warmBanner[data-tone="busy"] { border-color: var(--selected-line); background: var(--selected); }
 .warmBanner[data-tone="attention"] { border-color: var(--warn-line); background: var(--warn-bg); }
 
 .activeStageList { display: grid; gap: 10px; }

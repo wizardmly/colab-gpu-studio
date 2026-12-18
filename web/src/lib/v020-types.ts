@@ -1,6 +1,6 @@
 export type V020Provider = 'mock' | 'colab';
 
-export type GpuAllocation = 'auto' | 'existing';
+export type GpuAllocation = 'auto' | 'existing' | 'reuse_instance';
 export type GpuLifecycle = 'save' | 'batch' | 'smart' | 'retain';
 export type RetentionMode = 'save' | 'retain' | 'smart';
 export type QueueMode = 'queue' | 'new_instance';
@@ -109,11 +109,74 @@ export interface AccountRuntime {
 }
 
 export type GpuInstanceState =
-  | 'requested' | 'allocating' | 'ready' | 'busy' | 'retained_idle'
+  | 'requested' | 'allocating' | 'warming' | 'draining' | 'ready' | 'busy' | 'retained_idle'
   | 'releasing' | 'deleted' | 'unknown' | 'cleanup_pending' | 'quarantined' | string;
 
-export interface GpuInstance {
-  instance_id: string;
+export type SharingScope = 'all_enabled' | 'account_assigned' | 'selected_users';
+export type WarmupMode = 'all_published' | 'selected' | 'none';
+export interface SharingRequest {
+  sharing_scope: SharingScope;
+  shared_user_ids: string[];
+  expected_version?: number;
+}
+export interface KeepaliveRequest {
+  keepalive_mode: 'timed' | 'unlimited';
+  keepalive_minutes?: number;
+  extend_minutes?: number;
+  expected_version?: number;
+}
+export interface WarmupRequest {
+  warmup_mode: Exclude<WarmupMode, 'none'>;
+  warmup_workflows: string[];
+  expected_version?: number;
+}
+export interface SharedCreateRequest extends SharingRequest, Omit<KeepaliveRequest, 'extend_minutes'> {
+  provider: V020Provider;
+  account_id: string | null;
+  gpu_selection: 'auto' | 'specific';
+  requested_spec?: GpuSpecKey;
+  warmup_mode: WarmupMode;
+  warmup_workflows: string[];
+  instance_label?: string;
+}
+export interface StopOptions {
+  stop_mode: 'graceful' | 'force';
+  force_interrupt_active_job?: boolean;
+}
+export interface SharedInstanceFields {
+  is_shared?: boolean;
+  shared_mode?: 'keepalive';
+  can_manage?: boolean;
+  busy?: boolean;
+  active_job_is_mine?: boolean;
+  queue_depth?: number;
+  dirty_state?: boolean;
+  drain_reason?: string | null;
+  sharing_scope?: SharingScope;
+  shared_user_ids?: string[];
+  hardware_profile?: { gpu_name?: string; vram_total_mb?: number; ram_total_mb?: number; disk_free_gb?: number };
+  keepalive_policy?: {
+    mode: 'timed' | 'unlimited';
+    max_minutes?: number | null;
+    started_at?: number | null;
+    deadline_at?: number | null;
+    remaining_seconds?: number | null;
+  };
+  warmup?: {
+    mode?: WarmupMode;
+    state?: string;
+    progress?: number;
+    current_workflow_key?: string | null;
+    current_stage?: string | null;
+    warmed_workflows?: string[];
+    items?: Array<{ workflow_key: string; state: string; reason?: string; error_message?: string }>;
+  };
+}
+
+export interface GpuInstance extends SharedInstanceFields {
+  id?: string;
+  instance_label?: string;
+  instance_id?: string;
   label?: string | null;
   account_id?: string | null;
   account_alias_snapshot?: string | null;
@@ -191,6 +254,7 @@ export interface WorkbenchActionResult {
 
 /** Safe, user-visible job fields for v0.2.0; provider handles and tokens are never typed here. */
 export interface GpuJobSafetyFields {
+  shared_instance?: boolean;
   account_id?: string | null;
   account_alias_snapshot?: string | null;
   instance_id?: string | null;

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Monitor, Plug, Cpu, Layers, Sparkles, HardDrive, Users, ShieldCheck } from 'lucide-react';
 import { WorkflowsPanel } from './WorkflowManager';
 import { ComputeResourcesSection, ComputeUsageSection, ThemePicker } from './ComputePage';
-import type { ComputeSpec, GpuSettings, GpuUsage, GpuWorkflow, UserProfile } from '../lib/gpu-api';
+import type { ComputeSpec, GpuSettings, GpuUsage, GpuWorkflow, GpuModel, UserProfile } from '../lib/gpu-api';
 import { GoogleOAuthSetup } from '../components/GoogleOAuthSetup';
 import { AccountDirectory, type GpuAccount, type GpuInstance } from '../components/AccountDirectory';
 import { AccountSecurityPanel } from '../components/AccountSecurityPanel';
@@ -14,7 +14,7 @@ export const settingsSections = ['accounts', 'users', 'workflows', 'resources', 
 export type SettingsSection = typeof settingsSections[number];
 
 export function SettingsPanel({
-  settings, workflows, error, accounts = [], onAccountsChange,
+  settings, workflows, users, models, error, accounts = [], onAccountsChange,
   usage = null, instances = [], specs = [], specsNote = '',
   loadingCheck = false, loadingStop = false, resourceError = '',
   projectId = '', projectTitle = '', initialSection, onSectionChange, initialView = 'main',
@@ -25,6 +25,8 @@ export function SettingsPanel({
 }: {
   settings: GpuSettings | null;
   workflows: GpuWorkflow[];
+  users?: UserProfile[];
+  models?: GpuModel[];
   error: string;
   usage?: GpuUsage | null;
   instances?: GpuInstance[];
@@ -326,7 +328,7 @@ export function SettingsPanel({
 
         {section === 'resources' && (
           <div className={styles.stack}>
-            {!isAdmin && (
+            {!isAdmin && (accounts.length > 0 || !instances.some(i => i.is_shared && i.state !== 'deleted')) && (
               <Card icon={<Plug size={17} strokeWidth={1.6} aria-hidden />} title="已分配的算力账号">
                 {accounts.length === 0 ? (
                   <p className="muted small">超级管理员暂未向当前账号分配 Google Colab 算力账号，您仍可使用离线模拟模式，或联系管理员开通真实算力。</p>
@@ -365,7 +367,7 @@ export function SettingsPanel({
               onManageFiles={onManageFiles}
               settings={settings}
               usage={usage}
-              instances={instances}
+              instances={instances} isAdmin={isAdmin} users={users} models={models} workflows={workflows} accounts={accounts}
               onContinue={onContinueInstance}
               onOpenWorkbench={onOpenWorkbench}
               onRefreshInstances={onRefreshInstances}

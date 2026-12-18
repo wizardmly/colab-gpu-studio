@@ -1,3 +1,4 @@
+import { sharedGpu, sharedIncompatibility, sharedState, type SharedWorkflow } from '../lib/shared-instance';
 import { isColabAccountUsable } from '../lib/colab-check';
 import { lifecycleLabels } from './ColabRuntimeBar';
 import type { ReactNode } from 'react';
@@ -29,6 +30,7 @@ export interface RuntimeSelectionProps {
   accounts: GpuAccount[];
   instances: GpuInstance[];
   provider: Provider;
+  workflow?: SharedWorkflow;
   specs?: ComputeSpec[];
   loadingCheck?: boolean;
   onCheckGpu?: () => void;
@@ -60,7 +62,7 @@ export function RuntimeSelection({
   value,
   accounts,
   instances,
-  provider,
+  provider, workflow,
   specs,
   loadingCheck,
   onCheckGpu,
@@ -71,16 +73,21 @@ export function RuntimeSelection({
   const retainId = idPrefix === 'runtime' ? 'retain-idle-minutes' : `${idPrefix}-retain-idle-minutes`;
   const queueMode = value.queueMode === 'new_instance' ? 'new_instance' : 'queue';
   const selectedAccount = accounts.find((account) => account.account_id === value.accountId);
-  const sameAccount = instances.filter((instance) => !value.accountId || instance.account_id === value.accountId);
+  const shared = instances.filter(item => item.is_shared && item.provider === provider
+    && (instanceQueueable(item) || instanceId(item) === value.instanceId));
+  const sameAccount = instances.filter(instance => !instance.is_shared && (!value.accountId || instance.account_id === value.accountId));
   const queueableInstances = sameAccount.filter((instance) => instanceQueueable(instance));
   const staleInstance = value.instanceId ? sameAccount.find((instance) => instanceId(instance) === value.instanceId && !instanceQueueable(instance)) : undefined;
   const candidateInstances = staleInstance ? [...queueableInstances, staleInstance] : queueableInstances;
-  const selectedInstance = candidateInstances.find((instance) => instanceId(instance) === value.instanceId);
+  const selectedInstance = [...shared, ...candidateInstances].find((instance) => instanceId(instance) === value.instanceId);
   const hasAccounts = accounts.some(isAccountSelectable);
-  const accountReason = !accounts.length ? '尚未加载账号。' : !hasAccounts ? '暂无可调度账号，请联系管理员完成授权并加入自动调度池。' : '';
-  const instanceReason = queueMode !== 'new_instance' && value.instanceId && (!selectedInstance || !instanceQueueable(selectedInstance))
+  const accountReason = hasAccounts ? '' : shared.length && queueMode === 'queue' ? '共享热机可直接使用，无需指定账号。'
+    : !accounts.length ? '尚未加载账号。' : '暂无可调度账号，请联系管理员完成授权并加入自动调度池。';
+  const sharedOnly = selectedInstance?.is_shared || (!hasAccounts && !candidateInstances.length && shared.length > 0 && queueMode === 'queue');
+  const sharedReason = selectedInstance?.is_shared ? sharedIncompatibility(selectedInstance, workflow) : '';
+  const instanceReason = sharedReason || (queueMode !== 'new_instance' && value.instanceId && (!selectedInstance || !instanceQueueable(selectedInstance))
     ? '所选机器已释放或不能复用。提交前会停下来，不会静默改用其他账号。'
-    : '';
+    : '');
 
   function update(patch: Partial<RuntimeSelectionValue>) {
     onChange({ ...value, ...patch });
@@ -134,10 +141,24 @@ export function RuntimeSelection({
           <select
             id={`${idPrefix}-instance`}
             value={queueMode === 'new_instance' ? '' : (value.instanceId || '')}
-            onChange={(event) => update({ instanceId: event.target.value || null, queueMode: 'queue' })}
-            disabled={queueMode === 'new_instance' || (!candidateInstances.length && Boolean(value.accountId))}
+            onChange={(event) => {
+              const id = event.target.value;
+              const machine = shared.find(item => instanceId(item) === id);
+              update({ instanceId: id || null, queueMode: 'queue',
+                ...(machine ? { accountId: machine.account_id || null } : {}) });
+            }}
+            disabled={queueMode === 'new_instance' || (!shared.length && !candidateInstances.length && Boolean(value.accountId))}
           >
             <option value="">自动分配兼容机器</option>
+            {shared.length > 0 && <optgroup label="团队共享保活热机">
+              {shared.map(inst => {
+                const reason = sharedIncompatibility(inst, workflow);
+                const hit = inst.warmup?.warmed_workflows?.includes(workflow?.workflow_key || '');
+                return <option key={instanceId(inst)} value={instanceId(inst)} disabled={!!reason || !instanceQueueable(inst)}>
+                  {inst.instance_label || instanceId(inst).slice(0, 8)} · {sharedGpu(inst)} · {sharedState(inst)} · {hit ? '已预热' : '未预热'} · {reason || '兼容'}
+                </option>;
+              })}
+            </optgroup>}
             {candidateInstances.map((instance) => {
               const qOk = instanceQueueable(instance);
               const rOk = instanceReusable(instance);
@@ -159,6 +180,7 @@ export function RuntimeSelection({
         )}
         {instanceReason && <span className={styles.selectionHint}>{instanceReason}</span>}
       </div>
+      {sharedOnly ? <span className={styles.selectionHint}>共享热机由管理员统一保活。</span> : <>
       <div className={styles.selectionRow}>
         <label htmlFor={`${idPrefix}-lifecycle`}>任务完成后的策略
           <select id={`${idPrefix}-lifecycle`} value={value.lifecycle} onChange={(event) => update({ lifecycle: event.target.value as RuntimeLifecycle })}>
@@ -172,6 +194,7 @@ export function RuntimeSelection({
         </label>
         <p className={styles.cuHint}>保留期间仍累计估算 CU，达到服务器时限后自动释放。</p>
       </div>}
+      </>}
       {provider === 'colab' && (
         <RuntimePolicyFields value={value} onChange={onChange} idPrefix={idPrefix}
           specs={specs} loadingCheck={loadingCheck} onCheckGpu={onCheckGpu} />

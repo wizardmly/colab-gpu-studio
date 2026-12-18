@@ -78,6 +78,10 @@ def test_measure_spend_uses_balance_delta_and_flags_contention(tmp_path, monkeyp
     )
     contended = scheduler._measure_spend(job, None)
     assert contended["ccu_attribution"] == "contended"
+    assert "actual_units" not in contended
+    repo.update("leases", "lease-other", {"state": "deleted", "created_epoch": 90}, OWNER)
+    earlier = scheduler._measure_spend({**job, "ccu_before_at": 80}, None)
+    assert earlier["ccu_attribution"] == "contended" and "actual_units" not in earlier
 
 
 def test_measure_spend_is_fail_soft_without_samples(tmp_path, monkeypatch):
@@ -241,6 +245,7 @@ def test_worker_aggregates_real_owners_once_and_ignores_mock_users(tmp_path, mon
         writes.append(state)
         write(state)
 
+    monkeypatch.setattr(ccu, "sampling_enabled", lambda: True)
     monkeypatch.setattr(ccu, "maybe_sample_balance", sample)
     monkeypatch.setattr(ccu, "_write_state", save)
     monkeypatch.setattr(worker, "Store", lambda url: repo.store)
@@ -255,6 +260,9 @@ def test_worker_aggregates_real_owners_once_and_ignores_mock_users(tmp_path, mon
     assert writes[0]["snapshots"]["b"]["active_jobs"] == 1
     anomaly, = writes[0]["anomalies"]
     assert anomaly["account_id"] == "a" and anomaly["resolved_at"] is None
+    worker.main()
+    assert len(writes) == 1  # restart during the shared cooldown
+    monkeypatch.setattr(ccu, "REFRESH_SECONDS", 0)
     worker.main()
     assert len(writes) == 2
     assert writes[-1]["anomalies"][0]["first_seen"] == anomaly["first_seen"]

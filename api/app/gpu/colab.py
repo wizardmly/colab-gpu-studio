@@ -304,12 +304,15 @@ class GoogleColabProvider(_GoogleAdapter):
     def subscription(self):
         if self._is_cli_tunnel():
             info = self._tunnel_json(self._tunnel_request("GET", "/tun/m/ccu-info"))
+            from .ccu import normalize_subscription
+
+            sample = normalize_subscription(info)
             return {
                 "name": "subscription",
-                "tier": "SUBSCRIPTION_TIER_PRO" if float(info.get("currentBalance") or 0) > 0 else "SUBSCRIPTION_TIER_NONE",
-                "paidComputeUnitsBalance": info.get("currentBalance", 0),
-                "consumptionRateHourly": info.get("consumptionRateHourly", 0),
-                "assignmentsCount": info.get("assignmentsCount", 0),
+                "tier": "SUBSCRIPTION_TIER_PRO" if (sample["balance"] or 0) > 0 else "SUBSCRIPTION_TIER_NONE",
+                "paidComputeUnitsBalance": sample["balance"],
+                "consumptionRateHourly": sample["rate"],
+                "assignmentsCount": sample["assignments"],
                 "eligibleGpus": info.get("eligibleGpus", []),
             }
         return self._json(self._request("GET", "/v1beta/subscription"))

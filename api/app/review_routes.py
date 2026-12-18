@@ -283,16 +283,9 @@ def _budget_check(st, owner: str, cfg: GpuConfig, units: float) -> None:
         raise APIError("RATE_UNKNOWN", "真实GPU费率或预算无效")
     if units > cfg.max_job_units:
         raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过单任务上限")
-    from .users import is_registered_user
-
-    scheduler = Scheduler(st, config=cfg)
-    daily, monthly = scheduler._usage_totals(owner)
-    if daily + units > cfg.daily_units or monthly + units > cfg.monthly_units:
-        raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过账户日/月上限")
-    if is_registered_user(st, owner):
-        global_daily, global_monthly = scheduler._usage_totals(None)
-        if global_daily + units > cfg.daily_units or global_monthly + units > cfg.monthly_units:
-            raise APIError("GPU_BUDGET_EXCEEDED", "真实冒烟预算超过全站日/月上限")
+    reason = Scheduler(st, config=cfg).period_budget_error(owner, units)
+    if reason:
+        raise APIError("GPU_BUDGET_EXCEEDED", reason)
 
 
 def _runtime_cap(row: Mapping, cfg: GpuConfig) -> int:

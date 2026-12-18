@@ -1787,7 +1787,7 @@ class Repository:
         "poll_last_error", "runtime_logs", "poll_next_at", "mcp_poll_interval", "mcp_rate_limited",
         "queue_state", "queue_gpu", "queue_message",
         "claim_token", "claim_until",
-        "ccu_after", "ccu_attribution", "ccu_source",
+        "ccu_after", "ccu_attribution", "ccu_source", "ccu_baseline_lease", "ccu_before", "ccu_before_at", "ccu_overlap",
     }
 
     def _prepare_retry_inputs(self, original: dict) -> _RetryInputs:

@@ -33,7 +33,6 @@ const errors: Record<string, string> = {
   SHARED_INSTANCE_DRAINING: '实例已开始排空，无法再修改。',
   SHARED_INSTANCE_BUSY_CONFIRM_REQUIRED: '已有任务开始运行，请重新打开停止确认。',
   INSTANCE_CONFLICT: '实例状态已变化，请核对最新状态后重试。',
-  BUDGET_REJECTED: '算力预算不足，请缩短保活时长或检查账号及全局预算。',
   ACCOUNT_UNAVAILABLE: '算力账号不可用，请检查授权与余额或更换账号。',
   GOOGLE_NOT_CONNECTED: 'Google 授权已失效，请重新连接账号。',
   IDEMPOTENCY_CONFLICT: '本次操作与先前请求冲突，请刷新后重试。',
@@ -173,7 +172,7 @@ export function SharedInstanceModal({
               {missingAccount && <option disabled value={account}>原账号不可用</option>}
               {usable.map(a => {
                 const balance = snapshots?.[a.account_id]?.balance;
-                return <option key={a.account_id} value={a.account_id}>{a.alias}{balance != null && ` · 余额 ${balance} CU`}</option>;
+                return <option key={a.account_id} value={a.account_id}>{a.alias}{balance != null && ` · 余额 ${balance} CU${snapshots?.[a.account_id]?.stale ? "（旧值）" : ""}`}</option>;
               })}
             </select>
           </label>}

@@ -23,8 +23,8 @@ export function Quota(props: MeterProps) {
   const pct = percentage(props);
   return <div className={styles.quota}>
     <span>{label}</span>
-    <strong>{cuNumber(used)} / {limit ?? '—'} CU{pct !== null && ` · ${Number(pct.toFixed(1))}%`}</strong>
+    <strong>{cuNumber(used)} / {limit === null ? '不限额' : (limit ?? '—') + ' CU'}{pct !== null && ` · ${Number(pct.toFixed(1))}%`}</strong>
     <Meter {...props} />
-    {used != null && limit != null && <small className="muted">剩余 {cuNumber(Math.max(0, limit - used))} CU</small>}
+    {used != null && limit != null && <small className="muted">配额余量（未扣预留） {cuNumber(Math.max(0, limit - used))} CU</small>}
   </div>;
 }

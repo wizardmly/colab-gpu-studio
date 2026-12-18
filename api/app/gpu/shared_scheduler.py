@@ -284,9 +284,11 @@ class SharedScheduler:
                 for r in service._rows(session, "instances", "owner")
                 if r.state != "deleted" and r.data.get("is_shared")
             ]
+            from .budgets import global_limits
+
             for account_id, day, month in (
                 (aid, daily, monthly),
-                (None, self.config.daily_units, self.config.monthly_units),
+                (None, *global_limits(session, self.config.daily_units, self.config.monthly_units)),
             ):
                 used_day = used_month = 0
                 for row in usage:
@@ -310,7 +312,7 @@ class SharedScheduler:
                     rate = minute_rate(actual_spec(row.data))
                     used_day += min(max(0, unbilled), 24 * 60) * rate
                     used_month += min(max(0, unbilled), 31 * 24 * 60) * rate
-                if used_day >= day or (month is not None and used_month >= month):
+                if (day is not None and used_day >= day) or (month is not None and used_month >= month):
                     return "budget_exhausted"
         return None
 

@@ -22,6 +22,7 @@ import type { RuntimeChoice } from '../pages/CreatePage';
 import type { GpuAccount, GpuInstance } from './AccountDirectory';
 import { ComputeSpecs } from './ComputeSpecs';
 import type { RuntimeLifecycle } from './RuntimeSelection';
+import { Balance, cap } from './CuBudget';
 import { Meter } from './Meter';
 
 export const lifecycleLabels: Record<RuntimeLifecycle, string> = {
@@ -108,7 +109,8 @@ export function ColabRuntimeBar({
   const hasShared = instances.some(item => item.is_shared && item.state !== 'deleted');
   const sharedPrimary = summary.primaryInstance?.is_shared ? summary.primaryInstance : null;
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
-  const dailyCap = Number(usage?.daily_limit ?? settings?.budget?.daily_units ?? 0);
+  const dailyCap = usage?.daily_limit;
+  const activeSample = isAdmin && summary.activeAccount ? usage?.ccu?.snapshots?.[summary.activeAccount.account_id] : undefined;
   const used = usage?.daily_estimated_units;
 
   useEffect(() => {
@@ -134,14 +136,11 @@ export function ColabRuntimeBar({
 
   async function quickEnable(account: GpuAccount) {
     if (enabling) return;
+    if (isAccountBudgetMissing(account)) { setOpen(false); onOpenSettings(); return; }
     setEnabling(true);
     setLocalError('');
     const key = enableKeys.current[account.account_id] ||= `enable-${account.account_id}-${keyId()}`;
     const patch: Record<string, unknown> = { allow_allocation: true };
-    if (isAccountBudgetMissing(account)) {
-      const fallbackCap = dailyCap > 0 ? dailyCap : 100;
-      patch.budget = { daily: fallbackCap, daily_units: fallbackCap };
-    }
     try {
       const updated = await updateGoogleAccount(account.account_id, patch, key) as unknown as GpuAccount;
       delete enableKeys.current[account.account_id];
@@ -185,12 +184,16 @@ export function ColabRuntimeBar({
             <div>
               <strong>{summary.pillLabel}</strong>
               <p className="muted small">
-                今日预估 {cuNumber(used)} / {dailyCap || '—'} CU
+                个人近 24 小时预估 {cuNumber(used)} / {cap(dailyCap)}
                 {activeJobsCount > 0 ? ` · ${activeJobsCount} 个进行中` : ''}
               </p>
             </div>
           </div>
-          <Meter label="今日预估 CU" used={used} limit={dailyCap} />
+          <Meter label="个人近 24 小时预估 CU" used={used} limit={dailyCap} />
+          {activeSample && <div className="small">
+            {summary.activeAccount?.alias} · 账号日预算 {activeSample.configured ? cap(activeSample.daily) : '未配置'} · 全局日预算 {cap(usage?.global_budget?.daily)}
+            <Balance sample={activeSample} />
+          </div>}
           {failed && onManageShared && <button type="button" className="button small secondary"
             onClick={() => { setOpen(false); onManageShared(); }}>查看共享机器历史</button>}
 
@@ -268,7 +271,7 @@ export function ColabRuntimeBar({
                   onClick={() => void quickEnable(summary.needsAllocationAccount!)}
                 >
                   <Power size={14} strokeWidth={1.8} aria-hidden />
-                  {enabling ? '开启中…' : `一键启用「${summary.needsAllocationAccount.alias}」算力分配`}
+                  {enabling ? '开启中…' : isAccountBudgetMissing(summary.needsAllocationAccount) ? '去设置账号预算' : `一键启用「${summary.needsAllocationAccount.alias}」算力分配`}
                 </button>
               )}
             </div>

@@ -113,8 +113,9 @@ def build_batch_router(JobInput, admit_job, public_job):
             if 'colab' in providers:
                 scheduler = Scheduler(repo)
                 total = sum(float(item.get("budget_units") or item.get("estimated_units") or 0) for item in validated)
-                if not scheduler.within_period_budget(user["id"], total):
-                    raise APIError("GPU_BUDGET_EXCEEDED", "整批任务预计消耗超过日或月算力配额", 409)
+                reason = scheduler.period_budget_error(user["id"], total)
+                if reason:
+                    raise APIError("GPU_BUDGET_EXCEEDED", "整批任务：" + reason, 409)
             try:
                 storage_mode = "batch" if lifecycle == "retain" else lifecycle
                 batch, _ = repo.create_batch(user['id'],validated,key,

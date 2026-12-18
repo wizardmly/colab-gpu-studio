@@ -293,6 +293,9 @@ def effective_compute_policy(store_or_repo: Any, user_id: str | None, cfg=None) 
     from .gpu.compute import GpuConfig
 
     cfg = cfg or GpuConfig.from_env()
+    from .gpu.budgets import global_limits, user_limit
+
+    cfg_daily, cfg_monthly = global_limits(store_or_repo, cfg.daily_units, cfg.monthly_units)
     row = get_user_row(store_or_repo, user_id)
     if row is None:
         is_super = user_id == SUPER_ADMIN_ID
@@ -302,16 +305,16 @@ def effective_compute_policy(store_or_repo: Any, user_id: str | None, cfg=None) 
             "allow_real_gpu": True,
             "account_access": "all" if is_super else "assigned",
             "allowed_account_ids": [],
-            "daily_units": cfg.daily_units,
-            "monthly_units": cfg.monthly_units,
+            "daily_units": cfg_daily,
+            "monthly_units": cfg_monthly,
             "max_job_units": cfg.max_job_units,
             "max_runtime_minutes": cfg.max_runtime_minutes,
             "max_concurrent_instances": None,
         }
     is_super = row.get("id") == SUPER_ADMIN_ID
     policy = normalize_compute_policy(row.get("compute_policy"), is_super_admin=is_super)
-    daily = cfg.daily_units if policy["daily_units"] is None else min(float(policy["daily_units"]), float(cfg.daily_units))
-    monthly = cfg.monthly_units if policy["monthly_units"] is None else min(float(policy["monthly_units"]), float(cfg.monthly_units))
+    daily = user_limit(policy["daily_units"], cfg_daily)
+    monthly = user_limit(policy["monthly_units"], cfg_monthly)
     max_job = cfg.max_job_units if policy["max_job_units"] is None else min(float(policy["max_job_units"]), float(cfg.max_job_units))
     max_rt = cfg.max_runtime_minutes if policy["max_runtime_minutes"] is None else min(int(policy["max_runtime_minutes"]), int(cfg.max_runtime_minutes))
     return {

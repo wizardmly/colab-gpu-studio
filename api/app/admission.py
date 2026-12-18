@@ -450,7 +450,6 @@ def admit_job(st, user, body, key, *, validate_only=False):
         "model_revision": model.get("revision"),
         "dependency_lock": workflow["manifest"].get("dependencies", {}),
     }
-    baseline = None
     if policy["provider"] == "colab":
         if not workflow.get("review_approved") or workflow.get("smoke_test_kind") != "real":
             raise APIError("REVIEW_REQUIRED", "真实工作流尚未通过后台审核及真实冒烟")
@@ -470,17 +469,6 @@ def admit_job(st, user, body, key, *, validate_only=False):
             ]
             if not usable_connected and not _google_status(repo, user["id"], None)["colab"]["connected"]:
                 raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户")
-        # Baseline balance so the cleanup stage can measure the real spend. Best effort:
-        # a failed sample must never block admission.
-        if not shared:
-            baseline = ccu.maybe_sample_balance(repo, user["id"], policy.get("account_id"))
-    baseline_fields: dict = {}
-    if policy["provider"] == "colab" and baseline:
-        baseline_fields = {
-            "ccu_before": baseline["balance"],
-            "ccu_before_at": baseline["at"],
-            "ccu_before_source": "google_balance",
-        }
     # After the published stamp, so the curated LoRA weight files stay in the manifest the runtime restores.
     if body.get("loras"):
         _apply_loras(repo, user, workflow, body["loras"], snapshot, policy["provider"], account_id=policy.get("account_id"))
@@ -510,7 +498,6 @@ def admit_job(st, user, body, key, *, validate_only=False):
             "execution_policy": policy,
             "requested_account_id": policy.get("account_id"),
             "requested_instance_id": policy.get("instance_id"),
-            **(baseline_fields),
             **({"drive_account_id": _resolve_drive_account_id(repo, user["id"], policy.get("account_id"))} if policy.get("account_id") else {}),
             **shared,
             "snapshot": snapshot,

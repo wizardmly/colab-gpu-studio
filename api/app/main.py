@@ -72,6 +72,52 @@ from .users import (
 )
 
 
+def _admin_budget_view(repo, owner, cfg, state, now):
+    from .gpu import budgets, ccu
+    from .gpu.instances import BudgetError, InstanceService
+
+    if not hasattr(repo, "store"):
+        return {"ccu": {"snapshots": {}, "anomalies": []}}
+    snapshots = {}
+    service = InstanceService(repo, clock=lambda: now, config=cfg)
+    with service._tx() as session:
+        values = budgets.overrides(session)
+        day, month = budgets.global_limits(session, cfg.daily_units, cfg.monthly_units)
+        rows = (service._rows(session, "instance_usage_segments"), service._rows(session, "instances"))
+        global_usage = service._budget_totals(session, None, pool_rows=rows)
+        for row in service._rows(session, "accounts", owner):
+            data = row.data
+            if data.get("removed") or data.get("is_mock") or data.get("provider") == "mock":
+                continue
+            aid = data.get("account_id") or row.id
+            view = ccu.snapshot_view((state.get("snapshots") or {}).get(aid, {}), now)
+            try:
+                daily, monthly = service._account_budget_limits(row)
+                configured = True
+            except BudgetError:
+                daily = monthly = None
+                configured = False
+            used = service._budget_totals(session, None, aid, legacy_account_owner=owner, pool_rows=rows)
+            snapshots[aid] = {
+                **view, "alias": data.get("alias"), "configured": configured,
+                "daily": daily, "monthly": monthly, "daily_committed": used[0], "monthly_committed": used[1],
+            }
+    scheduler = Scheduler(repo, config=cfg)
+    jobs = scheduler._usage_totals(None)
+    return {
+        "global_budget": {
+            "overrides": values, "daily": day, "monthly": month,
+            "daily_committed": global_usage[0], "monthly_committed": global_usage[1],
+            "daily_jobs": jobs[0], "monthly_jobs": jobs[1],
+        },
+        "ccu": {
+            **ccu.summarize(snapshots), "sampled_at": state.get("updated_at"),
+            "snapshots": snapshots,
+            "anomalies": [a for a in state.get("anomalies", []) if a.get("account_id") in snapshots],
+        },
+    }
+
+
 def usage(st, owner, *, is_admin: bool | None = None):
     repo = Repository(st)
     cfg = GpuConfig.from_env()
@@ -90,7 +136,7 @@ def usage(st, owner, *, is_admin: bool | None = None):
         daily += day
         monthly += month
     leases = [r for r in repo.list("leases", owner) if r.get("state") != "deleted"]
-    measured = [r for r in real if r.get("units_actual") is not None]
+    measured = [r for r in real if r.get("units_actual") is not None and r.get("ccu_attribution") != "contended"]
     measured_actual = sum(float(r.get("units_actual") or 0) for r in measured)
     measured_estimate = sum(float(r.get("units_estimate", r.get("units", 0)) or 0) for r in measured)
     from .gpu import ccu
@@ -103,6 +149,8 @@ def usage(st, owner, *, is_admin: bool | None = None):
                 entry.pop(key, None)
             if entry.get("billing_kind") == "shared_job" or entry.get("account_id") not in allowed:
                 entry.pop("account_id", None)
+    from .gpu import TERMINAL_STATES
+
     recent = []
     jobs_sorted = sorted(
         repo.list("jobs", owner), key=lambda item: str(item.get("updated_at") or ""), reverse=True
@@ -114,16 +162,19 @@ def usage(st, owner, *, is_admin: bool | None = None):
             {
                 "job_id": job.get("id"),
                 "state": job.get("state"),
-                "finished_at": job.get("stopped_at") or job.get("updated_at"),
+                "finished_at": job.get("stopped_at"),
+                "pending": job.get("state") not in TERMINAL_STATES and not job.get("stopped_at"),
                 "estimated_units": job.get("estimated_units"),
-                "actual_units": job.get("actual_units"),
+                "actual_units": None if job.get("ccu_attribution") == "contended" else job.get("actual_units"),
                 "ccu_before": job.get("ccu_before") if is_admin else None,
                 "ccu_after": job.get("ccu_after") if is_admin else None,
                 "ccu_attribution": job.get("ccu_attribution"),
                 "ccu_source": job.get("ccu_source"),
             }
         )
+    personal = Scheduler(repo, config=cfg)._usage_totals(owner) if hasattr(repo, "store") else (daily, monthly)
     return {
+        "personal_committed": {"daily": personal[0], "monthly": personal[1]},
         "estimated_units": estimate if cfg.unit_rate is not None else None,
         "actual_units": measured_actual if measured else None,
         "daily_estimated_units": daily if cfg.unit_rate is not None else None,
@@ -138,6 +189,8 @@ def usage(st, owner, *, is_admin: bool | None = None):
         "max_concurrent_instances": user_policy["max_concurrent_instances"],
         "active_runtimes": len(leases),
         "ledger": rows,
+        **(_admin_budget_view(repo, owner, cfg, ccu_state, now) if is_admin else
+           {"ccu": {"snapshots": {}, "anomalies": []}}),
         "reconciliation": {
             "measured_jobs": len(measured),
             "unmeasured_jobs": len(real) - len(measured),
@@ -145,12 +198,6 @@ def usage(st, owner, *, is_admin: bool | None = None):
             "measured_estimated_units": round(measured_estimate, 6) if measured else None,
             "variance_units": round(measured_actual - measured_estimate, 6) if measured else None,
             "recent": recent,
-        },
-        "ccu": {
-            **ccu.summarize(ccu_state.get("snapshots") or {}),
-            "sampled_at": ccu_state.get("updated_at"),
-            "snapshots": ccu_state.get("snapshots") or {},
-            "anomalies": ccu_state.get("anomalies") or [],
         },
         "notice": (
             "月费/实扣以 Google 账户为准：实测值取任务前后余额差；"
@@ -972,6 +1019,35 @@ def delete_asset(asset_id: str, request: Request, user=Depends(current_user), st
     delete_asset_file(asset)
     st.delete("assets", asset_id, user["id"])
     return ok({"deleted": True}, request)
+
+
+@router.patch("/admin/compute/budget")
+def set_global_budget(body: dict, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    from .gpu.budgets import save_global
+
+    return ok(save_global(st, body), request)
+
+
+@router.post("/accounts/{account_id}/balance")
+def refresh_balance(account_id: str, request: Request, user=Depends(current_user), st=Depends(get_store)):
+    admin(user)
+    from .gpu import ccu
+    from .gpu.accounts import AccountService
+
+    repo = Repository(st)
+    account = AccountService(repo, user["id"]).require(account_id)
+    if (account.get("provider") not in (None, "colab", "google") or account.get("is_mock")
+            or account.get("enabled") is False or account.get("disabled") or account.get("disconnecting")):
+        raise APIError("ACCOUNT_UNAVAILABLE", "账号当前不可采集", 409)
+    if not ccu.sampling_enabled():
+        raise APIError("SAMPLING_DISABLED", "余额采集已关闭或处于离线模式", 409)
+    state = ccu.tick_ccu(repo, target=account_id)
+    if state.get("busy") or state.get("cooldown"):
+        raise APIError("RATE_LIMITED", "采集中或刚刚采集过，请在 45 秒后重试", 429)
+    if state.get("write_failed"):
+        raise APIError("CCU_WRITE_FAILED", "余额保存失败", 503)
+    return ok(ccu.snapshot_view(state["snapshots"].get(account_id, {}), time.time()), request)
 
 
 @router.get("/usage")

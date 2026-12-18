@@ -52,7 +52,9 @@ function isDriveConnected(account: GpuAccount): boolean {
 
 export function isAccountBudgetMissing(account: GpuAccount): boolean {
   if (typeof account.budget === 'number') return !Number.isFinite(account.budget);
-  if (account.budget && typeof account.budget === 'object') return Object.keys(account.budget).length === 0;
+  if (account.budget && typeof account.budget === 'object') {
+    return (account.budget.daily ?? account.budget.daily_units ?? account.budget.daily_budget_units) == null;
+  }
   return account.budget_limit == null;
 }
 

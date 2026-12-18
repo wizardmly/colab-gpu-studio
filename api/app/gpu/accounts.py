@@ -368,6 +368,8 @@ class AccountService:
         alias = self._clean_text(body.get("alias"), 80)
         if not alias:
             raise APIError("VALIDATION_ERROR", "账号别名不能为空", 422)
+        from .budgets import validate_budget
+
         account_id = str(uuid.uuid4())
         data = {
             "account_id": account_id,
@@ -376,7 +378,7 @@ class AccountService:
             "allow_allocation": bool(body.get("allow_allocation", False)),
             "projects": [self._clean_text(item, 128) for item in body.get("projects", [])] if isinstance(body.get("projects", []), list) else [],
             "workflows": [self._clean_text(item, 128) for item in body.get("workflows", [])] if isinstance(body.get("workflows", []), list) else [],
-            "budget": body.get("budget") if isinstance(body.get("budget"), dict) else {},
+            "budget": validate_budget(body.get("budget", {})),
             "strategy": self._clean_text(body.get("strategy"), 32, "manual"),
         }
         with self._mutation_lock():
@@ -414,6 +416,17 @@ class AccountService:
             current = self.require(account_id)
             if current.get("disconnecting"):
                 raise APIError("ACCOUNT_BUSY", "Google 账号正在解除连接", 409, True)
+            if "budget" in patch:
+                from .budgets import validate_budget
+
+                values = validate_budget(patch["budget"])
+                if not values:
+                    raise APIError("VALIDATION_ERROR", "请指定账号预算", 422)
+                prior = dict(current.get("budget") or {})
+                for period in values:
+                    for suffix in ("_units", "_budget_units"):
+                        prior.pop(period + suffix, None)
+                patch["budget"] = {**prior, **values}
             if "drive_account_id" in patch:
                 patch["drive_account_id"], _ = self._validate_drive_account(patch["drive_account_id"], self_account_id=account_id)
             updated = self.repo.update("accounts", account_id, patch, self.owner_id)

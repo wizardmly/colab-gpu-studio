@@ -1675,14 +1675,14 @@ test('usage respects roles and metering thresholds for quota, disk and hot cache
       disk_total_bytes: 100, disk_free_bytes: 40, disk_low_warning: low,
     } },
   }));
-  assert.match(render(false), /我的日\/月配额.*5.80 \/ 100 CU · 5.8%.*本月预估.*80.00 \/ 100 CU/);
-  assert.doesNotMatch(render(false), /扣费对账|实测扣费/);
+  assert.match(render(false), /我的日\/月配额.*5.80 \/ 100 CU · 5.8%.*个人近 31 天预估.*80.00 \/ 100 CU/);
+  assert.doesNotMatch(render(false), /我的任务对账|独占实测/);
   assert.match(render(true, true), /本地热缓存占用" data-tone="warn".*服务器磁盘占用" data-tone="danger".*去作品库整理大文件/);
   for (const [used, tone] of [[74, 'good'], [75, 'warn'], [90, 'warn'], [91, 'danger']]) {
     assert.ok(render(true, false, used).includes(`本地热缓存占用" data-tone="${tone}"`));
   }
   assert.match(render(true), /暂无可对账任务.*已完成.*失败.*运行中/);
-  assert.doesNotMatch(render(true), /实测扣费<\/small>/);
+  assert.doesNotMatch(render(true), /独占实测<\/small>/);
   usage.reconciliation.measured_jobs = 2;
   assert.match(render(true), /按费率估算/);
 });

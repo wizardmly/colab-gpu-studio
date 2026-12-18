@@ -211,6 +211,9 @@ def compute_overview(request: Request, user=Depends(current_user), st=Depends(ge
     service = UserService(st)
     repo = Repository(st)
     cfg = GpuConfig.from_env()
+    from .gpu.budgets import global_limits
+
+    daily, monthly = global_limits(st, cfg.daily_units, cfg.monthly_units)
     users = service.list_raw()
     accounts = AccountService(repo, SUPER_ADMIN_ID).list()
     all_instances = repo.list("instances")
@@ -268,8 +271,8 @@ def compute_overview(request: Request, user=Depends(current_user), st=Depends(ge
             "active_jobs": sum(1 for j in all_jobs if j.get("state") in active_job_states),
             "global_limits": {
                 "real_enabled": cfg.real_enabled,
-                "daily_units": cfg.daily_units,
-                "monthly_units": cfg.monthly_units,
+                "daily_units": daily,
+                "monthly_units": monthly,
                 "max_job_units": cfg.max_job_units,
                 "max_runtime_minutes": cfg.max_runtime_minutes,
                 "unit_rate": cfg.unit_rate,

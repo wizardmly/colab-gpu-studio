@@ -1200,8 +1200,10 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
   useEffect(() => {
     if (!loggedIn || (!completedOutputsSignature && tab !== '设置')) return;
     let alive = true;
-    getGpuUsage().then((next) => alive && setUsage(next)).catch(() => undefined);
-    return () => { alive = false; };
+    const read = () => getGpuUsage().then(next => alive && setUsage(next)).catch(() => undefined);
+    void read();
+    const timer = tab === '设置' ? window.setInterval(read, 60000) : undefined;
+    return () => { alive = false; window.clearInterval(timer); };
   }, [loggedIn, tab, completedOutputsSignature]);
 
   useEffect(() => {
@@ -1789,11 +1791,8 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
   }
 
   async function quickEnableAccount(account: GpuAccount) {
-    const dailyCap = Number(usage?.daily_limit || settings?.budget?.daily_units || 0) || 100;
-    const patch: Record<string, unknown> = { allow_allocation: true };
-    if (isAccountBudgetMissing(account)) {
-      patch.budget = { daily: dailyCap, daily_units: dailyCap };
-    }
+    if (isAccountBudgetMissing(account)) return openSettings('accounts');
+    const patch = { allow_allocation: true };
     const key = quickEnableKeys.current[account.account_id] ||= `enable-${account.account_id}-${keyId()}`;
     await action('enable-account', async () => {
       const updated = await updateGoogleAccount(account.account_id, patch, key) as unknown as GpuAccount;
@@ -2351,6 +2350,7 @@ export function Studio({ initialUser }: { initialUser?: UserProfile }) {
         {tab === '设置' && (
           <SettingsPanel users={isAdmin ? sharedUsers : []} models={models}
             onManageFiles={() => openGallery('all', 'largest')}
+            onReload={async () => setUsage(await getGpuUsage())}
             onSaved={message => setToast({ tone: 'success', message })}
             accounts={accounts}
             onAccountsChange={setAccounts}

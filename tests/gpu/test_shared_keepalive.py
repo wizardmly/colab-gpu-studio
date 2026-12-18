@@ -395,3 +395,15 @@ def test_t04_worker_failure_reuses_after_purge(rig):
     rig.executor.fail_on_poll = False
     rig.run(rig.job("b"), "completed")
     assert rig.provider.create_calls == 1 and rig.provider.delete_calls == 0
+
+
+def test_watchdog_reads_global_override_after_shared_boot(rig):
+    from app.gpu.budgets import save_global
+
+    rig.create(provider="colab")
+    rig.repo.update("accounts", rig.account, {"budget": {"daily": "unlimited", "monthly": "unlimited"}}, "owner")
+    save_global(rig.store, {"daily": "unlimited", "monthly": "unlimited"})
+    assert rig.s._shared_limit(rig.inst(), {}) is None
+    save_global(rig.store, {"daily": None, "monthly": 0})
+    rig.s.watchdog()
+    assert rig.inst()["release_reason"] == "budget_exhausted"

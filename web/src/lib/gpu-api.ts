@@ -166,10 +166,21 @@ export interface GalleryAsset {
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
 }
-export interface CcuSnapshot { alias?: string | null; balance?: number | null; rate?: number | null; assignments?: number | null; active_jobs?: number | null; active_leases?: number | null; sampled_at?: number | null; error?: string; }
+export type Period = 'daily' | 'monthly';
+export type Budget = Partial<Record<Period, number | 'unlimited' | null>>;
+export interface BudgetUsage {
+  daily?: number | null; monthly?: number | null;
+  daily_committed?: number; monthly_committed?: number;
+}
+export interface CcuSnapshot extends BudgetUsage {
+  status?: 'never' | 'failed' | 'fresh' | 'stale'; stale?: boolean; configured?: boolean;
+  alias?: string | null; balance?: number | null; rate?: number | null; assignments?: number | null; active_jobs?: number | null; active_leases?: number | null; sampled_at?: number | null; error?: string; }
 export interface CcuAnomaly { account_id: string; alias?: string | null; assignments?: number | null; first_seen?: number | null; last_seen?: number | null; resolved_at?: number | null; }
-export interface UsageReconciliationRow { job_id?: string; state?: string | null; estimated_units?: number | null; actual_units?: number | null; ccu_attribution?: string | null; ccu_source?: string | null; }
+export interface UsageReconciliationRow { pending?: boolean; job_id?: string; state?: string | null; estimated_units?: number | null; actual_units?: number | null; ccu_attribution?: string | null; ccu_source?: string | null; }
 export interface GpuUsage {
+  global_budget?: BudgetUsage & { overrides: Budget; daily_jobs: number; monthly_jobs: number };
+  personal_committed?: Record<Period, number>;
+  max_job_units?: number | null;
   daily_estimated_units?: number | null;
   monthly_estimated_units?: number | null;
   estimated_units?: number | null;
@@ -637,6 +648,10 @@ export const retryGpuJob = (
   },
 );
 export const getGpuGallery = (projectId: string) => apiFetch<GalleryAsset[]>(`/api/gpu/gallery?project_id=${encodeURIComponent(projectId)}`);
+export const saveGlobalBudget = (values: Budget) =>
+  apiFetch<Budget>('/api/gpu/admin/compute/budget', { ...post(values), method: 'PATCH' });
+export const refreshBalance = (id: string) =>
+  apiFetch<CcuSnapshot>(`/api/gpu/accounts/${encodeURIComponent(id)}/balance`, post({}));
 export const getGpuUsage = () => apiFetch<GpuUsage>('/api/gpu/usage');
 export const getGpuSettings = () => apiFetch<GpuSettings>('/api/gpu/settings');
 export const getGpuComputeSpecs = (provider: Provider, accountId?: string | null) => {

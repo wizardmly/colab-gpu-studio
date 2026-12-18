@@ -1,3 +1,5 @@
+import { Balance, BudgetEditor, Occupancy } from './CuBudget';
+import type { Budget, GpuUsage } from '../lib/gpu-api';
 import type { SharedInstanceFields } from '../lib/v020-types';
 import { useDialogDismiss } from './ui';
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
@@ -97,6 +99,8 @@ export interface AccountDirectoryApi {
 }
 
 export interface AccountDirectoryProps {
+  usage?: GpuUsage | null;
+  onReload?: () => Promise<void>;
   /** Optional externally loaded list. When supplied it is kept in sync with the view. */
   accounts?: GpuAccount[];
   api?: Partial<AccountDirectoryApi>;
@@ -193,14 +197,13 @@ function safeAuthRedirect(value: { authorization_url?: string } | string): strin
   }
 }
 
-export function AccountDirectory({ accounts: suppliedAccounts, api, onAccountsChange, onSetupRequested, showGuide, onSaved }: AccountDirectoryProps) {
+export function AccountDirectory({ accounts: suppliedAccounts, usage, onReload, api, onAccountsChange, onSetupRequested, showGuide, onSaved }: AccountDirectoryProps) {
   const accountApi = useMemo(() => ({ ...defaultAccountApi, ...api }), [api]);
   const [accounts, setAccounts] = useState<GpuAccount[]>(suppliedAccounts || []);
   const accountsRef = useRef(accounts);
   const [alias, setAlias] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editAlias, setEditAlias] = useState('');
-  const [budgetDraft, setBudgetDraft] = useState<Record<string, string>>({});
   const [disconnecting, setDisconnecting] = useState<GpuAccount | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState('');
@@ -309,11 +312,7 @@ export function AccountDirectory({ accounts: suppliedAccounts, api, onAccountsCh
       finishKey(operation); setStatus(success);
       if (patch.alias) setEditingId(null);
       if (patch.budget) {
-        setBudgetDraft(previous => {
-          const next = { ...previous };
-          delete next[account.account_id];
-          return next;
-        });
+        await onReload?.();
         onSaved?.(success);
       }
     } catch (cause) {
@@ -402,9 +401,11 @@ export function AccountDirectory({ accounts: suppliedAccounts, api, onAccountsCh
         {accounts.map((account) => {
           const active = activeCount(account);
           const budget = typeof account.budget === 'object' && account.budget ? account.budget : {};
-          const saved = String(budget.daily_units ?? budget.daily ?? (typeof account.budget === 'number' ? account.budget : account.budget_limit) ?? '');
-          const amount = budgetDraft[account.account_id] ?? saved;
-          const changed = amount !== '' && (saved === '' || Number(amount) !== Number(saved));
+          const sample = usage?.ccu?.snapshots?.[account.account_id];
+          const saved = {
+            daily: budget.daily ?? budget.daily_units ?? budget.daily_budget_units ?? sample?.daily ?? (typeof account.budget === 'number' ? account.budget : account.budget_limit),
+            monthly: budget.monthly ?? budget.monthly_units ?? budget.monthly_budget_units ?? sample?.monthly,
+          } as Budget;
           const colab = authStatus(account, 'colab');
           const drive = authStatus(account, 'drive');
           const savingAlias = busy?.startsWith(`account-rename-${account.account_id}-`);
@@ -492,19 +493,13 @@ export function AccountDirectory({ accounts: suppliedAccounts, api, onAccountsCh
                     </select>
                   </label>
                 )}
-                <form className={styles.budgetForm} onSubmit={event => {
-                  event.preventDefault();
-                  if (!changed || !Number.isFinite(Number(amount)) || Number(amount) < 0) return;
-                  void updateAccount(account, { budget: { ...budget, daily: Number(amount), daily_units: Number(amount) } },
-                    `account-budget-${account.account_id}-${Number(amount)}`, '账号预算已更新。');
-                }}>
-                  <label className={styles.budgetField}>
-                    <span>每日估算 CU 上限</span>
-                    <input type="number" min="0" step="any" required value={amount} disabled={Boolean(busy)}
-                      onChange={event => setBudgetDraft({ ...budgetDraft, [account.account_id]: event.target.value })} />
-                  </label>
-                  {changed && <button type="submit" className="button small" disabled={Boolean(busy)}>保存</button>}
-                </form>
+                <Balance sample={sample} accountId={account.enabled !== false ? account.account_id : undefined} onReload={onReload} />
+                {sample?.configured && <Occupancy title="账号实例" value={sample} />}
+                <strong>账号预算</strong>
+                <small className="muted">0 CU 禁止新增消耗。不限额仅解除本账号该周期的限制，仍受全局及个人配额约束。</small>
+                <BudgetEditor key={JSON.stringify(saved)} saved={saved} busy={Boolean(busy)}
+                  onSave={values => void updateAccount(account, { budget: values },
+                    `account-budget-${account.account_id}-${JSON.stringify(values)}`, '账号预算已更新。')} />
               </div>
               {active > 0 && <span className={styles.warningInline}>活动资源 {active} 个，不能直接解除</span>}
               <div className={styles.cardActions}>

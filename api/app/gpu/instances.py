@@ -237,8 +237,9 @@ class InstanceService:
     def _user_policy(self, session, owner_id):
         from app.users import SUPER_ADMIN_ID, normalize_compute_policy
 
-        cfg_daily = self._cfg("daily_units")
-        cfg_monthly = self._cfg("monthly_units")
+        from .budgets import global_limits, user_limit
+
+        cfg_daily, cfg_monthly = global_limits(session, self._cfg("daily_units"), self._cfg("monthly_units"))
         cfg_max_job = self._cfg("max_job_units")
         cfg_max_rt = self._cfg("max_runtime_minutes", 30)
         row = self._user_row(session, owner_id)
@@ -258,12 +259,8 @@ class InstanceService:
             }
         is_super = row.get("id") == SUPER_ADMIN_ID
         policy = normalize_compute_policy(row.get("compute_policy"), is_super_admin=is_super)
-        daily = cfg_daily if policy["daily_units"] is None else (
-            float(policy["daily_units"]) if cfg_daily is None else min(float(policy["daily_units"]), float(cfg_daily))
-        )
-        monthly = cfg_monthly if policy["monthly_units"] is None else (
-            float(policy["monthly_units"]) if cfg_monthly is None else min(float(policy["monthly_units"]), float(cfg_monthly))
-        )
+        daily = user_limit(policy["daily_units"], cfg_daily)
+        monthly = user_limit(policy["monthly_units"], cfg_monthly)
         max_job = cfg_max_job if policy["max_job_units"] is None else (
             float(policy["max_job_units"]) if cfg_max_job is None else min(float(policy["max_job_units"]), float(cfg_max_job))
         )
@@ -375,7 +372,7 @@ class InstanceService:
             if user_policy.get("is_registered") and user_policy.get("max_job_units") is not None:
                 maximum = user_policy["max_job_units"] if maximum is None else min(float(maximum), float(user_policy["max_job_units"]))
         if maximum is not None and units > float(maximum):
-            raise BudgetError("GPU budget exceeded")
+            raise BudgetError("单任务算力预算不足")
         return units
 
     def _account_budget_limits(self, account):
@@ -393,21 +390,24 @@ class InstanceService:
         if monthly is None:
             monthly = self._value(account_data, "monthly_units", "monthly_budget_units")
         if daily is None:
-            raise BudgetError("GPU account budget is not configured")
+            raise BudgetError("未设置账号日预算")
         try:
-            daily = float(daily)
-            monthly = None if monthly is None else float(monthly)
+            daily = None if daily == "unlimited" else float(daily)
+            monthly = None if monthly in (None, "unlimited") else float(monthly)
         except (TypeError, ValueError) as exc:
-            raise BudgetError("GPU account budget is invalid") from exc
-        if not math.isfinite(daily) or daily < 0 or (monthly is not None and (not math.isfinite(monthly) or monthly < 0)):
-            raise BudgetError("GPU account budget is invalid")
+            raise BudgetError("账号预算无效") from exc
+        if (daily is not None and (not math.isfinite(daily) or daily < 0)) or (monthly is not None and (not math.isfinite(monthly) or monthly < 0)):
+            raise BudgetError("账号预算无效")
         return daily, monthly
 
-    def _budget_totals(self, session, owner_id, account_id=None, *, legacy_account_owner=None):
+    def _budget_totals(self, session, owner_id, account_id=None, *, legacy_account_owner=None, pool_rows=None):
         """Return billed usage plus every still-live instance reservation."""
         now = float(self.clock())
         daily = monthly = 0.0
-        for row in self._rows(session, "instance_usage_segments", owner_id):
+        segments, instances = pool_rows or (
+            self._rows(session, "instance_usage_segments", owner_id), self._rows(session, "instances")
+        )
+        for row in segments:
             data = self._data(row)
             if account_id is not None and data.get("account_id") != account_id and not (
                 data.get("account_id") is None and row.owner_id == legacy_account_owner
@@ -420,7 +420,7 @@ class InstanceService:
             daily += day
             monthly += month
 
-        for row in self._rows(session, "instances"):
+        for row in instances:
             data = self._data(row)
             if owner_id is not None and row.owner_id != owner_id:
                 if data.get("is_shared") and data.get("active_job_owner_id") == owner_id:
@@ -454,18 +454,21 @@ class InstanceService:
         account_daily, account_monthly = self._account_budget_limits(account)
         # A shared job consumes time already reserved for this machine.
         incremental = max(0, additional_units-reserved_slice)
-        global_daily = self._cfg("daily_units")
-        global_monthly = self._cfg("monthly_units")
-        if global_daily is None:
-            raise BudgetError("GPU global budget is not configured")
+        from .budgets import global_limits, overrides
+
+        global_daily, global_monthly = global_limits(session, self._cfg("daily_units"), self._cfg("monthly_units"))
+        if global_daily is None and overrides(session).get("daily") != "unlimited":
+            raise BudgetError("未设置全局日预算")
 
         account_id = self._account_id(account)
         # Account-level spend sums across every user sharing this Google account.
         account_daily_used, account_monthly_used = self._budget_totals(
             session, None, account_id, legacy_account_owner=account.owner_id
         )
-        if account_daily_used + incremental > account_daily or (account_monthly is not None and account_monthly_used + incremental > account_monthly):
-            raise BudgetError("GPU account budget exceeded")
+        if account_daily is not None and account_daily_used + incremental > account_daily:
+            raise BudgetError("账号日预算不足（近 24 小时，含预留） · GPU account budget exceeded")
+        if account_monthly is not None and account_monthly_used + incremental > account_monthly:
+            raise BudgetError("账号月预算不足（近 31 天，含预留）")
 
         # User-level quota applies independently to each registered user.
         if job_owner_id:
@@ -482,8 +485,10 @@ class InstanceService:
         global_daily_used, global_monthly_used = self._budget_totals(session, None)
         if global_slice is not None:
             incremental = max(0, additional_units - global_slice)
-        if global_daily_used + incremental > global_daily or (global_monthly is not None and global_monthly_used + incremental > global_monthly):
-            raise BudgetError("GPU global budget exceeded")
+        if global_daily is not None and global_daily_used + incremental > global_daily:
+            raise BudgetError("全局日预算不足（近 24 小时，含预留） · GPU global budget exceeded")
+        if global_monthly is not None and global_monthly_used + incremental > global_monthly:
+            raise BudgetError("全局月预算不足（近 31 天，含预留）")
 
     def _reserve_budget(self, session, job, account, provider):
         units = self._estimate_units(job, provider, session=session)

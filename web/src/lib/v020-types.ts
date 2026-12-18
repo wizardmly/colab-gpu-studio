@@ -68,7 +68,7 @@ export interface GoogleAccount {
   drive: GoogleAuthorization;
   allowed_project_ids?: string[];
   scheduling_policy?: string | null;
-  budget?: Record<string, number | null>;
+  budget?: Record<string, number | 'unlimited' | null>;
   active_instance_count?: number;
   last_checked_at?: string | null;
   last_error_code?: string | null;
@@ -84,7 +84,7 @@ export interface GoogleAccountCreateRequest {
   drive_account_id?: string | null;
   allowed_project_ids?: string[];
   scheduling_policy?: string;
-  budget?: Record<string, number | null>;
+  budget?: Record<string, number | 'unlimited' | null>;
 }
 
 export interface GoogleAccountUpdateRequest {
@@ -94,7 +94,7 @@ export interface GoogleAccountUpdateRequest {
   drive_account_id?: string | null;
   allowed_project_ids?: string[];
   scheduling_policy?: string;
-  budget?: Record<string, number | null>;
+  budget?: Record<string, number | 'unlimited' | null>;
 }
 
 export interface AccountRuntime {

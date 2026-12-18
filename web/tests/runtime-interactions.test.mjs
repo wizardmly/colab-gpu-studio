@@ -37,6 +37,7 @@ const { outputFiles } = await build({
     export { RetryCloudDialog } from './src/components/RetryCloudDialog';
     export { ComputeResourcesSection, ThemePicker } from './src/pages/ComputePage';
     export { WorkflowsPanel } from './src/pages/WorkflowManager';
+    export { BudgetEditor } from './src/components/CuBudget';
     export { AccountDirectory } from './src/components/AccountDirectory';
     export { InstanceCenter } from './src/components/InstanceCenter';
     export { LoraPicker, LoraResources } from './src/components/VideoLoras';
@@ -809,17 +810,19 @@ test('budget save is explicit, preserves other limits and confirms only after th
       return { ...account, ...patch };
     } },
   });
-  assert.equal(view(button('保存')), undefined);
-  change(view(p => p.type === 'number'), '17.5');
+  const editorProps = view((p, type) => type === mod.exports.BudgetEditor);
+  const editor = render(mod.exports.BudgetEditor, editorProps);
+  assert.equal(editor(button('保存')), undefined);
+  change(editor(p => p.type === 'number'), '17.5');
   assert.equal(requests.length, 0);
-  assert.equal(view(button('保存')).type, 'submit');
-  view((p, type) => type === 'form' && p.children[1]?.props?.type === 'submit').onSubmit({ preventDefault() {} });
+  assert.equal(editor(button('保存')).type, 'submit');
+  editor((_, type) => type === 'form').onSubmit({ preventDefault() {} });
   assert.equal(saved.length, 0);
   await setImmediate();
   assert.equal(requests.length, 1);
   assert.ok(requests[0].key);
-  assert.deepEqual(requests[0].patch.budget, { daily: 17.5, daily_units: 17.5, monthly: 120 });
-  assert.equal(view(button('保存')), undefined);
+  assert.deepEqual(requests[0].patch.budget, { daily: 17.5 }); // other periods stay untouched
+  assert.equal(view((p, type) => type === mod.exports.BudgetEditor).saved.daily, 17.5);
   assert.deepEqual(saved, ['账号预算已更新。']);
 });
 
@@ -1911,4 +1914,19 @@ test('first switch into a multi-family modality prefers the family containing an
   assert.equal(studio((_, type) => type === CreatePanel).category, 'image');
   assert.equal(studio((_, type) => type === CreatePanel).workflowId, 'wf-img-active');
   assert.equal(modButton('image')['aria-current'], 'page');
+});
+
+test('global CU editor distinguishes zero, unlimited and environment defaults', () => {
+  const changes = [];
+  const view = render(mod.exports.BudgetEditor, { global: true, saved: {}, onSave: value => changes.push(value) });
+  const select = label => view((p, type) => type === 'select' && p['aria-label'].startsWith(label));
+  const submit = () => view((_, type) => type === 'form').onSubmit({ preventDefault() {} });
+  change(select('日预算'), 'custom');
+  submit();
+  assert.equal(changes.length, 0);
+  change(view(p => p.type === 'number'), '0');
+  submit();
+  change(select('月预算'), 'unlimited');
+  submit();
+  assert.deepEqual(changes, [{ daily: 0, monthly: null }, { daily: 0, monthly: 'unlimited' }]);
 });

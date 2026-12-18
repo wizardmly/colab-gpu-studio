@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 from collections import Counter
@@ -27,6 +28,8 @@ log = logging.getLogger(__name__)
 
 STATE_FILE = "ccu_state.json"
 MAX_ANOMALIES = 20
+REFRESH_SECONDS = 45
+STALE_SECONDS = 180
 ACTIVE_LEASE_STATES = frozenset(
     {"creating", "active", "busy", "idle", "cleanup_pending", "quarantined", "releasing"}
 )
@@ -50,13 +53,12 @@ def _number(payload: Any, keys: tuple[str, ...], depth: int = 0) -> float | None
         value = payload.get(key)
         if isinstance(value, bool):
             continue
-        if isinstance(value, (int, float)):
-            return float(value)
-        if isinstance(value, str):
-            try:
-                return float(value)
-            except ValueError:
-                continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(number):
+            return number
     for value in payload.values():
         if isinstance(value, dict):
             found = _number(value, keys, depth + 1)
@@ -156,7 +158,7 @@ def reconcile(before: Any, after: Any) -> float | None:
         delta = float(before) - float(after)
     except (TypeError, ValueError):
         return None
-    if delta < 0:
+    if not math.isfinite(delta) or delta < 0:
         return None
     return round(delta, 6)
 
@@ -221,8 +223,18 @@ def _detect(snapshots: dict[str, dict], previous: list[dict], now: float) -> lis
     return anomalies[:MAX_ANOMALIES]
 
 
-def tick_ccu(repo, owner_id: str | None = None, *, sampler=None, now: float | None = None) -> dict[str, Any]:
-    """Always refresh all owners together, even for legacy callers passing an owner id."""
+def tick_ccu(repo, owner_id=None, *, sampler=None, now=None, target=None):
+    if sampler is None and not sampling_enabled():
+        return read_state()
+    # API refresh and all workers share the same snapshot file and DB lock.
+    with repo.store.upload_lock("ccu-state") as acquired:
+        if not acquired:
+            return {**read_state(), "busy": True}
+        return _poll(repo, sampler, now, target)
+
+
+def _poll(repo, sampler, now, target):
+    """Refresh eligible accounts, preserving other snapshots on targeted requests."""
     sample = sampler or maybe_sample_balance
     moment = time.time() if now is None else now
     state = read_state()
@@ -231,9 +243,9 @@ def tick_ccu(repo, owner_id: str | None = None, *, sampler=None, now: float | No
 
     # Legacy Google accounts predate the provider field. Mock accounts are always explicit.
     accounts = [
-        account for account in repo.list("accounts")
-        if account.get("owner_id") and account.get("account_id")
-        and account.get("provider", "colab") == "colab" and not account.get("is_mock")
+        dict(account, account_id=account.get("account_id") or account["id"]) for account in repo.list("accounts")
+        if account.get("owner_id") and account.get("provider") in (None, "google", "colab")
+        and not account.get("is_mock") and not account.get("disabled") and not account.get("disconnecting")
         and account.get("enabled") is not False and not account.get("removed")
     ]
     if not accounts and not state.get("snapshots") and not any(
@@ -247,18 +259,27 @@ def tick_ccu(repo, owner_id: str | None = None, *, sampler=None, now: float | No
     ) if accounts else Counter()
     for account in accounts:
         owner_id, account_id = account["owner_id"], account["account_id"]
-        sample_value = sample(repo, owner_id, account_id)
         last = state.get("snapshots", {}).get(account_id)
+        elapsed = moment - float((last or {}).get("attempted_at") or 0)
+        if (target and account_id != target) or (last and 0 <= elapsed < REFRESH_SECONDS):
+            if last:
+                snapshots[account_id] = last
+            continue
+        try:
+            sample_value = sample(repo, owner_id, account_id)
+        except Exception:
+            sample_value = None
         if sample_value is None and last:
             # A failed poll is not evidence that a previously idle assignment stopped.
-            snapshots[account_id] = {**last, "error": "sample_failed"}
+            snapshots[account_id] = {**last, "attempted_at": moment, "error": "sample_failed"}
             continue
         snapshot = {
             "alias": account.get("alias"),
             "balance": (sample_value or {}).get("balance"),
             "rate": (sample_value or {}).get("rate"),
             "assignments": (sample_value or {}).get("assignments"),
-            "sampled_at": (sample_value or {}).get("at"),
+            "sampled_at": sample_value.get("at", moment) if sample_value else None,
+            "attempted_at": moment,
             "active_jobs": jobs[account_id],
             "active_leases": leases[account_id],
         }
@@ -266,21 +287,38 @@ def tick_ccu(repo, owner_id: str | None = None, *, sampler=None, now: float | No
             snapshot["error"] = "sample_failed"
         snapshots[account_id] = snapshot
 
+    if snapshots == state.get("snapshots") and accounts:
+        return {**state, "cooldown": True}
     anomalies = _detect(snapshots, previous, moment)
     new_state = {"snapshots": snapshots, "anomalies": anomalies, "updated_at": moment}
     try:
         _write_state(new_state)
     except OSError as exc:
         log.warning("ccu state write failed: %s", type(exc).__name__)
+        return {**state, "write_failed": True}
     return new_state
+
+
+def snapshot_view(snapshot, now):
+    at = snapshot.get("sampled_at")
+    failed = bool(snapshot.get("error"))
+    status = "failed" if failed else "never" if not at else "stale" if now - at > STALE_SECONDS else "fresh"
+    return {
+        **{key: snapshot.get(key) for key in (
+            "balance", "rate", "assignments", "sampled_at", "attempted_at", "active_jobs", "active_leases"
+        )},
+        "status": status,
+        "stale": status != "fresh",
+        **({"error": "sample_failed"} if failed else {}),
+    }
 
 
 def summarize(snapshots: dict[str, dict]) -> dict[str, Any]:
     """Totals across accounts for the usage endpoint."""
-    balances = [s["balance"] for s in snapshots.values() if isinstance(s.get("balance"), (int, float))]
+    balances = [s["balance"] for s in snapshots.values() if not s.get("stale") and isinstance(s.get("balance"), (int, float))]
     assignments = sum(int(s.get("assignments") or 0) for s in snapshots.values())
     return {
         "accounts": len(snapshots),
-        "total_balance": round(sum(balances), 6) if balances else None,
+        "total_balance": round(sum(balances), 6) if balances and len(balances) == len(snapshots) else None,
         "assignments": assignments,
     }

@@ -959,27 +959,33 @@ class Scheduler(SharedScheduler):
         user_policy = effective_compute_policy(self.store, job.get("owner_id"), self.config)
         max_job_cap = float(user_policy.get("max_job_units") if user_policy.get("is_registered") else self.config.max_job_units)
         if not math.isfinite(units) or units < 0 or units > max_job_cap:
-            return False, "gpu_budget_exceeded", {"error_message": "job unit limit exceeded"}
+            return False, "gpu_budget_exceeded", {"error_message": "单任务算力预算不足"}
         if is_mock:
             return True, None, {"simulated_units": units}
-        if not self.within_period_budget(job["owner_id"], units, job.get("id"), releasing_job_id):
-            return False, "gpu_budget_exceeded", {"error_message": "GPU budget exceeded"}
+        reason = self.period_budget_error(job["owner_id"], units, job.get("id"), releasing_job_id)
+        if reason:
+            return False, "gpu_budget_exceeded", {"error_message": reason}
         return True, None, {"budget_reserved": units}
 
     def within_period_budget(self, owner_id, units, job_id=None, releasing_job_id=None):
+        return not self.period_budget_error(owner_id, units, job_id, releasing_job_id)
+
+    def period_budget_error(self, owner_id, units, job_id=None, releasing_job_id=None):
         from app.users import effective_compute_policy
 
+        from .budgets import global_limits
+
         limits = effective_compute_policy(self.store, owner_id, self.config)
-        for scope, day, month in (
-            (owner_id, limits["daily_units"], limits["monthly_units"]),
-            (None, self.config.daily_units, self.config.monthly_units),
-        ):
+        scopes = [(None, *global_limits(self.store, self.config.daily_units, self.config.monthly_units)),
+                  (owner_id, limits["daily_units"], limits["monthly_units"])]
+        for scope, day, month in scopes:
             daily, monthly = self._usage_totals(scope, exclude_job_id=job_id, releasing_job_id=releasing_job_id)
-            if daily + units > day or monthly + units > month:
-                return False
-            if not limits["is_registered"]:
-                break
-        return True
+            layer = "全局" if scope is None else "个人"
+            if day is not None and daily + units > day:
+                return f"{layer}日预算不足（近 24 小时，含预留）"
+            if month is not None and monthly + units > month:
+                return f"{layer}月预算不足（近 31 天，含预留）"
+        return None
 
     def _validate(self, job: dict) -> dict:
         if not self.config.enabled:
@@ -1396,6 +1402,20 @@ class Scheduler(SharedScheduler):
             return self._allocate_runtime(job, lease, provider)
 
     def _allocate_runtime(self, job, lease, provider):
+        # Only now is the account known for automatic allocation. Do not sample
+        # while queued, validating a draft, or holding the dispatch lock.
+        aid = job.get("account_id")
+        if (aid and self._provider_name(job) == "colab" and not job.get("shared_instance")
+                and job.get("ccu_baseline_lease") != lease.get("id")):
+            from . import ccu
+
+            baseline = ccu.maybe_sample_balance(self.store, job["owner_id"], aid) or {}
+            job = self._update("jobs", job["id"], {
+                "ccu_baseline_lease": lease["id"],
+                "ccu_before": baseline.get("balance"),
+                "ccu_before_at": baseline.get("at"),
+                "ccu_overlap": bool(baseline.get("assignments", 0) or 0) and not lease.get("handle"),
+            }, job["owner_id"])
         if lease.get("handle"):
             patch: dict[str, Any] = {
                 "queue_state": None,
@@ -1979,7 +1999,14 @@ class Scheduler(SharedScheduler):
 
         before = job.get("ccu_before")
         after = ccu.maybe_sample_balance(self.store, owner_id, job.get("account_id"))
-        contended = ccu.active_lease_count(
+        # Another lease may have completed before this one.
+        since = job.get("ccu_before_at")
+        other_started = since is not None and any(
+            row.get("account_id") == job["account_id"] and row["id"] != (lease or {}).get("id")
+            and float(row.get("created_epoch") or 0) >= since
+            for row in self.store.list("leases")
+        )
+        contended = other_started or job.get("ccu_overlap") or ccu.active_lease_count(
             self.store,
             owner_id,
             job.get("account_id"),
@@ -1991,9 +2018,12 @@ class Scheduler(SharedScheduler):
             patch["ccu_after_at"] = after["at"]
         measured = ccu.reconcile(before, patch.get("ccu_after"))
         if measured is not None:
-            patch["actual_units"] = measured
+            if not contended:
+                patch["actual_units"] = measured
             patch["ccu_attribution"] = "contended" if contended else "exclusive"
             patch["ccu_source"] = "google_balance"
+        elif after and before is not None:
+            patch["ccu_source"] = "balance_increased"
         elif before is None:
             patch["ccu_source"] = "baseline_missing"
         else:

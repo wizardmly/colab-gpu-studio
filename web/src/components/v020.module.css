@@ -237,8 +237,11 @@
 .toggleRow input:checked::before { transform: translateX(16px); background: var(--good); }
 .toggleRow input:disabled { opacity: .5; cursor: default; }
 .toggleRow small { display: block; color: var(--v-muted); }
-.budgetForm { display: flex; gap: 8px; align-items: end; }
-.budgetForm label { flex: 1; min-width: 0; }
+.budgetForm, .balance { display: flex; flex-wrap: wrap; gap: 8px; align-items: start; }
+.balance { align-items: center; padding-block: 6px; }
+.budgetForm > div { flex: 1 1 145px; min-width: 0; }
+.budgetForm button { align-self: end; }
+.budgetForm select, .budgetForm input { width: 100%; }
 .guide {
   display: flex;
   flex-wrap: wrap;

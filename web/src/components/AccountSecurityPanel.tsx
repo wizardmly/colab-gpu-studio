@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Eye, EyeOff, KeyRound, ShieldCheck, LogOut } from 'lucide-react';
+import { BudgetSummary } from './CuBudget';
 import { Quota } from './Meter';
 import { apiMessage, type GpuUsage, changeOwnPassword, type UserProfile } from '../lib/gpu-api';
 import { Card } from './ui';
@@ -71,16 +72,17 @@ export function AccountSecurityPanel({
           <dt>用户名</dt><dd>{currentUser?.username || '—'}</dd>
           <dt>显示名称</dt><dd>{currentUser?.display_name || currentUser?.username || '—'}</dd>
           <dt>真实 GPU 权限</dt><dd>{limits?.allow_real_gpu === false ? '已关闭（仅离线模拟）' : '已开放'}</dd>
-          <dt>日 / 月算力配额</dt>
+          <dt>个人有效配额</dt>
           <dd className={styles.stack}>
-            <Quota label="今日已用（预估）" used={usage?.daily_estimated_units} limit={usage?.daily_limit ?? limits?.daily_units} />
-            <Quota label="本月已用（预估）" used={usage?.monthly_estimated_units} limit={usage?.monthly_limit ?? limits?.monthly_units} />
+            <Quota label="近 24 小时预估" used={usage?.daily_estimated_units} limit={usage ? usage.daily_limit : limits?.daily_units} />
+            <Quota label="近 31 天预估" used={usage?.monthly_estimated_units} limit={usage ? usage.monthly_limit : limits?.monthly_units} />
           </dd>
           <dt>单任务上限</dt>
           <dd>{limits?.max_job_units ?? '—'} CU · 最长 {limits?.max_runtime_minutes ?? '—'} 分钟</dd>
           <dt>并发实例上限</dt>
           <dd>{limits?.max_concurrent_instances ? `${limits.max_concurrent_instances} 台` : '按可用账号池自动分配'}</dd>
         </dl>
+        {currentUser?.role === 'admin' && currentUser.id === 'owner' && <BudgetSummary usage={usage} />}
         <p className="muted small">
           您的项目、素材、作品、任务与 GPU 运行实例均与其他用户完全隔离；模型与已发布工作流由管理员统一维护并共享使用。
         </p>

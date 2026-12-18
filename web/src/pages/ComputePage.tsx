@@ -5,6 +5,7 @@ import { ComputeSpecs } from '../components/ComputeSpecs';
 import type { SharedResources } from '../components/SharedInstanceModal';
 import { InstanceCenter } from '../components/InstanceCenter';
 import type { GpuInstance } from '../components/AccountDirectory';
+import { BudgetSummary } from '../components/CuBudget';
 import { Meter, Quota } from '../components/Meter';
 import { jobStateLabel } from '../lib/job-stage-rows';
 import { Card } from '../components/ui';
@@ -36,11 +37,11 @@ export interface ComputeResourcesProps extends SharedResources {
   error?: string;
 }
 
-export function ComputeUsageSection({ settings, usage, isAdmin = false }: Pick<ComputeResourcesProps, 'settings' | 'usage' | 'isAdmin'>) {
+export function ComputeUsageSection({ settings, usage, isAdmin = false, onReload }: Pick<ComputeResourcesProps, 'settings' | 'usage' | 'isAdmin'> & { onReload?: () => Promise<void> }) {
   const [open, setOpen] = useState<string>('');
   const realEnabled = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const activeCount = Number(usage?.active_runtimes ?? 0);
-  const limit = usage?.daily_limit ?? (isAdmin ? Number(settings?.budget?.daily_units) || null : null);
+  const limit = usage?.daily_limit;
   const recon = usage?.reconciliation;
   const unresolved = (usage?.ccu?.anomalies || []).filter((item) => !item.resolved_at);
 
@@ -49,18 +50,20 @@ export function ComputeUsageSection({ settings, usage, isAdmin = false }: Pick<C
       <Card icon={<HardDrive size={17} strokeWidth={1.6} aria-hidden />} title={isAdmin ? 'CU 用量' : '我的日/月配额'}
         aside={<span className="pill">在线机器 {activeCount}</span>}>
         <div className={styles.quotaGrid}>
-          <Quota label="今日预估" used={usage?.daily_estimated_units} limit={limit} />
-          {!isAdmin && <Quota label="本月预估" used={usage?.monthly_estimated_units} limit={usage?.monthly_limit} />}
+          <Quota label="个人近 24 小时预估" used={usage?.daily_estimated_units} limit={limit} />
+          <Quota label="个人近 31 天预估" used={usage?.monthly_estimated_units} limit={usage?.monthly_limit} />
         </div>
+        <small className="muted">个人有效配额受全局上限约束。单任务上限 {usage?.max_job_units ?? '—'} CU。</small>
+        {isAdmin && <BudgetSummary usage={usage} onReload={onReload} edit />}
       </Card>
 
-      {isAdmin && <Card icon={<HardDrive size={17} strokeWidth={1.6} aria-hidden />} title="扣费对账（Google 实测）">
+      {isAdmin && <Card icon={<HardDrive size={17} strokeWidth={1.6} aria-hidden />} title="我的任务对账（Google 余额差）">
         {recon?.measured_jobs ? <div className={styles.grid2}>
-          <div className={styles.statBox}><small className="muted">实测扣费</small><strong>{cuNumber(recon?.measured_actual_units)}<em> CU</em></strong><small className="muted">任务前后余额差</small></div>
+          <div className={styles.statBox}><small className="muted">独占实测</small><strong>{cuNumber(recon?.measured_actual_units)}<em> CU</em></strong><small className="muted">任务前后余额差</small></div>
           <div className={styles.statBox}><small className="muted">同期估算</small><strong>{cuNumber(recon?.measured_estimated_units)}<em> CU</em></strong><small className="muted">按费率估算</small></div>
           <div className={styles.statBox}><small className="muted">差额</small><strong>{cuNumber(recon?.variance_units)}<em> CU</em></strong><small className="muted">实测 − 估算</small></div>
           <div className={styles.statBox}><small className="muted">可对账任务</small><strong>{shown(recon?.measured_jobs)}<em> / {shown((recon?.measured_jobs || 0) + (recon?.unmeasured_jobs || 0))}</em></strong></div>
-        </div> : <p className="muted small">暂无可对账任务，采集到任务前后的余额后会显示实测扣费。</p>}
+        </div> : <p className="muted small">暂无可对账任务，采集到任务前后的余额后会显示独占实测。</p>}
         {unresolved.length > 0 && (
           <p className="small" style={{ color: 'var(--danger)' }}>
             检测到空转机器：{unresolved.map((item) => `${item.alias || item.account_id}（${shown(item.assignments)} 台 / 无在跑任务）`).join('；')}
@@ -69,10 +72,13 @@ export function ComputeUsageSection({ settings, usage, isAdmin = false }: Pick<C
         {(recon?.recent || []).slice(0, 4).map((row) => (
           <div key={String(row.job_id)} className="muted small">
             {String(row.job_id || '').slice(0, 8)} · {jobStateLabel(row.state)}
-            {row.actual_units != null && ` · 实测 ${cuNumber(row.actual_units)} CU`}
+            {row.ccu_attribution !== 'contended' && row.actual_units != null && ` · 实测 ${cuNumber(row.actual_units)} CU`}
             {row.estimated_units != null && ` · 估算 ${cuNumber(row.estimated_units)} CU`}
-            {row.ccu_attribution === 'contended' ? ' · 与其它任务重叠，仅供参考' : ''}
-            {row.actual_units === null || row.actual_units === undefined ? ' · 未采到余额' : ''}
+            {row.ccu_attribution === 'contended' ? ' · 存在重叠，不计入实测' : ''}
+            {row.actual_units == null && row.ccu_attribution !== 'contended' && (row.pending ? ' · 等待任务结束'
+              : row.ccu_source === 'baseline_missing' ? ' · 缺少起始样本'
+              : row.ccu_source === 'after_missing' ? ' · 结束采样失败'
+              : row.ccu_source === 'balance_increased' ? ' · 余额增加，无法归因' : ' · 无可用实测样本')}
           </div>
         ))}
       </Card>}

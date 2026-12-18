@@ -20,7 +20,7 @@ export function SettingsPanel({
   projectId = '', projectTitle = '', initialSection, onSectionChange, initialView = 'main',
   oauthJustConnected = false, hasUsableColab = false,
   currentUser = null, onUserUpdated,
-  onManageFiles, onSaved, onGoCreate, onCreateWorkflow, onCheckGpu, onStopCompute, onContinueInstance, onOpenWorkbench, onRefreshInstances,
+  onManageFiles, onSaved, onReload, onGoCreate, onCreateWorkflow, onCheckGpu, onStopCompute, onContinueInstance, onOpenWorkbench, onRefreshInstances,
   onImport, onValidate, onPublish, onRollback, onDeactivate, onActivated, onOpenJob, onUseProject, onLogout,
 }: {
   settings: GpuSettings | null;
@@ -53,6 +53,7 @@ export function SettingsPanel({
   onCreateWorkflow?: (workflow: GpuWorkflow) => void;
   onGoCreate?: () => void;
   onManageFiles?: () => void;
+  onReload?: () => Promise<void>;
   onSaved?: (message: string) => void;
   onCheckGpu?: () => void;
   onStopCompute?: () => void;
@@ -256,7 +257,7 @@ export function SettingsPanel({
               <AccountDirectory
                 key={oauthConfigRevision}
                 showGuide={needsAccountSetup}
-                onSaved={onSaved}
+                onSaved={onSaved} usage={usage} onReload={onReload}
                 accounts={accounts}
                 onAccountsChange={onAccountsChange}
                 onSetupRequested={settings?.offline_mode ? undefined : () => {
@@ -323,7 +324,7 @@ export function SettingsPanel({
         )}
 
         {section === 'usage' && (
-          <ComputeUsageSection isAdmin={isAdmin} settings={settings} usage={usage} />
+          <ComputeUsageSection onReload={onReload} isAdmin={isAdmin} settings={settings} usage={usage} />
         )}
 
         {section === 'resources' && (

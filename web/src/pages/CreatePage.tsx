@@ -758,7 +758,7 @@ export function CreatePanel({
       )}
       {accountNotice && summary.needsAllocationAccount && (
         <div className={styles.warmBanner} data-tone="attention">
-          <span>Google 账号「{summary.needsAllocationAccount.alias}」已连接，开启算力分配即可开始 Colab 创作。</span>
+          <span>Google 账号「{summary.needsAllocationAccount.alias}」已连接，请检查算力分配和账号预算。</span>
           {onQuickEnableAccount && (
             <button type="button" className="button secondary small" onClick={() => onQuickEnableAccount(summary.needsAllocationAccount!)}>
               立即启用账号

@@ -237,6 +237,23 @@ def test_t10_limits(rig, busy, reason):
     assert rig.inst()["state"] == "deleted"
 
 
+@pytest.mark.parametrize("uid, limit", [("owner", 1.65), ("a", 1.65), ("a", 0.8)])
+def test_shared_reuse_personal_quota(rig, uid, limit):
+    from app.gpu.budgets import save_global
+
+    rig.store.create("users", "owner", dict(enabled=True), record_id="owner")
+    rig.store.update("users", uid, {"compute_policy": {"daily_units": limit, "allow_real_gpu": True}})
+    save_global(rig.store, {"daily": 1.65, "monthly": "unlimited"})
+    rig.create(provider="colab", keepalive_mode="unlimited")
+    assert rig.inst()["retention_reserved"] == pytest.approx(1.64)
+    jid = rig.job(uid, lock=True)
+    if limit < 0.82:
+        assert "用户每日" in rig.run(jid, "failed")["error_message"]
+    else:
+        rig.run(jid, "running")
+        assert rig.inst()["budget_reserved"] == pytest.approx(0.82)
+
+
 def test_t11_dual_ledger_and_quota(rig):
     rig.create(provider="colab", keepalive_mode="unlimited")
     rig.now += 600

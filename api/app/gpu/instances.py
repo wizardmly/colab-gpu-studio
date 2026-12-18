@@ -237,9 +237,6 @@ class InstanceService:
     def _user_policy(self, session, owner_id):
         from app.users import SUPER_ADMIN_ID, normalize_compute_policy
 
-        from .budgets import global_limits, user_limit
-
-        cfg_daily, cfg_monthly = global_limits(session, self._cfg("daily_units"), self._cfg("monthly_units"))
         cfg_max_job = self._cfg("max_job_units")
         cfg_max_rt = self._cfg("max_runtime_minutes", 30)
         row = self._user_row(session, owner_id)
@@ -251,16 +248,14 @@ class InstanceService:
                 "allow_real_gpu": True,
                 "account_access": "all" if is_super else "assigned",
                 "allowed_account_ids": [],
-                "daily_units": cfg_daily,
-                "monthly_units": cfg_monthly,
+                "daily_units": None,
+                "monthly_units": None,
                 "max_job_units": cfg_max_job,
                 "max_runtime_minutes": cfg_max_rt,
                 "max_concurrent_instances": None,
             }
         is_super = row.get("id") == SUPER_ADMIN_ID
         policy = normalize_compute_policy(row.get("compute_policy"), is_super_admin=is_super)
-        daily = user_limit(policy["daily_units"], cfg_daily)
-        monthly = user_limit(policy["monthly_units"], cfg_monthly)
         max_job = cfg_max_job if policy["max_job_units"] is None else (
             float(policy["max_job_units"]) if cfg_max_job is None else min(float(policy["max_job_units"]), float(cfg_max_job))
         )
@@ -271,8 +266,9 @@ class InstanceService:
             "allow_real_gpu": bool(policy["allow_real_gpu"] and row.get("enabled") is not False),
             "account_access": policy["account_access"],
             "allowed_account_ids": list(policy["allowed_account_ids"]),
-            "daily_units": daily,
-            "monthly_units": monthly,
+            # _check_budget enforces global limits separately, across all users.
+            "daily_units": policy["daily_units"],
+            "monthly_units": policy["monthly_units"],
             "max_job_units": max_job,
             "max_runtime_minutes": max_rt,
             "max_concurrent_instances": policy["max_concurrent_instances"],
@@ -450,7 +446,8 @@ class InstanceService:
             monthly += reserved
         return daily, monthly
 
-    def _check_budget(self, session, account, additional_units, *, job_owner_id=None, reserved_slice=0, global_slice=None):
+    def _check_budget(self, session, account, additional_units, *, job_owner_id=None, reserved_slice=0,
+                      global_slice=None, reservation_owner_id=None):
         account_daily, account_monthly = self._account_budget_limits(account)
         # A shared job consumes time already reserved for this machine.
         incremental = max(0, additional_units-reserved_slice)
@@ -473,13 +470,15 @@ class InstanceService:
         # User-level quota applies independently to each registered user.
         if job_owner_id:
             user_policy = self._user_policy(session, job_owner_id)
-            if user_policy.get("is_registered"):
+            if user_policy.get("daily_units") is not None or user_policy.get("monthly_units") is not None:
                 user_daily_used, user_monthly_used = self._budget_totals(session, job_owner_id)
+                # Only the machine owner already carries the keepalive reservation.
+                user_increment = incremental if reservation_owner_id == job_owner_id else additional_units
                 user_daily_cap = user_policy.get("daily_units")
                 user_monthly_cap = user_policy.get("monthly_units")
-                if user_daily_cap is not None and user_daily_used + additional_units > float(user_daily_cap):
+                if user_daily_cap is not None and user_daily_used + user_increment > float(user_daily_cap):
                     raise BudgetError("用户每日算力配额已满")
-                if user_monthly_cap is not None and user_monthly_used + additional_units > float(user_monthly_cap):
+                if user_monthly_cap is not None and user_monthly_used + user_increment > float(user_monthly_cap):
                     raise BudgetError("用户每月算力配额已满")
 
         global_daily_used, global_monthly_used = self._budget_totals(session, None)
@@ -489,6 +488,19 @@ class InstanceService:
             raise BudgetError("全局日预算不足（近 24 小时，含预留） · GPU global budget exceeded")
         if global_monthly is not None and global_monthly_used + incremental > global_monthly:
             raise BudgetError("全局月预算不足（近 31 天，含预留）")
+
+    def recheck_create_budget(self, job):
+        """Called under the scheduler's admission lock before the first create intent."""
+        with self._tx() as session:
+            instance = self._instance_for_job(session, job)
+            if (instance is None or instance.state != "allocating" or instance.current_job_id != job["id"]
+                    or instance.data.get("lease_id") != job["lease_id"]):
+                raise InstanceConflict("实例预留已变更")
+            account = self._account_row(session, instance.data["account_id"], job["owner_id"])
+            if account is None:
+                raise BudgetError("GPU account is not configured")
+            # All three totals already include this live instance's reservation.
+            self._check_budget(session, account, 0, job_owner_id=job["owner_id"])
 
     def _reserve_budget(self, session, job, account, provider):
         units = self._estimate_units(job, provider, session=session)
@@ -991,7 +1003,8 @@ class InstanceService:
         rate = self._shared_rate(data["provider"], actual_spec(data))
         units = self._estimate_units(dict(job, budget_units=minutes*rate), data["provider"], session=session)
         if data["provider"] != "mock":
-            self._check_budget(session, account, units, job_owner_id=owner, reserved_slice=data["retention_reserved"])
+            self._check_budget(session, account, units, job_owner_id=owner,
+                               reserved_slice=data["retention_reserved"], reservation_owner_id=instance.owner_id)
         data.update(current_job_id=job["id"], active_job_owner_id=owner, job_started_at=now,
                     last_seen_at=now, selection_reason="shared_reuse", budget_reserved=units)
         self._set(instance, data, state="busy", session=session)

@@ -11,6 +11,7 @@ import os
 import time
 import uuid
 from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -28,7 +29,7 @@ from .compute import (
 )
 from .google import GoogleError
 from .inline_outputs import MAX_INLINE_OUTPUT_BYTES, inline_content
-from .instances import InstanceConflict, InstanceServiceError, RetainedLeasePending
+from .instances import BudgetError, InstanceConflict, InstanceServiceError, RetainedLeasePending
 from .mcp import (
     MCPError,
     MCPGPUExecutor,
@@ -1409,12 +1410,14 @@ class Scheduler(SharedScheduler):
                 and job.get("ccu_baseline_lease") != lease.get("id")):
             from . import ccu
 
+            # A sibling already active now can finish before our closing sample.
+            overlap = ccu.active_lease_count(self.store, job["owner_id"], aid, exclude_lease_id=lease["id"]) > 0
             baseline = ccu.maybe_sample_balance(self.store, job["owner_id"], aid) or {}
             job = self._update("jobs", job["id"], {
                 "ccu_baseline_lease": lease["id"],
                 "ccu_before": baseline.get("balance"),
                 "ccu_before_at": baseline.get("at"),
-                "ccu_overlap": bool(baseline.get("assignments", 0) or 0) and not lease.get("handle"),
+                "ccu_overlap": overlap or (bool(baseline.get("assignments")) and not lease.get("handle")),
             }, job["owner_id"])
         if lease.get("handle"):
             patch: dict[str, Any] = {
@@ -1461,18 +1464,30 @@ class Scheduler(SharedScheduler):
         attempts = int(lease.get("create_attempts") or 0)
         if attempts > self.config.create_retries:
             return self._begin_failure(job, "gpu_create_failed", "GPU runtime allocation failed")
-        attempts += 1
-        lease = self._update(
-            "leases",
-            lease["id"],
-            {
+        # Serialize the first create intent with account/global budget edits.
+        # A previous attempt may already own a remote VM and must keep its recovery path.
+        first_create = attempts == 0 and self._provider_name(job) == "colab" and not job.get("shared_instance")
+        with self.db_store.admission_lock() if first_create else nullcontext(True) as acquired:
+            if not acquired:
+                return job
+            if first_create:
+                try:
+                    if self._is_v020_job(job) and job.get("instance_id"):
+                        self._instance_call("recheck_create_budget", job)
+                    reason = self.period_budget_error(job["owner_id"], float(job.get("budget_reserved") or 0), job["id"])
+                    if reason:
+                        raise BudgetError(reason)
+                except BudgetError as exc:
+                    return self._begin_failure(job, "gpu_budget_exceeded", str(exc))
+                except InstanceConflict as exc:
+                    return self._begin_failure(job, "gpu_instance_conflict", str(exc))
+            attempts += 1
+            lease = self._update("leases", lease["id"], {
                 "create_attempts": attempts,
                 "create_started": self.clock(),
                 "selected_spec": spec,
                 "last_seen": self.clock(),
-            },
-            job.get("owner_id"),
-        )
+            }, job.get("owner_id"))
         try:
             handle = provider.create(spec, lease["request_id"], job["id"], lease["runtime_id"])
             if not isinstance(handle, dict) or not handle.get("runtime_name"):
@@ -2586,7 +2601,8 @@ class Scheduler(SharedScheduler):
             if live is None:
                 return self._get("jobs", job["id"], job.get("owner_id")) or job
             job = live
-            self._record_usage(job, lease, self.clock())
+            if lease.get("handle") or int(lease.get("create_attempts") or 0):
+                self._record_usage(job, lease, self.clock())
             return self._finish_cleanup(
                 job, final_state, "GPU cleanup completed", _cleanup_attempt_id=attempt_id
             )

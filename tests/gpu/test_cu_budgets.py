@@ -10,7 +10,7 @@ from app.db import Store
 from app.gpu import budgets, ccu
 from app.gpu.accounts import AccountService
 from app.gpu.colab import GoogleColabProvider
-from app.gpu.compute import GpuConfig
+from app.gpu.compute import GpuConfig, MockColabProvider
 from app.gpu.instances import BudgetError
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
@@ -18,6 +18,132 @@ from app.gpu.scheduler import Scheduler
 ADMIN = {"id": "owner", "role": "admin"}
 MEMBER = {"id": "member", "role": "user"}
 FREE = {"daily": "unlimited", "monthly": "unlimited"}
+
+
+@pytest.fixture
+def lanes(tmp_path, monkeypatch):
+    url = "sqlite:///" + str(tmp_path / "lanes.db")
+    api = Store(url)
+    now = [time.time()]
+    spec = dict(variant="VARIANT_GPU", accelerator="L4", shape="SHAPE_STANDARD")
+    provider = MockColabProvider()
+    provider.list_specs = lambda: [{"key": spec, "eligible": True}]
+    monkeypatch.setattr(ccu, "maybe_sample_balance", lambda *_: None)
+
+    def reserve(key, aid):
+        scheduler = Scheduler(
+            Store(url), config=GpuConfig(real_enabled=True, unit_rate=0.05),
+            provider_factory=lambda _: provider, clock=lambda: now[0],
+        )
+        repo = scheduler.store
+        if not repo.get("accounts", aid, "owner"):
+            repo.create("accounts", "owner", dict(account_id=aid, provider="colab", connected=True,
+                                                  enabled=True, budget=FREE), record_id=aid)
+        job, _ = repo.create_job(
+            "owner", dict(project_id="p", execution_policy=dict(provider="colab", queue_mode="new_instance")),
+            key, admitted=dict(account_id=aid, requested_account_id=aid, budget_units=0.5,
+                               snapshot=dict(manifest=dict(compute_spec=spec))),
+        )
+        for _ in range(4):
+            if job["state"] == "allocating":
+                break
+            job = scheduler._advance(job)
+        assert job["state"] == "allocating", job.get("error_message")
+        assert repo.get("instances", job["instance_id"])["budget_reserved"] == 0.5
+        return scheduler, job
+
+    return api, provider, now, reserve
+
+
+@pytest.mark.parametrize("scope", ["account", "global", "exact"])
+def test_first_create_rechecks_committed_limits(lanes, scope):
+    api, provider, now, reserve = lanes
+    scheduler, job = reserve("a", "one")
+    repo = scheduler.store
+    assert provider.create_calls == 0
+    cap = 0.5 if scope == "exact" else 0
+    if scope != "global":
+        AccountService(Repository(api), "owner").update("one", {"budget": dict(FREE, monthly=cap)})
+    if scope != "account":
+        budgets.save_global(api, dict(FREE, daily=cap))
+    scheduler.tick()
+    current = repo.get("jobs", job["id"])
+    if scope == "exact":
+        assert provider.create_calls == 1 and current["state"] == "preparing"
+        return
+    assert provider.create_calls == 0, current["state"]
+    assert current["error_code"] == "gpu_budget_exceeded"
+    now[0] += 60
+    scheduler.tick()
+    assert repo.get("jobs", job["id"])["state"] == "failed"
+    assert repo.get("instances", job["instance_id"])["state"] == "deleted"
+    assert repo.get("leases", current["lease_id"])["create_attempts"] == 0
+    assert provider.delete_calls == 0
+    assert not repo.list("usage") and not repo.list("instance_usage_segments")
+
+
+def test_existing_handle_is_recovered_after_budget_cut(lanes):
+    api, provider, _, reserve = lanes
+    scheduler, job = reserve("a", "one")
+    assert scheduler._advance(job)["state"] == "preparing"
+    # A worker can stop between persisting the handle and advancing the job.
+    scheduler.store.update("jobs", job["id"], {"state": "allocating"}, "owner")
+    budgets.save_global(api, dict(FREE, daily=0))
+    scheduler.tick()
+    assert scheduler.store.get("jobs", job["id"])["state"] == "preparing"
+    assert provider.create_calls == 1 and provider.delete_calls == 0
+
+
+@pytest.mark.parametrize("period, label", [("daily", "日"), ("monthly", "月")])
+@pytest.mark.parametrize("personal", [False, True])
+@pytest.mark.parametrize("operation", ["retain", "allocate"])
+def test_instance_limits_report_the_rejecting_scope(tmp_path, period, label, personal, operation):
+    api = Store("sqlite:///" + str(tmp_path / "scope.db"))
+    scheduler = Scheduler(api, config=GpuConfig(unit_rate=1))
+    service = scheduler.instance_service
+    api.create("users", "owner", dict(enabled=True), record_id="owner")
+    for aid in ("one", "two"):
+        scheduler.store.create("accounts", "owner", dict(account_id=aid, provider="colab",
+                                                         connected=True, enabled=True, budget=FREE), record_id=aid)
+    job = dict(id="j1", owner_id="owner", provider="colab", requested_account_id="one", budget_units=1)
+    instance = service.allocate(job)
+    expected = ("用户每" if personal else "全局") + label
+
+    cap = 2 if operation == "retain" else 4
+    budgets.save_global(api, FREE if personal else {**FREE, period: cap})
+    if personal:
+        api.update("users", "owner", {"compute_policy": {period + "_units": cap}})
+    if operation == "retain":
+        with pytest.raises(BudgetError, match=expected):
+            service.retention("owner", instance["id"], "retain", 3, "denied")
+        return
+    service.retention("owner", instance["id"], "retain", 3, "allowed")
+    second = dict(job, id="j2", requested_account_id="two")
+    assert scheduler._reserve_budget(second, None)[0]
+    with pytest.raises(BudgetError, match=expected):
+        service.allocate(second)
+
+
+@pytest.mark.parametrize("second", ["one", "two"])
+def test_staggered_balance_samples_without_assignments(lanes, monkeypatch, second):
+    _, _, now, reserve = lanes
+    balances = iter([10, 9, 8, 7])
+    monkeypatch.setattr(ccu, "maybe_sample_balance", lambda *_: dict(balance=next(balances), at=now[0]))
+    active = []
+    for key, aid in [("a", "one"), ("b", second)]:
+        scheduler, job = reserve(key, aid)
+        job = scheduler._advance(job)
+        assert job["state"] == "preparing", job.get("error_message")
+        active.append((scheduler, job))
+        now[0] += 10
+    for scheduler, job in active:
+        failed = scheduler._advance(scheduler._begin_failure(job, "test", "stop"))
+        assert failed["state"] == "failed"
+        now[0] += 10
+    rows = scheduler.store.list("usage")
+    assert len(rows) == 2
+    assert {row["ccu_attribution"] for row in rows} == ({"contended"} if second == "one" else {"exclusive"})
+    assert {row["units_actual"] for row in rows} == ({None} if second == "one" else {2})
 
 
 @pytest.mark.parametrize("cli", [False, True])

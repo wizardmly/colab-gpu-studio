@@ -138,7 +138,13 @@ def _repo(request: Request):
 def _domain_error(exc):
     if isinstance(exc, InstanceConflict):
         if str(exc).startswith(("SHARED_INSTANCE_", "USE_SHARED_")):
-            return APIError(str(exc), str(exc), 409)
+            messages = {
+                "SHARED_INSTANCE_LIMIT_REACHED": "已达到共享机器或并发实例上限，请先释放空闲机器。",
+                "SHARED_INSTANCE_DRAINING": "共享机正在排空，暂时不能修改或接收新任务。",
+                "SHARED_INSTANCE_BUSY_CONFIRM_REQUIRED": "共享机仍有任务运行，请明确确认是否中断任务。",
+                "USE_SHARED_KEEPALIVE_API": "请通过共享机保活设置调整时长。",
+            }
+            return APIError(str(exc), messages.get(str(exc), "共享机状态已变化，请刷新后重试。"), 409)
         if "idempotency key" in str(exc):
             return APIError("IDEMPOTENCY_CONFLICT", "幂等键与已有请求冲突", 409)
         return APIError("INSTANCE_CONFLICT", str(exc), 409, True)
@@ -153,19 +159,20 @@ def _domain_error(exc):
     return None
 
 
-def _instance(service, instance_id: str, owner: str, *, manage=True):
+def _instance(service, instance_id: str, user, *, manage=True):
+    owner = user["id"]
     try:
         row = service.get(owner, instance_id)
         if not row and owner != "owner":
             candidate = service.get("owner", instance_id)
             if candidate and candidate.get("is_shared") and evaluate_shared_access(service.repo, owner, candidate).can_use:
-                if manage:
-                    raise APIError("FORBIDDEN", "共享机器仅管理员可管理", 403)
                 row = candidate
     except (InstanceServiceError, KeyError) as exc:
         raise _domain_error(exc) from exc
     if not row:
         raise APIError("NOT_FOUND", "实例不存在或不属于当前用户", 404)
+    if manage and row.get("is_shared"):
+        super_admin(user)
     return row
 
 
@@ -200,8 +207,10 @@ def _public_job_item(job: dict):
 def _manage(request, user, body, method, instance_id=None, status=202):
     service = _service(request)
     if instance_id:
-        _instance(service, instance_id, user["id"])
-    super_admin(user)
+        if not _instance(service, instance_id, user).get("is_shared"):
+            raise APIError("NOT_FOUND", "共享机不存在", 404)
+    else:
+        super_admin(user)
     header = request.headers.get("Idempotency-Key")
     key = header or body.key
     if header and body.key and header != body.key:
@@ -296,7 +305,7 @@ def instances(
 @router.get("/instances/{instance_id}")
 def instance_detail(instance_id: str, request: Request, user=Depends(current_user)):
     service = _service(request)
-    row = _instance(service, instance_id, user["id"], manage=False)
+    row = _instance(service, instance_id, user, manage=False)
     jobs, events = _related(request, instance_id, user["id"])
     item = _public(service, row, user)
     item["jobs"] = [_public_job_item(job) for job in jobs]
@@ -307,7 +316,7 @@ def instance_detail(instance_id: str, request: Request, user=Depends(current_use
 @router.get("/instances/{instance_id}/jobs")
 def instance_jobs(instance_id: str, request: Request, user=Depends(current_user)):
     service = _service(request)
-    _instance(service, instance_id, user["id"], manage=False)
+    _instance(service, instance_id, user, manage=False)
     jobs, _ = _related(request, instance_id, user["id"])
     return ok([_public_job_item(job) for job in jobs], request)
 
@@ -315,8 +324,7 @@ def instance_jobs(instance_id: str, request: Request, user=Depends(current_user)
 @router.get("/instances/{instance_id}/events")
 def instance_events(instance_id: str, request: Request, user=Depends(current_user)):
     service = _service(request)
-    if _instance(service, instance_id, user["id"]).get("is_shared"):
-        super_admin(user)
+    _instance(service, instance_id, user)
     _, events = _related(request, instance_id, user["id"])
     return ok([_safe_public(event) for event in events], request)
 
@@ -324,9 +332,8 @@ def instance_events(instance_id: str, request: Request, user=Depends(current_use
 @router.patch("/instances/{instance_id}/retention", status_code=202)
 def retention(instance_id: str, body: RetentionInput, request: Request, user=Depends(current_user)):
     service = _service(request)
-    row = _instance(service, instance_id, user["id"])
+    row = _instance(service, instance_id, user)
     if row.get("is_shared"):
-        super_admin(user)
         raise APIError("USE_SHARED_KEEPALIVE_API", "共享机请使用保活接口", 409)
     if row.get("state") in {"deleted", "unknown", "cleanup_pending", "quarantined"}:
         raise APIError("INSTANCE_READ_ONLY", "实例已失效，不能修改保留策略", 409)
@@ -347,9 +354,7 @@ def retention(instance_id: str, body: RetentionInput, request: Request, user=Dep
 @router.post("/instances/{instance_id}/stop", status_code=202)
 def stop_instance(instance_id: str, body: StopInput, request: Request, user=Depends(current_user)):
     service = _service(request)
-    row = _instance(service, instance_id, user["id"])
-    if row.get("is_shared"):
-        super_admin(user)
+    row = _instance(service, instance_id, user)
     if body.confirmed is not True:
         raise APIError("CONFIRMATION_REQUIRED", "停止实例必须明确 confirmed=true", 422)
     key = body.key or request.headers.get("Idempotency-Key")
@@ -372,18 +377,14 @@ def _workbench(request: Request):
 @router.get("/instances/{instance_id}/workbench")
 def workbench_info(instance_id: str, request: Request, user=Depends(current_user)):
     service = _service(request)
-    row = _instance(service, instance_id, user["id"])
-    if row.get("is_shared"):
-        super_admin(user)
+    row = _instance(service, instance_id, user)
     return ok(_workbench(request).describe(user["id"], row), request)
 
 
 @router.post("/instances/{instance_id}/workbench/actions")
 def workbench_action(instance_id: str, body: WorkbenchActionInput, request: Request, user=Depends(current_user)):
     service = _service(request)
-    row = _instance(service, instance_id, user["id"])
-    if row.get("is_shared"):
-        super_admin(user)
+    row = _instance(service, instance_id, user)
     payload = body.model_dump(exclude={"action", "key"})
     key = request.headers.get("Idempotency-Key") or body.key
     if body.key and request.headers.get("Idempotency-Key") and body.key != request.headers["Idempotency-Key"]:

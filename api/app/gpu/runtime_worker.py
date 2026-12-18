@@ -2430,6 +2430,7 @@ def _stop_prestarted(prestarted: dict[str, Any] | None) -> None:
 
 def _restore_comfy(
     root: Path, payload: dict, manifest: dict, commit: str, nodes: list[dict], timeout: float, stages: _Stages,
+    *, prestart: bool = True,
 ) -> tuple[dict, list[dict], dict[str, Any] | None]:
     comfy = root / "ComfyUI"
     pool_dir = root.parent / ".model-cache"
@@ -2448,7 +2449,7 @@ def _restore_comfy(
 
     def env_and_prestart() -> dict:
         env = _restore_env(root, commit, timeout, env_cache, build=False, custom_nodes=nodes)
-        if not weights_done.is_set() and (comfy / "main.py").is_file():
+        if prestart and not weights_done.is_set() and (comfy / "main.py").is_file():
             try:
                 (comfy / "models").mkdir(mode=0o700, parents=True, exist_ok=True)
                 extra_flags = _detect_comfy_flags(comfy, gpu_diagnostics)
@@ -2555,19 +2556,22 @@ def _warm_one(root, payload, target, stages):
             needed = max(needed, target.get("estimated_bytes", 0))
         if shutil.disk_usage(root).free-needed < 10*1024**3:
             return "skipped_disk_limit", None
-        env, _, proc = _restore_comfy(root, payload, manifest, commit, nodes, 600, stages)
-        _stop_prestarted(proc)
+        env, _, _ = _restore_comfy(root, payload, manifest, commit, nodes, 600, stages, prestart=False)
         key = env.get("key")
     _wipe_tenant_dirs(root)
     _warm_put(root, fingerprint, env_key=key)
     return "ready", key
 
 
-def _run_warmup(root, payload, stages):
+def _shared_cache_limits(root, payload):
     global MODEL_CACHE_MAX_BYTES, WARM_POOL_MAX_ENTRIES
-    targets = payload["targets"]
     MODEL_CACHE_MAX_BYTES = max(MODEL_CACHE_MAX_BYTES, int(shutil.disk_usage(root).total * 0.72))
-    WARM_POOL_MAX_ENTRIES = max(WARM_POOL_MAX_ENTRIES, len(targets))
+    WARM_POOL_MAX_ENTRIES = max(WARM_POOL_MAX_ENTRIES, len(payload.get("targets", [])),
+                                int(payload.get("shared_warm_slots") or 0))
+
+
+def _run_warmup(root, payload, stages):
+    targets = payload["targets"]
     payload["_gpu_diagnostics"] = _probe_gpu()
     items = [{k: target.get(k) for k in ("workflow_key", "workflow_version", "state")} for target in targets]
     report = dict(items=items, warmed_workflows=[], warmed_env_keys=[], progress=0)
@@ -2843,6 +2847,8 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
     stages = _Stages(root)
     try:
         _status(root, "running")
+        if payload.get("shared_instance") or payload.get("mode") == "warmup":
+            _shared_cache_limits(root, payload)
         if payload.get("mode") == "warmup":
             _run_warmup(root, payload, stages)
             return

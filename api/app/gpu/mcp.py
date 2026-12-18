@@ -827,6 +827,8 @@ class MCPGPUExecutor(_GoogleAdapter):
             "system_smoke": snapshot.get("system_smoke") is True,
             "snapshot": snapshot,
         }
+        if job.get("shared_instance"):
+            payload.update(shared_instance=True, shared_warm_slots=job.get("shared_warm_slots", 0))
         cache = job.get("drive_cache")
         if isinstance(cache, dict):
             payload["drive_cache"] = {

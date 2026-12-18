@@ -21,12 +21,29 @@ def grant(repo, job, eid, files):
     origin = settings.site_url.rstrip("/")
     if not origin.startswith("https://"):
         raise ValueError("共享 LoRA 下载需要 HTTPS SITE_URL")
+    now = time.time()
+    ttl = max(900, min(3600, (job.get("deadline_epoch") or now) - now))
     result, grants = [], {}
     for index, item in enumerate(files):
         token = secrets.token_urlsafe(32)
-        grants[_digest(token)] = dict(index=index, expires=time.time() + 900)
+        grants[_digest(token)] = dict(index=index, expires=now + ttl)
         result.append(dict(item, download_url=f"{origin}/api/gpu/lora-download/{eid}", read_token=token))
-    repo.update("executions", eid, {"lora_grants": grants}, job["owner_id"])
+    # Serialize issue and redemption so a retry cannot resurrect a consumed grant.
+    with repo.store.db_lock(), repo.store.Session.begin() as session:
+        execution = session.scalar(
+            select(GpuExecutionRow)
+            .where(GpuExecutionRow.id == eid, GpuExecutionRow.owner_id == job["owner_id"])
+            .with_for_update()
+        )
+        if (
+            not execution
+            or execution.data.get("job_id") != job["id"]
+            or execution.state not in {"starting", "running"}
+        ):
+            raise ValueError("无效的 LoRA 任务绑定")
+        prior = {k: v for k, v in execution.data.get("lora_grants", {}).items() if v["expires"] > now}
+        execution.data = dict(execution.data, lora_grants={**prior, **grants})
+        execution.version += 1
     return result
 
 

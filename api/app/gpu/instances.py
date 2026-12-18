@@ -28,12 +28,15 @@ from .rates import minute_rate
 from .sharing import (
     GPU_CAPABILITY_TABLE,
     actual_spec,
+    ccu_depleted,
     compatible_job,
     evaluate_shared_access,
     healthy_account,
     rank_shared_instances,
     remaining,
     spec_key,
+    warm_catalog,
+    warm_compatible,
 )
 
 
@@ -425,7 +428,7 @@ class InstanceService:
             monthly += reserved
         return daily, monthly
 
-    def _check_budget(self, session, account, additional_units, *, job_owner_id=None, reserved_slice=0):
+    def _check_budget(self, session, account, additional_units, *, job_owner_id=None, reserved_slice=0, global_slice=None):
         account_daily, account_monthly = self._account_budget_limits(account)
         # A shared job consumes time already reserved for this machine.
         incremental = max(0, additional_units-reserved_slice)
@@ -455,6 +458,8 @@ class InstanceService:
                     raise BudgetError("用户每月算力配额已满")
 
         global_daily_used, global_monthly_used = self._budget_totals(session, None)
+        if global_slice is not None:
+            incremental = max(0, additional_units - global_slice)
         if global_daily_used + incremental > global_daily or (global_monthly is not None and global_monthly_used + incremental > global_monthly):
             raise BudgetError("GPU global budget exceeded")
 
@@ -483,7 +488,7 @@ class InstanceService:
         active_account_ids = {
             self._value(self._data(r), "account_id")
             for r in self._rows(session, "instances")
-            if r.state in {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "cleanup_pending", "unknown", "quarantined"}
+            if r.state in self._INSTANCE_STATES - {"deleted"}
         }
         pool = [a for a in accounts if self._account_id(a) not in active_account_ids] or accounts
         model = self._model("allocation_cursors")
@@ -600,6 +605,7 @@ class InstanceService:
         previous = previous or {}
         return dict(mode=mode, requested_workflows=keys, state="pending" if keys else "none",
                     progress=0, items=[], execution_id=None,
+                    cache_slots=max(previous.get("cache_slots", 0), len(set(keys) | set(previous.get("warmed_workflows", [])))),
                     warmed_workflows=previous.get("warmed_workflows", []),
                     warmed_env_keys=previous.get("warmed_env_keys", []))
 
@@ -629,6 +635,24 @@ class InstanceService:
         return [r for r in rows if healthy_account(self._dict(r)) and
                 (r.data.get("provider") == "mock") == (provider == "mock")]
 
+    def _fallback_specs(self, session, provider, warm):
+        catalog = warm_catalog(
+            [self._dict(r) for r in self._rows(session, "workflows", "owner")],
+            [self._dict(r) for r in self._rows(session, "models", "owner")], provider,
+        )
+        targets = [catalog[k] for k in warm["requested_workflows"] if k in catalog]
+        specs = []
+        for card, shape in (("L4", "STANDARD"), ("T4", "HIGHMEM"), ("T4", "STANDARD"),
+                            ("A100", "STANDARD"), ("A100", "HIGHMEM")):
+            spec = dict(variant="VARIANT_GPU", accelerator=card, shape="SHAPE_" + shape)
+            if not targets or all(warm_compatible({"runtime_spec_requested": spec}, *t) for t in targets):
+                specs.append(spec)
+            if card == "T4" and shape == "STANDARD" and len(specs) == 3:
+                break
+        if not specs:
+            raise AllocationError("没有满足预热工作流资源要求的 GPU 规格")
+        return specs
+
     def create_shared(self, owner, key, *, verified_accounts=None, **body):
         if owner != "owner" or not key:
             raise AllocationError("仅管理员可创建共享机，须提供幂等键")
@@ -651,15 +675,18 @@ class InstanceService:
                 raise AllocationError("指定 GPU 需要 requested_spec")
             if requested and spec_key(requested) not in GPU_CAPABILITY_TABLE:
                 raise AllocationError("不支持该 GPU 规格")
-            large = any(k.startswith("minimax-h3") for k in warm["requested_workflows"])
-            choices = ["L4", "A100", "A100:HIGHMEM"] if large else ["L4", "T4:HIGHMEM", "T4"]
-            specs = [requested] if requested else [
-                dict(variant="VARIANT_GPU", accelerator=k.split(":")[0],
-                     shape="SHAPE_HIGHMEM" if ":" in k else "SHAPE_STANDARD") for k in choices]
+            specs = [requested] if requested else self._fallback_specs(session, provider, warm)
             aid = body.get("account_id")
             accounts = self._shared_accounts(session, provider, aid)
             if verified_accounts is not None:
                 accounts = [a for a in accounts if self._account_id(a) in verified_accounts]
+            if provider != "mock":
+                from . import ccu
+
+                balances = ccu.read_state().get("snapshots", {})
+                accounts = [a for a in accounts if not ccu_depleted(
+                    specs[0], balances.get(self._account_id(a)), self._cfg("shared_min_ccu_balance", 0.5)
+                )]
             occupied = {r.account_id for r in live}
             accounts.sort(key=lambda a: self._account_id(a) in occupied)
             reserved = self._shared_rate(provider, specs[0]) * min(60, policy["max_minutes"] or 60)
@@ -717,7 +744,11 @@ class InstanceService:
             else:
                 data["keepalive_policy"] = self._keepalive(body, data["keepalive_policy"])
                 data["hard_deadline_at"] = data["keepalive_policy"]["deadline_at"]
+                previous = data.get("retention_reserved") or 0
                 self._reserve_slice(data)
+                if data["provider"] != "mock" and data["retention_reserved"] > previous:
+                    account = self._account_row(session, data["account_id"], owner)
+                    self._check_budget(session, account, data["retention_reserved"], reserved_slice=previous)
             if data.get("lease_id") and kind != "sharing":
                 lease = self._find(session, "leases", data["lease_id"], owner)
                 self._set(lease, dict(lease.data, **self.lease_policy(data)),
@@ -799,6 +830,8 @@ class InstanceService:
         return safe
 
     def _claim_shared(self, session, instance, job):
+        from . import ccu
+
         data, owner = self._data(instance), job["owner_id"]
         queued = self._find(session, "jobs", job["id"], owner)
         if (not queued or queued.state not in {"queued", "validating", "waiting_for_capacity"}
@@ -827,6 +860,11 @@ class InstanceService:
         account = self._account_row(session, data["account_id"], "owner")
         if not account or not healthy_account(self._dict(account)):
             raise AllocationError("管理员账号已停用")
+        if data["provider"] != "mock" and ccu_depleted(
+            actual_spec(data), ccu.read_state().get("snapshots", {}).get(data["account_id"]),
+            self._cfg("shared_min_ccu_balance", 0.5),
+        ):
+            raise AllocationError("共享机算力不足")
         maximum = policy.get("max_concurrent_instances")
         if maximum and owner != "owner" and data["provider"] != "mock":
             count = sum(r.state != "deleted" and r.data.get("provider") != "mock" and
@@ -857,41 +895,57 @@ class InstanceService:
         boot = cursor.get("boot_started_at")
         if boot is None:
             return
-        rate = self._shared_rate(data["provider"], actual_spec(data))
         if job:
             start = data["job_started_at"]
-            minutes = max(0, now-start)/60
-            owner, kind = job["owner_id"], "shared_job"
             key = f"shared-job:{instance.id}:{job['id']}:{job.get('execution_id') or job.get('attempt_id') or start}"
-        else:
-            start = boot
-            end = data["job_started_at"] if data.get("current_job_id") else now
-            minutes = max(0, (end-boot)/60 - cursor.get("billed_job_minutes", 0))
-            owner, kind = "owner", "shared_overhead"
-            key = f"shared-overhead:{instance.id}"
+            minutes = max(0, now - start) / 60
+            if self._write_shared_segment(session, instance, data, key, start, now, minutes, job):
+                cursor["billed_job_minutes"] = cursor.get("billed_job_minutes", 0) + minutes
+            return
+
+        # Charge only the new idle interval. Split even a missed checkpoint
+        # across successive 24-hour buckets anchored to this VM's boot.
+        end = data["job_started_at"] if data.get("current_job_id") else now
+        billed = cursor.get("billed_overhead_minutes", 0)
+        total = max(billed, (end - boot) / 60 - cursor.get("billed_job_minutes", 0))
+        start = end - (total - billed) * 60
+        while end - start > 1e-6:
+            bucket = max(0, int((start - boot + 1e-6) // 86400))
+            boundary = min(end, boot + (bucket + 1) * 86400)
+            key = f"shared-overhead:{instance.id}:{bucket}"
+            self._write_shared_segment(session, instance, data, key, start, boundary, (boundary - start) / 60)
+            start = boundary
+        cursor.update(billed_overhead_minutes=total, last_checkpoint_at=now)
+
+    def _write_shared_segment(self, session, instance, data, key, start, end, minutes, job=None):
+        owner = job["owner_id"] if job else "owner"
+        kind = "shared_job" if job else "shared_overhead"
+        rate = self._shared_rate(data["provider"], actual_spec(data))
         rid = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+        segment = self._find(session, "instance_usage_segments", rid, owner)
+        if segment:
+            if job:
+                return False
+            start = segment.data["started_at"]
+            minutes += segment.data["minutes"]
         payload = dict(segment_key=key, segment_kind=kind, billing_kind=kind if job else "shared_keepalive_overhead",
                        instance_id=instance.id, account_id=data["account_id"], provider=data["provider"],
                        job_id=(job or {}).get("id"), execution_id=(job or {}).get("execution_id"),
-                       started_at=start, ended_at=now, created_epoch=now, minutes=minutes,
+                       started_at=start, ended_at=end, created_epoch=end if job else start, minutes=minutes,
                        total_duration_minutes=minutes, total_duration_seconds=minutes*60, unit_rate=rate,
                        units=round(minutes*rate, 8), estimated_units=round(minutes*rate, 8), actual_units=None)
         for table in ("instance_usage_segments", "usage"):
-            row = self._find(session, table, rid, owner)
+            row = segment if table == "instance_usage_segments" else self._find(session, table, rid, owner)
+            entry = dict(payload, account_id=None) if table == "usage" and owner != "owner" else payload
             if row:
-                if job:
-                    return
-                self._set(row, payload, session=session)
+                self._set(row, entry, session=session)
             else:
                 row = self._model(table)(id=rid, owner_id=owner, project_id=(job or {}).get("project_id"),
-                                         data=payload, state="closed")
+                                         data=entry, state="closed")
                 if table == "instance_usage_segments":
                     row.instance_id, row.account_id = instance.id, data["account_id"]
                 session.add(row)
-        if job:
-            cursor["billed_job_minutes"] = cursor.get("billed_job_minutes", 0) + minutes
-        else:
-            cursor.update(billed_overhead_minutes=minutes, last_checkpoint_at=now)
+        return True
 
     def _complete_shared(self, session, instance, job, *, clean, remote=False):
         data = self._data(instance)
@@ -901,6 +955,7 @@ class InstanceService:
                 or instance.current_job_id != job["id"] or data.get("active_job_owner_id") != job["owner_id"]):
             raise InstanceConflict("共享租约绑定冲突")
         now = self.clock()
+        self._shared_usage(session, instance, data, now)
         self._shared_usage(session, instance, data, now, job)
         data.update(current_job_id=None, active_job_owner_id=None, last_job_owner_id=job["owner_id"],
                     last_seen_at=now, budget_reserved=0, dirty_state=not clean)
@@ -1004,6 +1059,7 @@ class InstanceService:
                     drive_account_id = account_id
                 data.update(shared_instance=True, shared_instance_owner_id="owner", billing_kind="shared_job",
                             preferred_instance_id=None, drive_account_id=drive_account_id,
+                            shared_warm_slots=instance.data["warmup"].get("cache_slots", 0),
                             max_runtime_minutes=job["max_runtime_minutes"], deadline_epoch=job["deadline_epoch"],
                             unit_rate=job["unit_rate"], budget_units=units, started_epoch=instance.data["job_started_at"],
                             started_at=instance.data["job_started_at"], queue_state=None, queue_message=None)
@@ -1050,10 +1106,14 @@ class InstanceService:
                     return self._dict(r)
             idle_shared = [self._dict(r) for r in shared if r.state in self._IDLE_STATES and
                            (requested_instance or remaining(r.data, self.clock()) >= max(600, (job.get("estimated_minutes") or 10)*60))]
-            for inst in rank_shared_instances(idle_shared, job, self.clock()):
+            candidates = rank_shared_instances(idle_shared, job, self.clock())
+            # Admission may have a fresher balance sample than the periodic monitor.
+            if job.get("preferred_instance_id"):
+                candidates.sort(key=lambda i: i["id"] != job["preferred_instance_id"])
+            for inst in candidates:
                 try:
                     return self._claim_shared(session, self._find(session, "instances", inst["id"], "owner"), job)
-                except AllocationError:
+                except (AllocationError, BudgetError):
                     if requested_instance:
                         raise
             if any(r.id == requested_instance for r in shared):

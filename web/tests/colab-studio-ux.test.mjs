@@ -115,7 +115,7 @@ test('describeColabRuntime surfaces warm, busy, ready, attention, and mock state
   assert.equal(busy.pillLabel, 'A100 运行中');
 
   const allocNeeded = describeColabRuntime({
-    runtime: 'mock',
+    runtime: 'colab',
     settings: realSettings,
     accounts: [unallocatedAccount],
     instances: [],
@@ -125,7 +125,7 @@ test('describeColabRuntime surfaces warm, busy, ready, attention, and mock state
   assert.equal(allocNeeded.needsAllocationAccount?.account_id, 'acct-unallocated');
 
   const driveNeeded = describeColabRuntime({
-    runtime: 'mock',
+    runtime: 'colab',
     settings: realSettings,
     accounts: [noDriveAccount],
     instances: [],

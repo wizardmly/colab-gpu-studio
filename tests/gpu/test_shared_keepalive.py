@@ -61,6 +61,9 @@ class Rig:
             ),
             record_id=self.account,
         )
+        self.credential = self.repo.create(
+            "credentials", "owner", dict(account_id=self.account, purpose="colab", encrypted_refresh_token="test")
+        )
         for uid in ("a", "b", "c"):
             self.store.create(
                 "users",
@@ -318,7 +321,8 @@ def test_t16_emergency_stop(rig):
 def test_t17_replay_and_no_runtimes(rig, h3):
     if h3:
         rig.repo.create(
-            "workflows", "owner", dict(workflow_key="minimax-h3-test", workflow_version=1, state="published")
+            "workflows", "owner", dict(workflow_key="minimax-h3-test", workflow_version=1, state="published",
+                                       model_id="demo-mock", manifest=dict(compute_spec=spec("L4")))
         )
 
     def post(_):

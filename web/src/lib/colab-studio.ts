@@ -105,7 +105,7 @@ export function describeColabRuntime({
   runtimeChoice: Pick<RuntimeChoice, 'accountId' | 'instanceId'>;
 }): ColabRuntimeSummary {
   const liveInstances = instances.filter(
-    (item) => (item.is_shared || item.provider !== 'mock') && LIVE_INSTANCE_STATES.has(String(item.state || '').toLowerCase()),
+    (item) => item.provider !== 'mock' && LIVE_INSTANCE_STATES.has(String(item.state || '').toLowerCase()),
   );
   const reusableInstances = liveInstances.filter((item) => instanceReusable(item));
   const pinnedInstance = runtimeChoice.instanceId
@@ -141,6 +141,21 @@ export function describeColabRuntime({
 
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
 
+  if (!realAvailable || runtime === 'mock') {
+    return {
+      tone: 'mock',
+      pillLabel: '离线模拟',
+      pillSub: '不扣 CU',
+      liveInstances,
+      reusableInstances,
+      primaryInstance,
+      activeAccount,
+      usableAccounts,
+      needsDriveAccount,
+      needsAllocationAccount,
+    };
+  }
+
   if (primaryInstance?.is_shared) {
     const inst = primaryInstance;
     const queue = inst.queue_depth ? `（排队 ${inst.queue_depth}）` : '';
@@ -149,36 +164,6 @@ export function describeColabRuntime({
       pillLabel: `共享热机 · ${sharedGpu(inst)} · ${sharedState(inst)}${queue}`,
       pillSub: `已预热 ${inst.warmup?.warmed_workflows?.length || 0} 项 · ${keepaliveLabel(inst)}`,
       liveInstances, reusableInstances, primaryInstance, activeAccount, usableAccounts, needsDriveAccount, needsAllocationAccount,
-    };
-  }
-
-  if (!realAvailable) {
-    return {
-      tone: 'mock',
-      pillLabel: '离线模拟',
-      pillSub: '不扣 CU',
-      liveInstances,
-      reusableInstances,
-      primaryInstance,
-      activeAccount,
-      usableAccounts,
-      needsDriveAccount,
-      needsAllocationAccount,
-    };
-  }
-
-  if (runtime === 'mock' && usableAccounts.length > 0) {
-    return {
-      tone: 'mock',
-      pillLabel: '离线模拟',
-      pillSub: '不扣 CU',
-      liveInstances,
-      reusableInstances,
-      primaryInstance,
-      activeAccount,
-      usableAccounts,
-      needsDriveAccount,
-      needsAllocationAccount,
     };
   }
 
@@ -214,7 +199,7 @@ export function describeColabRuntime({
     return {
       tone: 'attention',
       pillLabel: '连接 Colab',
-      pillSub: runtime === 'mock' ? '当前为模拟' : '未授权账号',
+      pillSub: '未授权账号',
       liveInstances,
       reusableInstances,
       primaryInstance,

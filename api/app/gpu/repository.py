@@ -1727,7 +1727,7 @@ class Repository:
         "runtime_deleted", "actual_units", "prep_report", "progress", "awaiting_prep",
         "instance_completion_recorded", "instance_id", "instance_state", "instance_bound", "instance_label",
         "requested_instance_id", "account_alias_snapshot", "selection_reason", "allocation_key",
-        "shared_instance", "preferred_instance_id", "shared_instance_owner_id", "billing_kind", "purged_execution_id",
+        "shared_instance", "shared_warm_slots", "preferred_instance_id", "shared_instance_owner_id", "billing_kind", "purged_execution_id",
         "hard_deadline_at", "idle_deadline_at", "retained_until", "retention_mode",
         "attempt_id", "runtime_id", "request_id", "stage", "worker_timings", "output_bytes",
         "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",

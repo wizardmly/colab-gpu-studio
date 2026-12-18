@@ -32,7 +32,11 @@ const errors: Record<string, string> = {
   SHARED_INSTANCE_LIMIT_REACHED: '已达共享机器或并发实例上限，请先释放空闲机器。',
   SHARED_INSTANCE_DRAINING: '实例已开始排空，无法再修改。',
   SHARED_INSTANCE_BUSY_CONFIRM_REQUIRED: '已有任务开始运行，请重新打开停止确认。',
-  INSTANCE_CONFLICT: '实例状态已变化，请关闭弹窗并核对最新状态后重试。',
+  INSTANCE_CONFLICT: '实例状态已变化，请核对最新状态后重试。',
+  BUDGET_REJECTED: '算力预算不足，请缩短保活时长或检查账号及全局预算。',
+  ACCOUNT_UNAVAILABLE: '算力账号不可用，请检查授权与余额或更换账号。',
+  GOOGLE_NOT_CONNECTED: 'Google 授权已失效，请重新连接账号。',
+  IDEMPOTENCY_CONFLICT: '本次操作与先前请求冲突，请刷新后重试。',
   REAL_GPU_DISABLED: '真实 GPU 未启用。',
 };
 
@@ -119,7 +123,8 @@ export function SharedInstanceModal({
         const body = { ...sharing, ...version };
         result = await updateSharedSharing(id, body, key(body));
       } else if (action === 'warmup') {
-        const body = { warmup_mode: 'selected' as const, warmup_workflows: keys, ...version };
+        if (warmup === 'none') return;
+        const body = { warmup_mode: warmup, warmup_workflows: warmup === 'selected' ? keys : [], ...version };
         result = await triggerSharedWarmup(id, body, key(body));
       } else {
         const body = busy && !force ? { stop_mode: 'graceful' as const }
@@ -159,10 +164,14 @@ export function SharedInstanceModal({
             <option value="">自动选卡</option>
             {DEFAULT_COLAB_GPU_SPECS.map(s => <option key={gpuSpecKeyId(s)} value={gpuSpecKeyId(s)}>{formatGpuSpecLabel(s)}</option>)}
           </select></label>
-          <label>开机预热<select value={warmup} onChange={e => setWarmup(e.target.value as WarmupMode)}>
-            <option value="all_published">预热全部已发布工作流</option><option value="selected">指定工作流</option><option value="none">不预热</option>
-          </select></label>
         </>}
+        {(creating || action === 'warmup') && <label>{creating ? '开机预热' : '预热范围'}
+          <select value={warmup} onChange={e => setWarmup(e.target.value as WarmupMode)}>
+            <option value="all_published">预热全部已发布工作流</option>
+            <option value="selected">指定工作流</option>
+            {creating && <option value="none">不预热</option>}
+          </select>
+        </label>}
         {warmup === 'selected' && <div className={styles.sharedList} role="group" aria-label="选择工作流">
           {[...published].map(([id, w]) => {
             const profile = sharedWorkflow(w, models).manifest?.resource_profile as Record<string, number> | undefined;

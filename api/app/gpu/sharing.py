@@ -111,6 +111,46 @@ def healthy_account(account):
     )
 
 
+def colab_connected(repo, account_id):
+    from .google import GoogleService
+
+    with GoogleService(repo, SUPER_ADMIN_ID, account_id=account_id) as google:
+        return google.status()["colab"]["connected"]
+
+
+def ccu_depleted(spec, sample, minimum):
+    sample = sample or {}
+    amount = sample.get("paid_balance")
+    if amount is None:
+        amount = sample.get("balance")
+    return spec_key(spec) != "T4:SHAPE_STANDARD" and amount is not None and float(amount) <= minimum
+
+
+def warm_catalog(workflows, models, provider):
+    """Use the same reviewed, active versions for provisioning and warmup."""
+    models = {m["model_id"]: m for m in models if m.get("enabled")}
+    selected = {}
+    for row in workflows:
+        if row["state"] != "published" or row.get("model_id") not in models:
+            continue
+        if provider == "colab" and (not row.get("review_approved") or row.get("smoke_test_kind") != "real"):
+            continue
+        key = row["workflow_key"]
+        if key not in selected or row.get("active") is True:
+            selected[key] = row
+    return {
+        key: (row, models[row["model_id"]].get("resource_profile") or {}) for key, row in selected.items()
+    }
+
+
+def warm_compatible(inst, row, profile):
+    manifest = row.get("manifest") or {}
+    profile = dict(profile, workflow_key=row["workflow_key"])
+    if manifest.get("compatible_accelerators"):
+        profile["compatible_accelerators"] = manifest["compatible_accelerators"]
+    return spec_compatible_for_shared(inst, manifest.get("compute_spec"), profile)
+
+
 def remaining(instance, now):
     deadline = (instance.get("keepalive_policy") or {}).get("deadline_at")
     return inf if deadline is None else max(0, deadline - now)

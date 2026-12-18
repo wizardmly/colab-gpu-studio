@@ -25,7 +25,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__, share_guard
 from .account_routes import router as account_router
-from .admission import _drive, admit_job, merge_retry_policy, repo_registry, validate_retry_compute
+from .admission import (
+    _drive,
+    admit_job,
+    merge_retry_policy,
+    repo_registry,
+    sample_shared_balances,
+    validate_retry_compute,
+)
 from .asset_delivery import asset_cache_headers, deliver_asset, etag_matches
 from .atelier_routes import router as atelier_router
 from .batch_routes import build_batch_router
@@ -57,6 +64,7 @@ from .user_routes import issue_session_token, set_session_cookie
 from .user_routes import router as user_router
 from .users import (
     UserService,
+    accessible_accounts,
     catalog_owner_for_user,
     effective_compute_policy,
     get_user_row,
@@ -92,6 +100,13 @@ def usage(st, owner, *, is_admin: bool | None = None):
     from .gpu import ccu
 
     ccu_state = ccu.read_state() if is_admin else {"snapshots": {}, "anomalies": [], "updated_at": None}
+    if not is_admin:
+        allowed = {account.get("account_id") or account["id"] for account in accessible_accounts(repo, owner)}
+        for entry in rows:
+            for key in ("ccu_before", "ccu_after", "drive_account_id", "segment_key"):
+                entry.pop(key, None)
+            if entry.get("billing_kind") == "shared_job" or entry.get("account_id") not in allowed:
+                entry.pop("account_id", None)
     recent = []
     jobs_sorted = sorted(
         repo.list("jobs", owner), key=lambda item: str(item.get("updated_at") or ""), reverse=True
@@ -126,10 +141,7 @@ def usage(st, owner, *, is_admin: bool | None = None):
         "max_runtime_minutes": user_policy["max_runtime_minutes"],
         "max_concurrent_instances": user_policy["max_concurrent_instances"],
         "active_runtimes": len(leases),
-        "ledger": rows if is_admin else [
-            {key: value for key, value in row.items() if key not in {"ccu_before", "ccu_after"}}
-            for row in rows
-        ],
+        "ledger": rows,
         "reconciliation": {
             "measured_jobs": len(measured),
             "unmeasured_jobs": len(real) - len(measured),
@@ -808,13 +820,17 @@ def retry_attempt(
         prepared_inputs = repo.prepare_retry_attempt(original, key)
         # Bootstrap shared catalog before acquiring admission_lock to preserve dispatch->admission lock order.
         Registry(repo).bootstrap(catalog_owner_for_user(repo, user["id"]))
+        policy = merge_retry_policy(original, override_policy) if override_policy is not None else {
+            "provider": original.get("provider"), "account_id": original.get("requested_account_id")
+        }
+        samples = sample_shared_balances(repo, user, policy, original)
         with st.admission_lock() as acquired:
             if not acquired:
                 raise APIError("SCHEDULER_BUSY", "请沿用幂等键稍后重试", 503, True)
             original = own(repo, "jobs", job_id, user)
             if key in (original.get("attempt_retry_keys") or []):
                 return ok(public_job(original), request, 202)
-            policy_update = validate_retry_compute(repo, user, original, execution_policy=override_policy)
+            policy_update = validate_retry_compute(repo, user, original, execution_policy=override_policy, samples=samples)
             job = repo.retry_attempt(
                 job_id, user["id"], key, policy_update=policy_update, prepared_inputs=prepared_inputs,
             )

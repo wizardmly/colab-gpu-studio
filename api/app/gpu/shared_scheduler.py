@@ -7,22 +7,28 @@ from contextlib import contextmanager
 from . import TERMINAL_STATES, managed
 from .colab import ColabAllocationError
 from .instances import BudgetError, InstanceConflict, InstanceServiceError
+from .mcp import MCPRateLimited, MCPTransient
 from .rates import minute_rate
 from .sharing import (
     actual_spec,
+    ccu_depleted,
+    colab_connected,
     compatible_job,
     evaluate_shared_access,
     healthy_account,
     remaining,
     shared_candidates,
-    spec_compatible_for_shared,
     spec_key,
+    warm_catalog,
+    warm_compatible,
 )
 
 IDLE = {"retained_idle", "ready"}
 BOOT = {"requested", "allocating", "warming"}
 RELEASE = {"quarantined", "releasing"}
 WAITING = {"queued", "validating", "waiting_for_capacity"}
+WARM_POLL_SECONDS = 10
+MAX_TRANSIENT_FAILURES = 5
 
 
 class SharedScheduler:
@@ -84,15 +90,9 @@ class SharedScheduler:
             return None
         aid = inst["account_id"]
         account = self._get("accounts", aid, "owner")
-        if not account or not healthy_account(account):
+        if not account or not healthy_account(account) or not colab_connected(self.store, aid):
             return "account_revoked"
-        snap = balances.get(aid) or {}
-        amount = snap.get("paid_balance", snap.get("balance"))
-        if (
-            amount is not None
-            and spec_key(actual_spec(inst)) != "T4:SHAPE_STANDARD"
-            and float(amount) <= self.config.shared_min_ccu_balance
-        ):
+        if ccu_depleted(actual_spec(inst), balances.get(aid), self.config.shared_min_ccu_balance):
             return "ccu_depleted"
         service = self.instance_service
         with service._tx() as session:
@@ -138,8 +138,14 @@ class SharedScheduler:
                     return "budget_exhausted"
         return None
 
-    def _new_shared_lease(self, inst):
+    def _new_shared_lease(self, inst, balances):
         service = self.instance_service
+        if inst["provider"] != "mock":
+            connected = {
+                aid
+                for a in self._list("accounts", "owner")
+                if (aid := a.get("account_id") or a["id"]) and colab_connected(self.store, aid)
+            }
         with self._shared_tx(inst) as (session, row, data, _):
             provision = data["provision_spec"]
             accounts = service._shared_accounts(session, data["provider"], provision["requested_account_id"])
@@ -153,12 +159,22 @@ class SharedScheduler:
                     if [aid, spec_key(spec)] in provision["attempted_pairs"]:
                         continue
                     if data["provider"] != "mock":
+                        if aid not in connected or ccu_depleted(
+                            spec, balances.get(aid), self.config.shared_min_ccu_balance
+                        ):
+                            continue
                         try:
                             reserve = minute_rate(spec) * min(
                                 60, data["keepalive_policy"]["max_minutes"] or 60
                             )
                             prior = data["retention_reserved"] if data["account_id"] == aid else 0
-                            service._check_budget(session, account, reserve, reserved_slice=prior)
+                            service._check_budget(
+                                session,
+                                account,
+                                reserve,
+                                reserved_slice=prior,
+                                global_slice=data["retention_reserved"],
+                            )
                         except BudgetError:
                             continue
                     now = self.clock()
@@ -275,6 +291,7 @@ class SharedScheduler:
                             )
             return
         with self._shared_tx(inst, token=token) as (session, _, data, current):
+            data["warmup"].update(transient_failures=0, next_poll=None)
             if data["state"] != "allocating" or not status.get("ready"):
                 return
             spec = status.get("runtime_spec") or lease["selected_spec"]
@@ -298,24 +315,14 @@ class SharedScheduler:
         service._set(lease, dict(lease.data, **service.lease_policy(data)), state="idle", session=session)
 
     def _warm_targets(self, inst):
-        models = {m["model_id"]: m for m in self._list("models", "owner") if m.get("enabled")}
-        workflows = {}
-        for row in self._list("workflows", "owner"):
-            if row["state"] != "published" or row.get("model_id") not in models:
-                continue
-            if inst["provider"] == "colab" and (
-                not row.get("review_approved") or row.get("smoke_test_kind") != "real"
-            ):
-                continue
-            workflows.setdefault(row["workflow_key"], row)
+        catalog = warm_catalog(
+            self._list("workflows", "owner"), self._list("models", "owner"), inst["provider"]
+        )
         targets = []
         for key in inst["warmup"]["requested_workflows"]:
-            row = workflows.get(key)
+            row, profile = catalog.get(key, (None, {}))
             manifest = (row or {}).get("manifest", {})
-            profile = models[row["model_id"]].get("resource_profile") or {} if row else {}
-            ok = row and spec_compatible_for_shared(
-                inst, manifest.get("compute_spec"), dict(profile, workflow_key=key)
-            )
+            ok = row and warm_compatible(inst, row, profile)
             targets.append(
                 dict(
                     workflow_key=key,
@@ -334,13 +341,22 @@ class SharedScheduler:
         expired = self.clock() >= inst["keepalive_policy"]["boot_hard_deadline_at"]
         done = False
         with managed(self._executor(inst)) as executor:
-            if not eid and not expired:
+            if (not eid or warm.get("launch_pending")) and not expired:
                 targets = self._warm_targets(inst)
                 if any(t["state"] == "pending" for t in targets):
-                    eid = str(uuid.uuid4())
+                    # Reuse the same id after a lost launch response. The remote
+                    # bootstrap is idempotent per execution, including retries.
+                    eid = eid or str(uuid.uuid4())
+                    warm.update(execution_id=eid, launch_pending=True)
                     cache = self._model_cache(dict(inst, snapshot=dict(manifest={"weight_files": True})))
-                    executor.start_warmup(handle, dict(targets=targets, drive_cache=cache), eid)
-                    warm.update(execution_id=eid, state="warming", started_at=self.clock())
+                    executor.start_warmup(
+                        handle,
+                        dict(
+                            targets=targets, drive_cache=cache, shared_warm_slots=warm.get("cache_slots", 0)
+                        ),
+                        eid,
+                    )
+                    warm.update(launch_pending=False, state="warming", started_at=self.clock())
                 else:
                     warm.update(items=[{k: v for k, v in t.items() if k != "manifest"} for t in targets])
                     done = True
@@ -361,13 +377,20 @@ class SharedScheduler:
                     raise InstanceConflict("warmup purge failed")
                 count = sum(t.get("state") == "ready" for t in warm["items"])
                 warm.update(
-                    state="failed" if not count else "ready" if count == len(warm["items"]) else "partial",
+                    state=(
+                        "ready"
+                        if count and count == len(warm["items"]) and not expired
+                        else "partial"
+                        if count or warm.get("warmed_workflows")
+                        else "failed"
+                    ),
                     execution_id=None,
                     completed_at=self.clock(),
                     progress=1,
                     current_workflow_key=None,
                 )
-        warm["next_poll"] = self.clock() + (0 if inst["provider"] == "mock" else 5)
+        warm["transient_failures"] = 0
+        warm["next_poll"] = self.clock() + (0 if inst["provider"] == "mock" else WARM_POLL_SECONDS)
         with self._shared_tx(inst, token=token) as (session, _, data, current):
             data["warmup"] = warm
             if (done or expired) and data["state"] == "warming":
@@ -433,7 +456,7 @@ class SharedScheduler:
         service = self.instance_service
         with self._shared_tx(inst, token=token) as (session, row, data, current):
             now = self.clock()
-            data["keepalive_policy"].update(last_ping_at=now, ping_failures=0)
+            data["keepalive_policy"].update(last_ping_at=now, ping_failures=0, next_ping_at=None)
             service._shared_usage(session, row, data, now)
             service._reserve_slice(data)
             service._set(
@@ -471,7 +494,7 @@ class SharedScheduler:
                     if reason and not (
                         state == "requested"
                         and inst["provision_spec"]["account_selection"] == "auto"
-                        and reason in {"budget_exhausted", "account_revoked"}
+                        and reason in {"budget_exhausted", "account_revoked", "ccu_depleted"}
                     ):
                         service.enter_draining("owner", inst["id"], reason, inst.get("version", 0))
                         inst = self._get("instances", inst["id"], "owner")
@@ -491,16 +514,27 @@ class SharedScheduler:
                         )
                     continue
                 if state == "requested" and boot:
-                    self._new_shared_lease(inst)
+                    self._new_shared_lease(inst, balances)
                     inst = self._get("instances", inst["id"], "owner")
                     state = inst["state"]
                 if state in IDLE:
                     last = policy.get("last_ping_at")
-                    if interval is None or (last is not None and self.clock() - last < interval):
+                    if (
+                        interval is None
+                        or (last is not None and self.clock() - last < interval)
+                        or self.clock() < (policy.get("next_ping_at") or 0)
+                    ):
                         continue
-                elif state == "warming" and (inst["warmup"].get("next_poll") or 0) > self.clock():
-                    continue
-                elif state not in RELEASE and (not boot or state not in {"allocating", "warming"}):
+                elif state in {"allocating", "warming"}:
+                    if not boot:
+                        continue
+                    due = max(
+                        inst["warmup"].get("next_poll") or 0,
+                        self.store.mcp_cooldown_until("owner", inst["account_id"]),
+                    )
+                    if self.clock() < due:
+                        continue
+                elif state not in RELEASE:
                     continue
                 token = self._claim_shared_io(inst)
                 lease = self._get("leases", inst["lease_id"], "owner") if inst.get("lease_id") else None
@@ -520,18 +554,62 @@ class SharedScheduler:
                     logging.getLogger(__name__).warning("shared operation failed: %s", type(exc).__name__)
                 if token:
                     try:
-                        with self._shared_tx(inst, token=token) as (_, _, data, _):
-                            if data["state"] in IDLE:
-                                data["keepalive_policy"]["ping_failures"] += 1
-                            elif data["state"] in {"allocating", "warming"}:
-                                data.update(
-                                    state="releasing",
-                                    release_reason="boot_failed",
-                                    error_code=type(exc).__name__,
-                                )
+                        self._shared_io_failure(inst, token, exc)
                     except InstanceConflict:
                         pass
         return counts
+
+    def _shared_io_failure(self, inst, token, exc):
+        now = self.clock()
+        warm = inst["warmup"]
+        retry = False
+        restore = False
+        if inst["state"] in {"allocating", "warming"}:
+            if isinstance(exc, MCPRateLimited):
+                aid = inst["account_id"]
+                self.store.extend_mcp_cooldown("owner", aid, now + max(30, exc.retry_after))
+                warm["next_poll"] = self.store.mcp_cooldown_until("owner", aid)
+                retry = True
+            elif isinstance(exc, MCPTransient):
+                failures = warm.get("transient_failures", 0) + 1
+                warm.update(transient_failures=failures, next_poll=now + min(120, 10 * 2 ** (failures - 1)))
+                retry = failures < MAX_TRANSIENT_FAILURES
+
+            incremental = inst["keepalive_policy"].get("started_at") is not None or warm.get(
+                "warmed_workflows"
+            )
+            if inst["state"] == "warming" and not retry and incremental:
+                eid = warm.get("execution_id")
+                restore = not eid
+                if eid:
+                    lease = self._get("leases", inst["lease_id"], "owner")
+                    try:
+                        with managed(self._executor(inst)) as executor:
+                            restore = executor.cancel_and_purge(lease["handle"], eid) is True
+                    except Exception:
+                        restore = False
+        with self._shared_tx(inst, token=token) as (session, _, data, lease):
+            if data["state"] in IDLE:
+                policy = data["keepalive_policy"]
+                policy.update(ping_failures=policy["ping_failures"] + 1, next_ping_at=now + 30)
+            elif data["state"] in {"allocating", "warming"}:
+                if retry:
+                    data["warmup"] = warm
+                elif restore:
+                    warm.update(
+                        state="partial" if warm.get("warmed_workflows") else "failed",
+                        execution_id=None,
+                        launch_pending=False,
+                        completed_at=now,
+                        current_workflow_key=None,
+                        error_code=type(exc).__name__,
+                    )
+                    data["warmup"] = warm
+                    self._shared_ready(session, lease, data)
+                else:
+                    data.update(
+                        state="releasing", release_reason="boot_failed", error_code=type(exc).__name__
+                    )
 
     def _shared_handoff(self, job, lease):
         from . import ccu
@@ -565,7 +643,9 @@ class SharedScheduler:
                     continue
             runtime = self._effective_runtime(candidate)
             rate = self.instance_service._shared_rate(inst["provider"], actual_spec(inst))
-            ok, _, _ = self._reserve_budget(dict(candidate, budget_units=rate * runtime), None)
+            ok, _, _ = self._reserve_budget(
+                dict(candidate, budget_units=rate * runtime), None, releasing_job_id=job["id"]
+            )
             if not ok:
                 continue
             try:

@@ -267,7 +267,8 @@ def test_t12_partial_warmup_with_disk_guard(rig, tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "MODEL_CACHE_MAX_BYTES", 70 * 2**30)
     monkeypatch.setattr(worker, "WARM_POOL_MAX_ENTRIES", 3)
 
-    def restore(root, payload, manifest, *args):
+    def restore(root, payload, manifest, *args, prestart):
+        assert not prestart
         if manifest["size"] == 2:
             raise RuntimeError("HF 502")
         (root / "ComfyUI").mkdir()
@@ -306,5 +307,5 @@ def test_t05_expired_lora_grant(rig, monkeypatch):
     monkeypatch.setattr(settings, "site_url", "https://example.org")
     eid = job["execution_id"]
     token = lora_tickets.grant(rig.repo, job, eid, [item])[0]["read_token"]
-    monkeypatch.setattr(lora_tickets, "time", SimpleNamespace(time=lambda: rig.now+1000))
+    monkeypatch.setattr(lora_tickets, "time", SimpleNamespace(time=lambda: rig.now+3601))
     assert lora_tickets.redeem(rig.repo, eid, token) is None

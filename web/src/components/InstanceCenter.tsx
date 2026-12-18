@@ -280,7 +280,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       })}
     </section>}
     {isAdmin && modal && (modal.action === 'create' || (target && canManageInstance(target, isAdmin))) &&
-      <SharedInstanceModal {...resources} action={modal.action} instance={modal.action === 'stop' ? target : modal.instance}
+      <SharedInstanceModal {...resources} action={modal.action} instance={target || modal.instance}
         key={modal.action === 'stop' ? target?.current_job_id || target?.state : modal.action}
         onClose={() => setModal(null)} onConflict={onRefresh}
         onSaved={id => { setHighlight(id); setModal(null); setError(''); setStatus('共享机器操作已提交。'); onRefresh?.(); }} />}

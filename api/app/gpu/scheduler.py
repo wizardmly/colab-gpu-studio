@@ -324,8 +324,6 @@ class Scheduler(SharedScheduler):
         if job.get("instance_id") or job.get("lease_id"):
             return None
         policy = job.get("execution_policy") or {}
-        if policy.get("queue_mode") == "new_instance":
-            return None
         if not self._is_v020_job(job):
             return None
         owner_id = job.get("owner_id")
@@ -339,10 +337,22 @@ class Scheduler(SharedScheduler):
             owner_instances = list_fn(owner_id)
         else:
             owner_instances = instances
-        idle, waiting = shared_candidates(self.store, job, self.clock(), self.config)
-        if idle:
-            return None
+        from app.users import effective_compute_policy
+
         owner_instances = [i for i in owner_instances if not i.get("is_shared")]
+        max_conc = effective_compute_policy(self.store, owner_id, self.config).get("max_concurrent_instances")
+        idle, waiting = shared_candidates(self.store, job, self.clock(), self.config)
+        if max_conc is not None and provider_name != "mock" and owner_id != "owner":
+            shared_in_use = sum(
+                i.get("active_job_owner_id") == owner_id and i.get("provider") != "mock" and i["state"] != "deleted"
+                for i in self.store.list("instances", "owner") if i.get("is_shared")
+            )
+            personal = sum(i.get("provider") != "mock" and i["state"] != "deleted" for i in owner_instances)
+            if (shared_in_use or idle) and shared_in_use + personal >= max_conc:
+                return dict(queue_state="waiting_user_concurrency", queue_gpu=self._job_gpu_label(job),
+                            queue_message=f"已达到并发实例上限（{max_conc} 台），正在排队等待")
+        if policy.get("queue_mode") == "new_instance" or idle:
+            return None
         if waiting:
             target = waiting[0]
             own_hot = any(
@@ -435,10 +445,6 @@ class Scheduler(SharedScheduler):
             ]
             candidate_accounts = usable
 
-        from app.users import effective_compute_policy
-
-        user_policy = effective_compute_policy(self.store, owner_id, self.config)
-        max_conc = user_policy.get("max_concurrent_instances")
         if max_conc is not None and provider_name != "mock":
             live_user_instances = [
                 inst
@@ -506,6 +512,8 @@ class Scheduler(SharedScheduler):
     def _lifecycle(self, job: dict) -> str:
         policy = job.get("execution_policy") or {}
         lifecycle = policy.get("lifecycle") or policy.get("mode")
+        if lifecycle == "ephemeral":
+            return "save"
         if lifecycle in {"save", "batch", "smart", "retain"}:
             return lifecycle
         if policy.get("retention") in {True, "retain"} or job.get("retention_requested"):
@@ -902,7 +910,7 @@ class Scheduler(SharedScheduler):
             raise SchedulerError("max runtime must be positive")
         return min(requested, cap)
 
-    def _usage_totals(self, owner_id: str, *, exclude_job_id: str | None = None) -> tuple[float, float]:
+    def _usage_totals(self, owner_id: str, *, exclude_job_id: str | None = None, releasing_job_id=None) -> tuple[float, float]:
         now = self.clock()
         daily = monthly = 0.0
         for row in self._list("usage", owner_id):
@@ -911,7 +919,7 @@ class Scheduler(SharedScheduler):
             monthly += units if stamp >= now - 31 * 86400 else 0
             daily += units if stamp >= now - 86400 else 0
         for row in self.store.list("jobs", owner_id, states=ACTIVE_STATES, include_snapshot=False):
-            if exclude_job_id and row.get("id") == exclude_job_id:
+            if row.get("id") in (exclude_job_id, releasing_job_id):
                 continue
             if row.get("budget_reserved"):
                 units = float(row["budget_reserved"])
@@ -919,7 +927,7 @@ class Scheduler(SharedScheduler):
                 monthly += units
         return daily, monthly
 
-    def _reserve_budget(self, job: dict, provider: Any) -> tuple[bool, str | None, dict]:
+    def _reserve_budget(self, job: dict, provider: Any, *, releasing_job_id=None) -> tuple[bool, str | None, dict]:
         # The requested provider remains authoritative even when a test double
         # is injected for a colab job.
         is_mock = self._provider_name(job) == "mock"
@@ -939,20 +947,28 @@ class Scheduler(SharedScheduler):
 
         user_policy = effective_compute_policy(self.store, job.get("owner_id"), self.config)
         max_job_cap = float(user_policy.get("max_job_units") if user_policy.get("is_registered") else self.config.max_job_units)
-        daily_cap = float(user_policy.get("daily_units") if user_policy.get("is_registered") else self.config.daily_units)
-        monthly_cap = float(user_policy.get("monthly_units") if user_policy.get("is_registered") else self.config.monthly_units)
         if not math.isfinite(units) or units < 0 or units > max_job_cap:
             return False, "gpu_budget_exceeded", {"error_message": "job unit limit exceeded"}
         if is_mock:
             return True, None, {"simulated_units": units}
-        daily, monthly = self._usage_totals(job["owner_id"], exclude_job_id=job.get("id"))
-        if daily + units > daily_cap or monthly + units > monthly_cap:
+        if not self.within_period_budget(job["owner_id"], units, job.get("id"), releasing_job_id):
             return False, "gpu_budget_exceeded", {"error_message": "GPU budget exceeded"}
-        if user_policy.get("is_registered"):
-            global_daily, global_monthly = self._usage_totals(None, exclude_job_id=job.get("id"))
-            if global_daily + units > self.config.daily_units or global_monthly + units > self.config.monthly_units:
-                return False, "gpu_budget_exceeded", {"error_message": "GPU global budget exceeded"}
         return True, None, {"budget_reserved": units}
+
+    def within_period_budget(self, owner_id, units, job_id=None, releasing_job_id=None):
+        from app.users import effective_compute_policy
+
+        limits = effective_compute_policy(self.store, owner_id, self.config)
+        for scope, day, month in (
+            (owner_id, limits["daily_units"], limits["monthly_units"]),
+            (None, self.config.daily_units, self.config.monthly_units),
+        ):
+            daily, monthly = self._usage_totals(scope, exclude_job_id=job_id, releasing_job_id=releasing_job_id)
+            if daily + units > day or monthly + units > month:
+                return False
+            if not limits["is_registered"]:
+                break
+        return True
 
     def _validate(self, job: dict) -> dict:
         if not self.config.enabled:
@@ -1609,7 +1625,9 @@ class Scheduler(SharedScheduler):
         from app.users import credential_owner_for_account
 
         acct = _job_account_id(job)
-        cooldown_owner = credential_owner_for_account(self.store, job["owner_id"], acct) or job["owner_id"]
+        cooldown_owner = "owner" if job.get("shared_instance") else (
+            credential_owner_for_account(self.store, job["owner_id"], acct) or job["owner_id"]
+        )
         retry_at = self.store.mcp_cooldown_until(cooldown_owner, acct)
         if retry_at <= self.clock():
             return None
@@ -1627,7 +1645,9 @@ class Scheduler(SharedScheduler):
         retry_at = self.clock() + max(interval, exc.retry_after)
         owner = job["owner_id"]
         account = _job_account_id(job)
-        cooldown_owner = credential_owner_for_account(self.store, owner, account) or owner
+        cooldown_owner = "owner" if job.get("shared_instance") else (
+            credential_owner_for_account(self.store, owner, account) or owner
+        )
         self.store.extend_mcp_cooldown(cooldown_owner, account, retry_at)
         retry_at = self.store.mcp_cooldown_until(cooldown_owner, account)
         seconds = max(0, math.ceil(retry_at - self.clock()))
@@ -2531,8 +2551,14 @@ class Scheduler(SharedScheduler):
                         if locked:
                             code = "SHARED_INSTANCE_DRAINING" if allowed else "SHARED_INSTANCE_ACCESS_REVOKED"
                             return self._begin_failure(job, code, "指定共享实例已不可用")
-                        job = self._update("jobs", job["id"], dict(preferred_instance_id=None, shared_instance=False,
-                                           drive_account_id=None, shared_instance_owner_id=None), job["owner_id"])
+                        patch = dict(preferred_instance_id=None, shared_instance=False, billing_kind="standard",
+                                     drive_account_id=None, shared_instance_owner_id=None)
+                        if (self._provider_name(job) == "colab" and self._lifecycle(job) in {"smart", "retain"}
+                                and os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1"
+                                and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1"):
+                            patch["execution_policy"] = dict(job["execution_policy"], lifecycle="ephemeral",
+                                                             shutdown_after_job=True, idle_grace_minutes=0)
+                        job = self._update("jobs", job["id"], patch, job["owner_id"])
         if state in {"waiting_for_capacity", "allocating"} and not self._compute_allowed(job):
             return self._begin_failure(job, "gpu_account_unavailable", "当前用户的真实算力权限或账号分配已变更")
         if state in TERMINAL_STATES:

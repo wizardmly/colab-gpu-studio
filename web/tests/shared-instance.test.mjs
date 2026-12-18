@@ -14,6 +14,7 @@ const { createRoot } = await import('react-dom/client');
 const { outputFiles } = await build({
   stdin: { contents: `
     export * from './src/lib/instance-submission';
+    export { describeColabRuntime } from './src/lib/colab-studio';
     export * from './src/lib/shared-instance';
     export { InstanceCenter } from './src/components/InstanceCenter';
     export { ColabRuntimeBar } from './src/components/ColabRuntimeBar';
@@ -79,6 +80,7 @@ async function mount(t, Component, props) {
   const root = createRoot(query('main'));
   t.after(async () => act(async () => root.unmount()));
   await act(async () => root.render(createElement(Component, props)));
+  return root;
 }
 async function admin(t, instance = managed) {
   const writes = [];
@@ -257,3 +259,49 @@ test('busy shared stop defaults to graceful and requires separate consent for fo
     { confirmed: true, stop_mode: 'force', force_interrupt_active_job: true },
   ]);
 });
+
+test('runtime pill distinguishes mock VMs and explicit offline mode from online shared Colab', () => {
+  const offline = { ...shared, id: 'offline', provider: 'mock' };
+  const describe = mod.exports.describeColabRuntime;
+  const online = describe({ ...base, instances: [offline, shared] });
+  assert.deepEqual(online.liveInstances, [shared]);
+  assert.match(online.pillLabel, /共享热机/);
+  assert.equal(describe({ ...base, instances: [offline] }).primaryInstance, null);
+  for (const instances of [[shared], [offline], []]) {
+    const status = describe({ ...base, runtime: 'mock', instances });
+    assert.equal(status.tone, 'mock');
+    assert.equal(status.pillLabel, '离线模拟');
+  }
+});
+
+test('admin can warm all published workflows without selecting individual entries', async t => {
+  const writes = await admin(t);
+  await click('增量预热');
+  assert.equal(query('form option[value=none]'), null);
+  await change(query('form select'), 'all_published');
+  await click('开始预热');
+  assert.deepEqual(writes[0].body, { expected_version: 3, warmup_mode: 'all_published', warmup_workflows: [] });
+});
+
+for (const [label, save] of [['调整保活', '保存修改'], ['共享范围', '保存修改'], ['增量预热', '开始预热']]) {
+  test(label + ' uses the refreshed version after conflict without closing the form', async t => {
+    const versions = [];
+    t.mock.method(globalThis, 'fetch', async (_, init) => {
+      versions.push(JSON.parse(init.body).expected_version);
+      return versions.length === 1
+        ? Response.json({ error: { code: 'INSTANCE_CONFLICT', message: 'conflict' } }, { status: 409 })
+        : Response.json({ data: managed });
+    });
+    let refreshed = false;
+    const props = { ...base, isAdmin: true, instances: [managed], onRefresh: () => { refreshed = true; } };
+    const root = await mount(t, InstanceCenter, props);
+    await click(label);
+    if (label === '调整保活') await click('+120m');
+    if (label === '增量预热') await change(query('form select'), 'all_published');
+    await click(save);
+    assert.ok(refreshed);
+    await act(async () => root.render(createElement(InstanceCenter, { ...props, instances: [{ ...managed, version: 4 }] })));
+    await click(save);
+    assert.deepEqual(versions, [3, 4]);
+  });
+}

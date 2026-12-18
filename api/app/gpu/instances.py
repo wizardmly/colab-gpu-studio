@@ -684,6 +684,18 @@ class InstanceService:
             raise budget_error
         raise AllocationError("无可用管理员算力账号")
 
+    @staticmethod
+    def _can_retry_shared(state, data):
+        # Older schedulers wrote runtime_deleted even when a failed REST
+        # operation had never been checked. Require affirmative new evidence.
+        boot = data.get("boot") or {}
+        return bool(
+            state == "deleted" and data.get("runtime_deleted") and data.get("deletion_confirmed_at") is not None
+            and boot.get("release_evidence") in {"no_outstanding_lease", "provider_delete", "keepalive_reclaimed"}
+            and not boot.get("retried_by") and data.get("release_reason") not in {"manual_stop", "keepalive_expired"}
+            and (data.get("keepalive_policy") or {}).get("started_at") is None
+        )
+
     def create_shared(self, owner, key, *, verified_accounts=None, **body):
         if owner != "owner" or not key:
             raise AllocationError("仅管理员可创建共享机，须提供幂等键")
@@ -707,9 +719,8 @@ class InstanceService:
                 previous = self._find(session, "instances", body["retry_of"], owner)
                 if not previous or not previous.data.get("is_shared"):
                     raise KeyError(body["retry_of"])
-                if (previous.state != "deleted" or not previous.data.get("runtime_deleted")
-                        or previous.data.get("provider") != provider
-                        or previous.data.get("boot", {}).get("retried_by")):
+                if (previous.data.get("provider") != provider
+                        or not self._can_retry_shared(previous.state, previous.data)):
                     raise InstanceConflict("原申请尚未确认释放或已重新申请，请刷新列表")
             live = [r for r in self._rows(session, "instances") if r.state != "deleted"]
             limit = self._cfg("max_concurrent_instances") or self._user_policy(session, owner)["max_concurrent_instances"]
@@ -735,7 +746,7 @@ class InstanceService:
                         account_id=self._account_id(account), account_alias_snapshot=account.data.get("alias"),
                         instance_label=body.get("instance_label") or "共享保活机器", active_job_owner_id=None,
                         current_job_id=None, keepalive_policy=policy, warmup=warm,
-                        boot=dict(max_retries=retries, retries_used=0, attempts=0),
+                        boot=dict(max_retries=retries, retries_used=0, attempts=0, release_evidence=None),
                         provision_spec=dict(account_selection="specific" if aid else "auto",
                                             requested_account_id=aid, verified_accounts=verified_accounts, gpu_selection="specific" if requested else "auto",
                                             requested_spec=requested, fallback_specs=specs, attempted_pairs=[]),
@@ -848,6 +859,7 @@ class InstanceService:
         left = remaining(instance, self.clock())
         row["keepalive_policy"]["remaining_seconds"] = int(left) if math.isfinite(left) else None
         if access.can_manage:
+            row["can_retry"] = self._can_retry_shared(row["state"], row)
             return row
 
         def only(data, keys):
@@ -948,7 +960,10 @@ class InstanceService:
         while end - start > 1e-6:
             bucket = max(0, int((start - boot + 1e-6) // 3600))
             boundary = min(end, boot + (bucket + 1) * 3600)
-            key = f"shared-overhead:{instance.id}:{bucket}"
+            # A failed boot may have consumed time on a different VM, GPU
+            # or account. Keep its hourly buckets independent of later boots.
+            identity = cursor.get("lease_id") or instance.id
+            key = f"shared-overhead:{identity}:{bucket}"
             self._write_shared_segment(session, instance, data, key, start, boundary, (boundary - start) / 60)
             start = boundary
         cursor.update(billed_overhead_minutes=total, last_checkpoint_at=now)

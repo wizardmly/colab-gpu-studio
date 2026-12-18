@@ -263,8 +263,13 @@ test('admin polling preserves failed boot, separates history and confirms a pref
   await poll({ ...waiting, state: 'releasing', error_code: 'allocation_unknown' });
   assert.match(query('article').textContent, /待确认释放.*禁止自动重试/);
   assert.doesNotMatch(document.body.textContent, /重新申请/);
-  const failed = { ...waiting, state: 'deleted', runtime_deleted: true, release_reason: 'NO_RUNTIMES',
+  const failed = { ...waiting, state: 'deleted', runtime_deleted: true, can_retry: true, release_reason: 'NO_RUNTIMES',
     boot: { attempts: 3, max_retries: 2, retries_used: 2 } };
+  for (const can_retry of [undefined, false]) {
+    await poll({ ...failed, can_retry });
+    assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
+    assert.match(document.body.textContent, /缺少释放确认/);
+  }
   await poll(failed);
   assert.match(query('[role=status]').textContent, /开机失败.*已释放/);
   assert.match(query('[aria-label="共享机器历史"]').textContent, /暂无可分配.*已尝试 3 次.*2\/2/);

@@ -1057,6 +1057,18 @@ class Repository:
         except (TypeError, ValueError):
             return True
 
+    def tunnel_in_use_elsewhere(self, lease_id, account_id, endpoint):
+        """Pool users may own leases under other IDs. Never return their credentials."""
+        with self.store.db_lock(), self.store.Session() as session:
+            query = select(GpuLeaseRow.id).where(
+                GpuLeaseRow.id != lease_id,
+                GpuLeaseRow.state != "deleted",
+                (GpuLeaseRow.account_id == account_id)
+                | (GpuLeaseRow.data["account_id"].as_string() == account_id),
+                GpuLeaseRow.data["tunnel_endpoint"].as_string() == endpoint,
+            )
+            return session.scalar(query.limit(1)) is not None
+
     def claim_orphan_lease(self, owner_id, lease_id, instance_id, token, now):
         """Atomically fence an orphan lease and its instance before provider I/O.
 

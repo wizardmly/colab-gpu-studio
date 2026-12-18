@@ -134,8 +134,10 @@ class GoogleColabProvider(_GoogleAdapter):
         super().__init__(client, timeout, google, cred_owner)
         self.base_url = base_url.rstrip("/")
 
-    def _request(self, method, path, *, params=None, json=None):
+    def _request(self, method, path, *, params=None, json=None, before_submit=None):
         token = self.google.access_token("colab")
+        if before_submit:
+            before_submit()
         try:
             response = self.client.request(
                 method,
@@ -173,7 +175,8 @@ class GoogleColabProvider(_GoogleAdapter):
                 return True
         return False
 
-    def _tunnel_request(self, method: str, path: str, *, params: dict | None = None, headers: dict | None = None):
+    def _tunnel_request(self, method: str, path: str, *, params: dict | None = None, headers: dict | None = None,
+                        shared=False, before_submit=None):
         token = self.google.access_token("colab")
         req_params = {"authuser": "0"}
         if params:
@@ -185,6 +188,8 @@ class GoogleColabProvider(_GoogleAdapter):
         }
         if headers:
             req_headers.update(headers)
+        if before_submit:
+            before_submit()
         try:
             response = self.client.request(
                 method,
@@ -194,7 +199,19 @@ class GoogleColabProvider(_GoogleAdapter):
             )
         except httpx.HTTPError as exc:
             raise ColabError("Colab 隧道网络异常，远端结果可能未知，将保留租约进行协调") from exc
-        if path == "/tun/m/assign":
+        if path == "/tun/m/assign" and response.status_code >= 400:
+            try:
+                outcome = self._tunnel_outcome_error(self._tunnel_json(response))
+            except (ColabError, TypeError):
+                outcome = None
+            if outcome:
+                raise ColabAllocationError(*outcome)
+            if shared:
+                # A status alone is not proof of a capacity rejection. On a
+                # failed POST the assignment may exist, so reconcile by nbh.
+                if method == "GET":
+                    raise ColabAllocationError(response.status_code, "allocation_failed")
+                raise ColabError("Colab 隧道分配结果未确认")
             if response.status_code == 412:
                 raise ColabAllocationError(412, "CAPACITY_UNAVAILABLE")
             if response.status_code == 503 and method.upper() == "GET":
@@ -220,9 +237,13 @@ class GoogleColabProvider(_GoogleAdapter):
         except ValueError as exc:
             raise ColabError("Colab 隧道返回无效 JSON") from exc
 
-    def _tunnel_assignments(self) -> list[dict]:
+    def _tunnel_assignments(self, *, require_confirmation=False) -> list[dict]:
         payload = self._tunnel_json(self._tunnel_request("GET", "/tun/m/assignments"))
         rows = payload.get("assignments")
+        if require_confirmation and (
+            not isinstance(rows, list) or any(not isinstance(row, dict) or not row.get("endpoint") for row in rows)
+        ):
+            raise ColabError("Colab 隧道列表未确认")
         return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
     def list_specs(self):
@@ -403,14 +424,16 @@ class GoogleColabProvider(_GoogleAdapter):
             params["shape"] = "hm"
         return params
 
-    def _create_tunnel(self, lease: dict, key: dict, request_uuid: uuid.UUID, request_id: str, runtime_id: str) -> dict:
+    def _create_tunnel(self, lease: dict, key: dict, request_uuid: uuid.UUID, request_id: str,
+                       runtime_id: str, before_submit=None) -> dict:
         nbh = _uuid_to_web_safe_base64(request_uuid)
         params = self._tunnel_params(nbh, key)
         self.store.update("leases", lease["id"], {
             "tunnel_nbh": nbh, "requested_spec": key, "operation_done": False,
         }, self.owner_id)
         try:
-            first = self._tunnel_json(self._tunnel_request("GET", "/tun/m/assign", params=params))
+            shared = lease.get("shared_keepalive") is True
+            first = self._tunnel_json(self._tunnel_request("GET", "/tun/m/assign", params=params, shared=shared))
             first_err = self._tunnel_outcome_error(first)
             if first_err is not None:
                 raise ColabAllocationError(*first_err)
@@ -426,6 +449,7 @@ class GoogleColabProvider(_GoogleAdapter):
                         "/tun/m/assign",
                         params=params,
                         headers={"X-Goog-Colab-Token": xsrf},
+                        before_submit=before_submit, shared=shared,
                     )
                 )
             assigned_err = self._tunnel_outcome_error(assigned)
@@ -433,7 +457,9 @@ class GoogleColabProvider(_GoogleAdapter):
                 raise ColabAllocationError(*assigned_err)
         except ColabAllocationError:
             if int(lease.get("create_attempts") or 0) <= 1:
-                self.store.update("leases", lease["id"], {"operation_done": True}, self.owner_id)
+                self.store.update("leases", lease["id"], {
+                    "operation_done": True, "submit_pending": False, "confirmed_absent": True,
+                }, self.owner_id)
             raise
         op_name = self._save_tunnel(lease, key, nbh, assigned)["operation_name"]
         return {
@@ -447,6 +473,12 @@ class GoogleColabProvider(_GoogleAdapter):
 
     def _save_tunnel(self, lease: dict, key: dict, nbh: str, assigned: dict) -> dict:
         endpoint = assigned.get("endpoint")
+        if lease.get("shared_keepalive"):
+            current = self.store.get("leases", lease["id"], self.owner_id)
+            if (not current or current["state"] == "deleted" or current.get("request_id") != lease["request_id"]
+                    or current.get("tunnel_endpoint") not in (None, endpoint)
+                    or assigned.get("nbh") not in (None, nbh)):
+                raise ColabError("隧道响应与当前租约不匹配")
         proxy = assigned.get("runtimeProxyInfo") or {}
         proxy_url = proxy.get("url")
         proxy_token = proxy.get("token")
@@ -460,6 +492,8 @@ class GoogleColabProvider(_GoogleAdapter):
             {
                 "operation_name": op_name,
                 "operation_done": True,
+                "submit_pending": False,
+                "runtime_observed": True,
                 "requested_spec": key,
                 "tunnel_endpoint": endpoint,
                 "tunnel_nbh": nbh,
@@ -480,7 +514,8 @@ class GoogleColabProvider(_GoogleAdapter):
             if request_uuid.version != 4 or lease.get("tunnel_nbh") not in (None, nbh):
                 return lease
             key = self._spec(lease.get("requested_spec") or lease.get("selected_spec"))
-            response = self._tunnel_request("GET", "/tun/m/assign", params=self._tunnel_params(nbh, key))
+            response = self._tunnel_request("GET", "/tun/m/assign", params=self._tunnel_params(nbh, key),
+                                            shared=lease.get("shared_keepalive") is True)
             if response.status_code != 200:
                 return lease
             payload = self._tunnel_json(response)
@@ -489,12 +524,18 @@ class GoogleColabProvider(_GoogleAdapter):
             if payload.get("endpoint") and isinstance(payload.get("runtimeProxyInfo"), dict):
                 return self._save_tunnel(lease, key, nbh, payload)
             if set(payload) == {"token"} and isinstance(payload["token"], str) and payload["token"].strip():
-                return self.store.update("leases", lease["id"], {"operation_done": True}, self.owner_id)
+                if lease.get("submit_pending"):
+                    # This read can race the original POST, even after its
+                    # scheduler claim expired. Keep looking for that exact nbh.
+                    return lease
+                return self.store.update("leases", lease["id"], {
+                    "operation_done": True, "confirmed_absent": True,
+                }, self.owner_id)
         except (ColabError, ValueError, TypeError, AttributeError):
             pass
         return lease
 
-    def create(self, spec, request_id, job_id, runtime_id):
+    def create(self, spec, request_id, job_id, runtime_id, *, before_submit=None):
         if not isinstance(runtime_id, str) or not _RUNTIME_ID.fullmatch(runtime_id):
             raise ColabError("runtimeId 必须是字母开头的 RFC1034 标识")
         try:
@@ -506,12 +547,13 @@ class GoogleColabProvider(_GoogleAdapter):
         lease = self._lease(runtime_id, request_id, job_id)
         key = self._spec(spec)
         if self._is_cli_tunnel(lease):
-            return self._create_tunnel(lease, key, request_uuid, request_id, runtime_id)
+            return self._create_tunnel(lease, key, request_uuid, request_id, runtime_id, before_submit)
         response = self._request(
             "POST",
             "/v1beta/runtimes",
             params={"requestId": request_id, "runtimeId": runtime_id},
             json={"runtimeSpec": key},
+            before_submit=before_submit,
         )
         operation = self._json(response)
         name = operation.get("name")
@@ -520,7 +562,8 @@ class GoogleColabProvider(_GoogleAdapter):
         self.store.update(
             "leases",
             lease["id"],
-            {"operation_name": name, "operation_done": operation.get("done") is True, "requested_spec": key},
+            {"operation_name": name, "operation_done": operation.get("done") is True,
+             "requested_spec": key, "submit_pending": False},
             self.owner_id,
         )
         self._raise_operation_error(operation)
@@ -547,10 +590,12 @@ class GoogleColabProvider(_GoogleAdapter):
 
     def _sync_tunnel_lease(self, lease: dict) -> dict | None:
         endpoint = lease.get("tunnel_endpoint")
-        assignments = self._tunnel_assignments()
+        assignments = self._tunnel_assignments(require_confirmation=bool(lease.get("shared_keepalive")))
         matched = next((a for a in assignments if a.get("endpoint") == endpoint), None) if endpoint else None
         if matched is None:
             return None
+        if lease.get("shared_keepalive") and matched.get("nbh") not in (None, lease.get("tunnel_nbh")):
+            raise ColabError("隧道已更换归属")
         proxy = matched.get("runtimeProxyInfo") or {}
         patch: dict = {}
         if isinstance(proxy.get("url"), str) and proxy["url"]:
@@ -594,6 +639,8 @@ class GoogleColabProvider(_GoogleAdapter):
                 and not lease.get("operation_done")
             )
             return {"ready": False, "deleted": not unknown, "allocation_unknown": unknown, **failure}
+        if lease.get("shared_keepalive") and not lease.get("runtime_observed"):
+            self.store.update("leases", lease["id"], {"runtime_observed": True}, self.owner_id)
         if failure:
             return {"ready": False, "deleted": False, **failure}
         runtime = self._json(response)
@@ -625,6 +672,19 @@ class GoogleColabProvider(_GoogleAdapter):
             raise ColabError("Colab connectionInfo 未就绪")
         return {"url": info["url"], "token": info["token"], "expire_time": info.get("expireTime")}
 
+    def _check_shared_unassign(self, lease):
+        # Recheck after fetching the release XSRF token. A delayed response
+        # must not unassign an endpoint now owned by a different lease.
+        current = self.store.get("leases", lease["id"], self.owner_id)
+        instance = self.store.get("instances", lease["instance_id"], self.owner_id)
+        if (not current or current["state"] == "deleted" or not instance
+                or instance.get("lease_id") != lease["id"]
+                or instance.get("current_job_id") or current.get("current_job_id")
+                or any(current.get(k) != lease[k] for k in ("tunnel_endpoint", "runtime_id", "request_id"))):
+            raise ColabError("隧道释放租约已变更")
+        if self.store.tunnel_in_use_elsewhere(lease["id"], lease.get("account_id"), lease["tunnel_endpoint"]):
+            raise ColabError("隧道归属有冲突，保留租约待核实")
+
     def delete(self, handle):
         lease = self._owned(handle)
         if self._is_cli_tunnel(lease):
@@ -645,6 +705,7 @@ class GoogleColabProvider(_GoogleAdapter):
                 "POST",
                 f"/tun/m/unassign/{endpoint}",
                 headers={"X-Goog-Colab-Token": xsrf},
+                before_submit=(lambda: self._check_shared_unassign(lease)) if lease.get("shared_keepalive") else None,
             )
             return self._sync_tunnel_lease(lease) is None
         operation = self._operation(handle, lease)
@@ -669,7 +730,13 @@ class GoogleColabProvider(_GoogleAdapter):
                 ]
                 if not matches or any(o.get("done") is not True for o in matches):
                     return False
+            if lease.get("shared_keepalive") and not lease.get("runtime_observed"):
+                self.store.update("leases", lease["id"], {"confirmed_absent": True}, self.owner_id)
             return True
+        if lease.get("shared_keepalive") and not lease.get("runtime_observed"):
+            # Persist the positive observation before DELETE. A subsequent
+            # cleanup attempt may only see 404.
+            self.store.update("leases", lease["id"], {"runtime_observed": True}, self.owner_id)
         self._request("DELETE", "/v1beta/" + handle["runtime_name"], params={"allowMissing": "true"})
         return self._request("GET", "/v1beta/" + handle["runtime_name"]).status_code == 404
 

@@ -146,6 +146,7 @@ export interface StopOptions {
   force_interrupt_active_job?: boolean;
 }
 export interface SharedInstanceFields {
+  can_retry?: boolean;
   boot?: {
     max_retries?: number;
     retries_used?: number;

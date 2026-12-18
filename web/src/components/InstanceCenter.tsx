@@ -239,7 +239,8 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       <div className={styles.cardActions}>
         <small>{formatTime(instance.deletion_confirmed_at || instance.created_at)} · {shortId(instanceId(instance))}</small>
         {instance.boot?.retried_by ? <span>已重新申请 {shortId(instance.boot.retried_by)}</span>
-          : failed && instance.runtime_deleted === true && instance.provider === (resources.provider || 'colab') &&
+          : failed && instance.can_retry !== true ? <span>缺少释放确认，暂不可重新申请</span>
+          : failed && instance.can_retry === true && instance.provider === (resources.provider || 'colab') &&
             <button type="button" className={styles.buttonSecondary} onClick={() => setModal({ action: 'create', instance })}>重新申请</button>}
       </div>
     </article>;

@@ -82,6 +82,8 @@ def test_final_admission_after_wait(rig, cli, retry, edit, reason):
             return ok(token="xsrf")
         if req.url.path == "/v1/operations/one":
             return ok(**operation("NO_RUNTIMES"))
+        if req.url.path == "/v1beta/runtimes":
+            return ok(runtimes=[])
         return httpx.Response(404)
 
     with transport(rig, handler, cli=cli, oauth=oauth):
@@ -289,6 +291,8 @@ def test_async_rejection_survives_runtime_get_failure(rig, failure):
             return ok(name="operations/one", done=False)
         if req.url.path == "/v1/operations/one":
             return ok(**operation("QUOTA_DENIED"))
+        if req.url.path == "/v1beta/runtimes":
+            return ok(runtimes=[])
         if len(calls) == 3:
             if failure == "timeout":
                 raise httpx.ReadTimeout("private-text", request=req)

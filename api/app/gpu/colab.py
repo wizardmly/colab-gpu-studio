@@ -754,21 +754,47 @@ class GoogleColabProvider(_GoogleAdapter):
             lease.update(patch)
         return failure
 
-    def _rest_listing_excludes(self, runtime_name):
-        # Only corroborate disappearance of a *previously observed* resource.
-        # A new runtime can be missing from both GET and list at first.
-        response = self._request("GET", "/v1beta/runtimes")
-        if response.status_code != 200:
+    def _rest_absent(self, lease, runtime_name):
+        """Corroborate a shared runtime GET 404 for both inspect and delete."""
+        if lease.get("rest_delete_ack"):
+            return True
+        rejected = bool(lease.get("allocation_error") and not lease.get("rest_created"))
+        if not lease.get("runtime_observed") and not rejected:
+            # A successful or unresolved create can still be absent from both
+            # reads before it becomes visible. Keep its original handle.
             return False
-        body = self._json(response)
-        rows = body.get("runtimes")
-        return bool(
-            isinstance(rows, list) and not body.get("nextPageToken") and not body.get("unreachable")
-            and not body.get("error") and all(
-                isinstance(row, dict) and isinstance(row.get("name"), str)
-                and _RUNTIME.fullmatch(row["name"]) and row["name"] != runtime_name for row in rows
-            )
-        )
+        # A partial page is not negative evidence. Bound I/O even if the
+        # provider loops or the account has an unusually long listing.
+        pages = set()
+        params = None
+        for _ in range(5):
+            response = self._request("GET", "/v1beta/runtimes", params=params)
+            if response.status_code != 200:
+                return False
+            body = self._json(response)
+            rows = body.get("runtimes")
+            if not isinstance(rows, list) or body.get("error") or body.get("unreachable"):
+                return False
+            for row in rows:
+                name = row.get("name") if isinstance(row, dict) else None
+                if not isinstance(name, str) or not _RUNTIME.fullmatch(name):
+                    return False
+                if name == runtime_name:
+                    if not lease.get("runtime_observed"):
+                        self.store.update("leases", lease["id"], {"runtime_observed": True}, self.owner_id)
+                    return False
+            token = body.get("nextPageToken")
+            if token in (None, ""):
+                break
+            if not isinstance(token, str) or not token.strip() or token in pages:
+                return False
+            pages.add(token)
+            params = {"pageToken": token}
+        else:
+            return False
+        if rejected and not lease.get("runtime_observed"):
+            self.store.update("leases", lease["id"], {"confirmed_absent": True}, self.owner_id)
+        return True
 
     def inspect(self, handle):
         lease = self._owned(handle)
@@ -794,9 +820,9 @@ class GoogleColabProvider(_GoogleAdapter):
         failure = self._remember_operation(lease, operation)
         response = self._request("GET", "/v1beta/" + handle["runtime_name"])
         if response.status_code == 404:
-            if lease.get("shared_keepalive") and not failure:
-                absent = bool(lease.get("runtime_observed") and self._rest_listing_excludes(handle["runtime_name"]))
-                return {"ready": False, "deleted": absent, "allocation_unknown": not absent}
+            if lease.get("shared_keepalive"):
+                absent = self._rest_absent(lease, handle["runtime_name"])
+                return {"ready": False, "deleted": absent, "allocation_unknown": not absent, **failure}
             # No Operation + a previously attempted create whose response was lost is ambiguous.
             unknown = (
                 operation is None
@@ -953,10 +979,9 @@ class GoogleColabProvider(_GoogleAdapter):
                         "operation_name": name, "operation_done": True, "submit_pending": False,
                     }, self.owner_id)
                     self._remember_operation(lease, matches[0])
-            if lease.get("shared_keepalive") and not lease.get("runtime_observed"):
-                if lease.get("allocation_error") and not lease.get("rest_created"):
-                    self.store.update("leases", lease["id"], {"confirmed_absent": True}, self.owner_id)
-                    return True
+            if lease.get("shared_keepalive"):
+                if lease.get("runtime_observed") or lease.get("allocation_error"):
+                    return self._rest_absent(lease, handle["runtime_name"])
                 # A successful create is positive evidence even while GET
                 # cannot see the runtime. Only a named, acknowledged deletion
                 # can resolve it here. Never treat allowMissing, another 404
@@ -964,8 +989,6 @@ class GoogleColabProvider(_GoogleAdapter):
                 if lease.get("rest_created_name") != handle["runtime_name"]:
                     return False
                 return self._delete_rest_runtime(handle, lease, before_delete, strict=True)
-            if lease.get("shared_keepalive"):
-                return self._rest_listing_excludes(handle["runtime_name"])
             return True
         if lease.get("shared_keepalive") and self._json(current).get("name") not in (None, handle["runtime_name"]):
             raise ColabError("运行时归属不一致")

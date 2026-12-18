@@ -90,6 +90,8 @@ class SharedScheduler:
         with self._shared_tx(inst) as (session, row, data, lease):
             data.update(io_token=token, io_until=now + 180)
             snapshot = service._dict(lease) if lease else None
+            if data["state"] in RELEASE and snapshot and not self._same_intent(data, lease, snapshot):
+                raise InstanceConflict("shared lease still bound")
             if data["state"] == "allocating" and snapshot and not snapshot.get("handle"):
                 if not snapshot.get("create_attempts"):
                     self._check_unclaimed(session, row, lease)
@@ -486,6 +488,8 @@ class SharedScheduler:
                     if not self._provider_delete(provider, self._intent_handle(inst, latest), inst, latest, token):
                         raise InstanceConflict("allocation cleanup pending")
             with self._shared_tx(inst, token=token) as (session, row, data, current):
+                if not self._same_intent(data, current, lease):
+                    raise InstanceConflict("shared allocation changed")
                 provision = data["provision_spec"]
                 pair = [data["account_id"], spec_key(lease["selected_spec"])]
                 if pair not in provision["attempted_pairs"]:
@@ -784,6 +788,70 @@ class SharedScheduler:
             )
         return "kept_alive"
 
+    def _recover_terminal_binding(self, inst):
+        """Quarantine an interrupted handoff only after proving that its job ended."""
+        service = self.instance_service
+        with self._shared_tx(inst) as (session, row, data, lease):
+            if not lease or lease.state != "active" or lease.account_id != row.account_id:
+                raise InstanceConflict("shared lease changed")
+            binding = lease.data
+            jid, owner = binding.get("current_job_id"), binding.get("active_job_owner_id")
+            handle = binding.get("handle") or {}
+            # Older lost_job handling cleared just the instance half, even
+            # when the terminal job still referenced the lease.
+            detached = row.state in RELEASE and not row.current_job_id and not data.get("current_job_id") and (
+                data.get("dirty_state") and not data.get("active_job_owner_id")
+                or data.get("manual_stop_requested") and data.get("active_job_owner_id") == owner
+            )
+            if (not jid or not owner or binding.get("owner_job_id") != jid
+                    or binding.get("instance_id") != row.id or binding.get("account_id") != row.account_id
+                    or data.get("account_id") != row.account_id or binding.get("remote_deleted")
+                    or handle.get("owner_id") != row.owner_id or handle.get("owner_job_id") != jid
+                    or handle.get("job_id") != jid or any(
+                        not binding.get(k) or handle.get(k) != binding[k] for k in ("runtime_id", "request_id")
+                    )
+                    or not detached and (row.current_job_id != jid or data.get("current_job_id") != jid
+                                         or data.get("active_job_owner_id") != owner)):
+                raise InstanceConflict("inconsistent shared binding")
+            job = service._find(session, "jobs", jid, owner)
+            if (not job or job.state not in TERMINAL_STATES
+                    or job.instance_id != row.id or job.account_id != row.account_id
+                    or job.data.get("instance_id") != row.id or job.data.get("account_id") != row.account_id
+                    or job.data.get("lease_id") != lease.id or not job.data.get("shared_instance")
+                    or job.data.get("shared_instance_owner_id") != row.owner_id
+                    or (job.data.get("claim_until") or 0) > self.clock()):
+                raise InstanceConflict("shared job still in use")
+            jobs = service._model("jobs")
+            if session.scalar(select(jobs.id).where(
+                jobs.state.not_in(TERMINAL_STATES),
+                (jobs.instance_id == row.id) | (jobs.data["lease_id"].as_string() == lease.id),
+            ).limit(1)):
+                raise InstanceConflict("another shared job still in use")
+            if job.data.get("execution_id"):
+                attempt = service._find(session, "executions", job.data["execution_id"], owner)
+                if (not attempt or attempt.state not in TERMINAL_STATES
+                        or attempt.instance_id != row.id or attempt.account_id != row.account_id
+                        or attempt.data.get("lease_id") != lease.id or attempt.data.get("job_id") != jid):
+                    raise InstanceConflict("unverified shared execution")
+            execution = service._model("executions")
+            if session.scalar(select(execution.id).where(
+                execution.state.not_in(TERMINAL_STATES),
+                (execution.instance_id == row.id) | (execution.data["lease_id"].as_string() == lease.id)
+                | (execution.data["job_id"].as_string() == jid),
+            ).limit(1)):
+                raise InstanceConflict("shared execution still in use")
+            now = self.clock()
+            # The job is already terminal. Charge any uncheckpointed time
+            # to the retained VM, never the member's stale job reservation.
+            data.update(current_job_id=None, active_job_owner_id=None, budget_reserved=0,
+                        state="releasing", dirty_state=True, release_reason="lost_job")
+            service._shared_usage(session, row, data, now)
+            service._set(job, dict(job.data, lease_id=None, budget_reserved=0), session=session)
+            service._set(lease, dict(
+                binding, current_job_id=None, active_job_owner_id=None, owner_job_id=row.id,
+                handle=dict(handle, job_id=row.id, owner_job_id=row.id),
+            ), state="releasing", session=session)
+
     def _tick_shared_instances(self, *, boot=True, interval=None):
         from . import ccu
 
@@ -819,18 +887,14 @@ class SharedScheduler:
                         state = inst["state"]
                 if inst.get("current_job_id"):
                     active = self._get("jobs", inst["current_job_id"], inst.get("active_job_owner_id"))
-                    if active and active["state"] not in TERMINAL_STATES:
-                        continue
-                    # Never reuse a VM after losing the execution association.
-                    with self._shared_tx(inst) as (_, _, data, _):
-                        data.update(
-                            current_job_id=None,
-                            active_job_owner_id=None,
-                            state="quarantined",
-                            dirty_state=True,
-                            release_reason="lost_job",
-                        )
+                    if active and active["state"] in TERMINAL_STATES:
+                        self._recover_terminal_binding(inst)
                     continue
+                if state in RELEASE and inst.get("lease_id") and (inst.get("dirty_state") or inst.get("active_job_owner_id")):
+                    binding = self._get("leases", inst["lease_id"], "owner")
+                    if binding and binding.get("current_job_id"):
+                        self._recover_terminal_binding(inst)
+                        continue
                 if state == "requested" and boot:
                     if self.clock() < (inst.get("boot", {}).get("next_retry_at") or 0):
                         continue

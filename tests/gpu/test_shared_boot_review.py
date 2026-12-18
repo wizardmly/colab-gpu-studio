@@ -197,6 +197,8 @@ def test_failed_rest_operation_accounts_for_observed_vm_once(rig, runtime):
         calls.append((req.method, path))
         if req.method == "POST" or path.startswith("/v1/operations/"):
             return httpx.Response(200, json=operation("NO_RUNTIMES"))
+        if path == "/v1beta/runtimes":
+            return httpx.Response(200, json={"runtimes": []})
         if req.method == "DELETE":
             rig.now += 5
             return httpx.Response(200, json={})

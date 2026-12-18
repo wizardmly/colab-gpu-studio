@@ -8,6 +8,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Collection, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 from sqlalchemy import (
@@ -2225,10 +2226,29 @@ class Repository:
         progress=patch.get('progress')
         if progress is not None and (isinstance(progress,bool) or not isinstance(progress,(int,float)) or not 0<=progress<=1):
             raise ValueError('progress必须在0到1之间')
-        with self.store.db_lock(), self.store.Session.begin() as session:
+        # Waiting -> cancelled is only a shortcut for a job with no binding.
+        # Claim and handoff can attach a lease without changing the job state.
+        quick_cancel = (
+            state == "cancelled" and patch.get("cancel_requested")
+            and expected_state in {"queued", "waiting_for_capacity"}
+        )
+        guard = self.store.admission_lock(timeout=2.0) if quick_cancel else nullcontext(True)
+        with guard as acquired, self.store.db_lock(), self.store.Session.begin() as session:
+            if not acquired:
+                raise APIError("ACCOUNT_BUSY", "资源分配正在进行，请稍后重试取消", 503, True)
             job=session.scalar(select(GpuJobRow).where(GpuJobRow.id==job_id,GpuJobRow.owner_id==owner_id).with_for_update())
             if not job:
                 raise KeyError(job_id)
+            if (quick_cancel and job.state not in TERMINAL_STATES
+                    and (expected_attempt_id is ... or job.data.get("attempt_id") == expected_attempt_id)
+                    and (job.state != expected_state or job.instance_id or job.data.get("instance_id")
+                         or job.data.get("lease_id") or job.data.get("execution_id"))):
+                # Leave an in-flight claim or execution intact for normal purge
+                # and accounting. Do not create a terminal event prematurely.
+                job.data = dict(job.data, cancel_requested=True, requested_outcome="cancelled")
+                job.version += 1
+                job.updated_at = utcnow()
+                return self._row(job)
             if expected_state is not None and job.state!=expected_state:
                 return self._row(job)
             if expected_execution_id is not ... and job.data.get('execution_id')!=expected_execution_id:

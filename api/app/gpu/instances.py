@@ -1598,7 +1598,10 @@ class InstanceService:
                 current_job = self._find(session, "jobs", current_job_id, job_owner) if current_job_id else None
                 if current_job is not None:
                     if current_job.state in {"completed", "failed", "cancelled"}:
-                        data["current_job_id"] = None
+                        # Shared job and lease associations must be detached
+                        # together, after verifying the terminal execution.
+                        if not data.get("is_shared"):
+                            data["current_job_id"] = None
                     else:
                         job_data = self._data(current_job)
                         bound_instance = job_data.get("instance_id") or current_job.instance_id

@@ -13,7 +13,7 @@ import os
 import secrets
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any
 from urllib.parse import urlencode
 
@@ -321,7 +321,7 @@ class GoogleService:
             raise GoogleOAuthError("OAuth state无效或已过期")
         # Lock only the read-and-consume transition.  The network token
         # exchange happens after this context is released.
-        with self._state_consume_guard():
+        with self._credential_guard():
             rows = [
                 r
                 for r in self._list("credentials")
@@ -333,10 +333,30 @@ class GoogleService:
             if row.get("used_at") or row.get("used") or float(row.get("expires_at", 0)) <= self.clock():
                 raise GoogleOAuthError("OAuth state无效或已过期")
             self._update("credentials", row["id"], {"used_at": self.clock()}, row.get("owner_id"))
+            self._check_reauthorization(row)
             return row
 
+    def _check_reauthorization(self, row):
+        if row["oauth_purpose"] != "colab":
+            return
+        from .accounts import AccountService
+
+        owner = row["owner_id"]
+        default = self._legacy_default_id(owner)
+        slot = row.get("account_id") or default
+        # The Colab scope supplies no verified subject. A new authorization
+        # code can switch Google identities even if both local IDs survive.
+        try:
+            AccountService(self.store, owner).require_no_active_resources(
+                slot, include_unscoped=slot == default
+            )
+        except APIError as exc:
+            if exc.code != "ACCOUNT_HAS_ACTIVE_RESOURCES":
+                raise
+            raise APIError(exc.code, "此账号仍有活动资源，请先停止并确认释放，再重新授权", 409) from None
+
     @contextmanager
-    def _state_consume_guard(self):
+    def _credential_guard(self):
         database = getattr(self.store, "store", self.store)
         admission = getattr(database, "admission_lock", None)
         if not callable(admission):
@@ -381,13 +401,22 @@ class GoogleService:
                 raise ValueError
         except (ValueError, TypeError, AttributeError):
             raise GoogleOAuthError("Google OAuth响应无效")
-        old = self._credential(row.get("oauth_purpose"), row.get("owner_id"), row.get("account_id"))
-        if not refresh and old:
+        # Admission can win while the authorization code is exchanged. Check
+        # again under the same lock as shared allocation before replacing tokens.
+        with self._credential_guard():
+            self._check_reauthorization(row)
+            return self._save_authorization(row, payload, access, refresh, expires_in)
+
+    def _save_authorization(self, row, payload, access, refresh, expires_in):
+        slot = row.get("account_id") or self._legacy_default_id(row["owner_id"])
+        old = self._credential(row["oauth_purpose"], row["owner_id"], slot)
+        if not refresh and old and row["oauth_purpose"] != "colab":
             try:
                 refresh = decrypt_secret(old["encrypted_refresh_token"])
             except (KeyError, TypeError, ValueError):
                 refresh = None
-        if not refresh:
+        # Never join a new Colab principal's access token to an old refresh token.
+        if not isinstance(refresh, str) or not refresh:
             raise GoogleOAuthError("Google OAuth未返回可持久化刷新凭证")
         data = {
             "provider": "google",
@@ -473,18 +502,28 @@ class GoogleService:
             except (ValueError, TypeError, AttributeError):
                 raise GoogleOAuthError("Google OAuth刷新响应无效")
             new_refresh = payload.get("refresh_token")
-            self._update(
-                "credentials",
-                credential["id"],
-                {
-                    "encrypted_access_token": encrypt_secret(new_access),
-                    "encrypted_refresh_token": encrypt_secret(new_refresh)
-                    if new_refresh
-                    else credential["encrypted_refresh_token"],
-                    "expires_at": self.clock() + max(0, expires_in - 60),
-                },
-                self.owner_id,
-            )
+            with self._credential_guard() if purpose == "colab" else nullcontext():
+                if purpose == "colab":
+                    # Unlike reauthorization, refresh is bound to the stored
+                    # grant. Do not overwrite a replacement or a disconnect
+                    # that committed while the refresh request was in flight.
+                    latest = self._credential(purpose, account_id=self.account_id)
+                    if not latest or any(latest.get(k) != credential.get(k) for k in (
+                        "id", "encrypted_refresh_token", "encrypted_access_token"
+                    )):
+                        raise GoogleOAuthError("Colab 授权已更新，请重新读取凭据")
+                self._update(
+                    "credentials",
+                    credential["id"],
+                    {
+                        "encrypted_access_token": encrypt_secret(new_access),
+                        "encrypted_refresh_token": encrypt_secret(new_refresh)
+                        if new_refresh
+                        else credential["encrypted_refresh_token"],
+                        "expires_at": self.clock() + max(0, expires_in - 60),
+                    },
+                    self.owner_id,
+                )
             return new_access
 
     def _credential_client_id(self, row: dict) -> str:

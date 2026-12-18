@@ -83,6 +83,7 @@ class InstanceService:
     _SENSITIVE = {"token", "access_token", "refresh_token", "connectioninfo", "connection_info", "handle", "secret", "password", "authorization", "signed_url"}
     _PUBLIC = {
         "is_shared", "shared_mode", "sharing_scope", "shared_user_ids", "active_job_owner_id", "warmup",
+        "shared_history_hidden",
         "keepalive_policy", "hardware_profile", "drain_reason", "release_reason", "dirty_state", "error_code",
         "provision_spec", "boot", "billing_cursor", "drain_requested_at", "shared_created_by", "hard_deadline_source",
         "id", "owner_id", "project_id", "state", "version", "account_id", "account_alias_snapshot", "provider",
@@ -716,6 +717,25 @@ class InstanceService:
             and not boot.get("retried_by") and data.get("release_reason") not in {"manual_stop", "keepalive_expired"}
             and (data.get("keepalive_policy") or {}).get("started_at") is None
         )
+
+    def hide_shared_history(self, owner, instance_ids):
+        """Only change list visibility. Never infer release from a dismissal."""
+        if owner != "owner":
+            raise AllocationError("仅管理员可清理共享机器历史")
+        ids = set(instance_ids)
+        model = self._model("instances")
+        with self._tx() as session:
+            rows = session.scalars(select(model).where(
+                model.owner_id == owner, model.id.in_(ids)
+            ).order_by(model.id)).all()
+            if len(rows) != len(ids) or any(not row.data.get("is_shared") for row in rows):
+                raise KeyError("shared history")
+            if any(row.state != "deleted" or row.current_job_id for row in rows):
+                raise InstanceConflict("只能移除已结束的共享机器历史")
+            for row in rows:
+                if not row.data.get("shared_history_hidden"):
+                    self._set(row, dict(row.data, shared_history_hidden=True), session=session)
+        return len(ids)
 
     def create_shared(self, owner, key, *, verified_accounts=None, **body):
         if owner != "owner" or not key:

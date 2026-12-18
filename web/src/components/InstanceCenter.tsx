@@ -1,7 +1,7 @@
 import { useDialogDismiss } from './ui';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, RefreshCw, Square, Timer, Wrench } from 'lucide-react';
-import { ApiError, apiMessage, getGpuInstance, setInstanceRetention, stopInstance } from '../lib/gpu-api';
+import { ApiError, apiMessage, getGpuInstance, hideSharedHistory, setInstanceRetention, stopInstance } from '../lib/gpu-api';
 import type { GpuInstance } from './AccountDirectory';
 import { SharedInstanceModal, type SharedAction, type SharedResources } from './SharedInstanceModal';
 import { canManageInstance, instanceQueueable, instanceReusable } from '../lib/instance-submission';
@@ -13,6 +13,8 @@ import styles from './v020.module.css';
 
 type Filter = 'current' | 'active' | 'retained' | 'history';
 type Action = 'retain' | 'unretain' | 'stop';
+const historyPageSize = 5;
+const historyBatchSize = 500;
 type Detail = GpuInstance & {
   jobs?: Array<Record<string, unknown>>;
   events?: Array<Record<string, unknown>>;
@@ -94,8 +96,20 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
   const [highlight, setHighlight] = useState('');
   const shared = instances.filter(item => item.is_shared && !isHistory(item))
     .sort((a, b) => Number(instanceId(b) === highlight) - Number(instanceId(a) === highlight));
-  const history = isAdmin ? sharedHistory(instances) : [];
-  const recent = history.find(item => instanceId(item) === highlight) || history[0];
+  const [historyView, setHistoryView] = useState<'history' | 'review' | null>(null);
+  const [historyLimit, setHistoryLimit] = useState(historyPageSize);
+  const [hidden, setHidden] = useState(new Set<string>());
+  const [dismissIds, setDismissIds] = useState<string[]>([]);
+  const [hiding, setHiding] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const closeHistoryDialog = () => { setDismissIds([]); setHistoryError(''); };
+  const dismissHistoryBackdrop = useDialogDismiss(isAdmin && dismissIds.length > 0, hiding, closeHistoryDialog);
+  const allHistory = isAdmin ? sharedHistory(instances) : [];
+  const isHidden = (item: GpuInstance) => item.shared_history_hidden || hidden.has(instanceId(item));
+  const history = allHistory.filter(item => !isHidden(item));
+  const review = allHistory.filter(item => !releaseConfirmed(item));
+  const hasHistory = history.length > 0 || review.length > 0;
+  const displayed = historyView === 'review' ? review : history;
   const highlighted = isAdmin && highlight ? instances.find(item => item.is_shared && instanceId(item) === highlight) : null;
   const targetId = modal?.instance && instanceId(modal.instance);
   const target = shared.find(item => instanceId(item) === targetId);
@@ -227,6 +241,28 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     </p>;
   }
 
+  function toggleHistory(view: 'history' | 'review') {
+    setHistoryView(historyView === view ? null : view);
+    setHistoryLimit(historyPageSize);
+  }
+
+  async function dismissHistory() {
+    if (hiding || !dismissIds.length) return;
+    setHiding(true);
+    setHistoryError('');
+    try {
+      await hideSharedHistory(dismissIds);
+      setHidden(previous => new Set([...previous, ...dismissIds]));
+      if (dismissIds.includes(highlight)) setHighlight('');
+      closeHistoryDialog();
+      onRefresh?.();
+    } catch (cause) {
+      setHistoryError(apiMessage(cause));
+    } finally {
+      setHiding(false);
+    }
+  }
+
   function historyCard(instance: GpuInstance) {
     const failed = bootFailed(instance);
     return <article key={instanceId(instance)} className={styles.instanceCard}>
@@ -242,6 +278,8 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
           : failed && !releaseConfirmed(instance) ? <span>缺少释放确认，暂不可重新申请</span>
           : failed && instance.can_retry === true && instance.provider === (resources.provider || 'colab') &&
             <button type="button" className={styles.buttonSecondary} onClick={() => setModal({ action: 'create', instance })}>重新申请</button>}
+        {!isHidden(instance) && <button type="button" className={styles.debugLink} disabled={hiding}
+          onClick={() => setDismissIds([instanceId(instance)])}>从历史移除</button>}
       </div>
     </article>;
   }
@@ -319,13 +357,37 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
         </article>;
       })}
     </section>}
-    {recent && <section className={styles.instanceMeta} aria-label="共享机器历史">
-      <strong>共享机器历史 · {history.length}</strong>
-      {historyCard(recent)}
-      {history.length > 1 && <details>
-        <summary>其他共享机器历史（{history.length - 1}）</summary>
-        {history.filter(item => item !== recent).map(historyCard)}
-      </details>}
+    {hasHistory && <section className={styles.instanceMeta} aria-label="共享机器历史">
+      <div className={styles.cardActions}>
+        <button type="button" className={styles.debugLink} disabled={hiding || !history.length}
+          aria-expanded={historyView === 'history'} onClick={() => toggleHistory('history')}>
+          <ChevronDown size={15} aria-hidden />共享机器历史（{history.length}）
+        </button>
+        {review.length > 0 && <button type="button" className={styles.debugLink} disabled={hiding}
+          aria-expanded={historyView === 'review'} onClick={() => toggleHistory('review')}>
+          <span className={styles.warmWarning}>待核查（{review.length}）</span>
+        </button>}
+        {history.length > 0 && <button type="button" className={styles.debugLink} disabled={hiding}
+          onClick={() => setDismissIds(history.slice(0, historyBatchSize).map(instanceId))}>
+          清理历史（{Math.min(history.length, historyBatchSize)}）
+        </button>}
+      </div>
+      {dismissIds.length > 0 && <div className={styles.sheetBackdrop} onClick={dismissHistoryBackdrop}>
+        <div className={styles.sheet} role="dialog" aria-modal="true" aria-labelledby="history-confirm-title">
+          <h3 id="history-confirm-title">确认从历史移除 {dismissIds.length} 条记录？</h3>
+          {dismissIds.length === 1 && <span>实例 {shortId(dismissIds[0])}</span>}
+          <p className={styles.muted}>仅隐藏共享机器历史，不停机，不删除任务或账单。释放未确认的记录仍可在“待核查”查看。</p>
+          {historyError && <p className={styles.error} role="alert">{historyError}</p>}
+          <div className={styles.sheetActions}>
+            <button type="button" className={styles.buttonSecondary} disabled={hiding} onClick={closeHistoryDialog}>取消清理</button>
+            <button type="button" className={styles.button} disabled={hiding} onClick={dismissHistory}>确认移除</button>
+          </div>
+        </div>
+      </div>}
+      {historyView === 'review' && review.length > 0 && <p className={styles.warmWarning}>以下机器缺少释放确认，请核查原租约和提供方记录。</p>}
+      {historyView && displayed.slice(0, historyLimit).map(historyCard)}
+      {historyView && displayed.length > historyLimit && <button type="button" className={styles.buttonSecondary}
+        onClick={() => setHistoryLimit(historyLimit + historyPageSize)}>查看更多（剩余 {displayed.length - historyLimit} 条）</button>}
     </section>}
     {isAdmin && modal && (modal.action === 'create' || (target && canManageInstance(target, isAdmin))) &&
       <SharedInstanceModal {...resources} action={modal.action} instance={target || modal.instance}
@@ -333,7 +395,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
         onClose={() => setModal(null)} onConflict={onRefresh}
         onSaved={id => { setHighlight(id); setModal(null); setError(''); setStatus(''); onRefresh?.(); }} />}
     {(rows.length > 0 || !shared.length) && <>
-    {isAdmin && (recent || shared.length > 0) && <strong>个人实例</strong>}
+    {isAdmin && (hasHistory || shared.length > 0) && <strong>个人实例</strong>}
     <div className={styles.toolbar}>
       <div className={styles.filterGroup} role="group" aria-label="实例筛选">
         {([

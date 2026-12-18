@@ -94,6 +94,12 @@ class SharedCreateInput(SharingInput):
     instance_label: str | None = Field(None, max_length=64)
 
 
+class HideSharedHistoryInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    instance_ids: list[str] = Field(min_length=1, max_length=500)
+    confirmed: bool = Field(strict=True)
+
+
 class WorkbenchActionInput(BaseModel):
     model_config = ConfigDict(extra="allow")
     action: str = Field(min_length=1, max_length=64)
@@ -252,6 +258,18 @@ def _manage(request, user, body, method, instance_id=None, status=202):
 @router.post("/instances/shared", status_code=202)
 def create_shared(body: SharedCreateInput, request: Request, user=Depends(current_user)):
     return _manage(request, user, body, "create_shared")
+
+
+@router.post("/instances/shared/history/hide")
+def hide_shared_history(body: HideSharedHistoryInput, request: Request, user=Depends(current_user)):
+    super_admin(user)
+    if not body.confirmed:
+        raise APIError("CONFIRM_REQUIRED", "请确认移除共享机器历史", 422)
+    try:
+        count = _service(request).hide_shared_history(user["id"], body.instance_ids)
+    except (InstanceServiceError, KeyError) as exc:
+        raise _domain_error(exc) from exc
+    return ok({"count": count}, request)
 
 
 @router.patch("/instances/{instance_id}/sharing")

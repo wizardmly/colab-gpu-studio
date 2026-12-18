@@ -98,7 +98,7 @@ export function ColabRuntimeBar({
 
   const summary = describeColabRuntime({ runtime, settings, accounts, instances, runtimeChoice });
   const last = isAdmin && runtime === 'colab' && !summary.primaryInstance
-    ? sharedHistory(instances).find(i => i.provider === 'colab') : undefined;
+    ? sharedHistory(instances).find(i => i.provider === 'colab' && !i.shared_history_hidden) : undefined;
   const failed = last && bootFailed(last) && !last.boot?.retried_by;
   if (failed) {
     summary.tone = 'attention';

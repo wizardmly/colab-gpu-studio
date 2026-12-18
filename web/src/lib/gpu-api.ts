@@ -689,6 +689,8 @@ export const setInstanceRetention = (instanceId: string, body: InstanceRetention
   apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(instanceId)}/retention`, write('PATCH', body, idempotencyKey));
 export const createSharedInstance = (body: SharedCreateRequest, key: string) =>
   apiFetch<GpuInstance>('/api/gpu/instances/shared', write('POST', body, key));
+export const hideSharedHistory = (ids: string[]) =>
+  apiFetch<{ count: number }>('/api/gpu/instances/shared/history/hide', post({ instance_ids: ids, confirmed: true }));
 export const updateSharedKeepalive = (id: string, body: KeepaliveRequest, key: string) =>
   apiFetch<GpuInstance>(`/api/gpu/instances/${encodeURIComponent(id)}/keepalive`, write('PATCH', body, key));
 export const updateSharedSharing = (id: string, body: SharingRequest, key: string) =>

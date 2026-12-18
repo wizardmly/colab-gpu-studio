@@ -146,6 +146,7 @@ export interface StopOptions {
   force_interrupt_active_job?: boolean;
 }
 export interface SharedInstanceFields {
+  shared_history_hidden?: boolean;
   can_retry?: boolean;
   release_confirmed?: boolean;
   boot?: {

@@ -288,6 +288,7 @@ test('admin polling preserves failed boot, separates history and confirms a pref
     boot: { attempts: 3, max_retries: 2, retries_used: 2 } };
   for (const can_retry of [undefined, false]) {
     await poll({ ...failed, can_retry });
+    if (can_retry === undefined) await click('共享机器历史（1）');
     assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
     assert.match(document.body.textContent, /缺少释放确认/);
     assert.doesNotMatch(query('article').textContent, /已释放/);
@@ -317,6 +318,61 @@ test('admin polling preserves failed boot, separates history and confirms a pref
   assert.notEqual(writes[0].key, writes[1].key);
   await poll({ ...failed, boot: { retried_by: 'boot-2' } });
   assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
+});
+
+test('shared history is compact, paged, admin-only and keeps dismissed releases available for review', async t => {
+  const records = Array.from({ length: 8 }, (_, n) => ({
+    ...managed, id: 'past-' + n, state: 'deleted', release_reason: 'NO_RUNTIMES',
+    instance_label: '历史机器' + n, release_confirmed: n >= 2, can_retry: n >= 2,
+    boot: { max_retries: 37, attempts: 38, retries_used: 37 },
+  }));
+  const waiting = { ...managed, id: 'waiting', state: 'requested', boot: { next_retry_at: 1000 } };
+  const personal = { id: 'personal', state: 'deleted' };
+  const props = { ...base, isAdmin: true, instances: [...records, waiting, personal] };
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    assert.equal(path, '/api/gpu/instances/shared/history/hide');
+    const body = JSON.parse(init.body);
+    writes.push(body);
+    return Response.json({ data: { count: body.instance_ids.length } });
+  });
+  const root = await mount(t, InstanceCenter, props);
+  const history = () => query('[aria-label="共享机器历史"]');
+  const cards = () => history().querySelectorAll('article');
+  assert.equal(cards().length, 0);
+  assert.ok(button('待核查（2）'));
+  await click('共享机器历史（8）');
+  assert.equal(cards().length, 5);
+  await click('查看更多（剩余 3 条）');
+  assert.equal(cards().length, 8);
+  assert.match(cards()[0].textContent, /暂无可分配.*缺少释放确认/);
+  await click(buttons(cards()[0]).find(b => b.textContent === '从历史移除'));
+  assert.equal(writes.length, 0);
+  await click('确认移除');
+  assert.deepEqual(writes[0], { instance_ids: ['past-0'], confirmed: true });
+  assert.equal(cards().length, 7);
+  await click('待核查（2）');
+  assert.equal(cards().length, 2);
+  assert.doesNotMatch(history().textContent, /历史机器2/);
+  assert.ok(!buttons(history()).some(b => b.textContent === '重新申请'));
+  await click('清理历史（7）');
+  assert.match(history().textContent, /确认从历史移除 7 条记录/);
+  await click('取消清理');
+  assert.equal(writes.length, 1);
+  await click('清理历史（7）');
+  await click('确认移除');
+  assert.deepEqual(writes[1], { instance_ids: records.slice(1).map(r => r.id), confirmed: true });
+  assert.equal(cards().length, 2);
+  assert.ok(query('[aria-label="历史 1"]'));
+  assert.match(query('[aria-label="共享实例"]').textContent, /等待重试/);
+  const refreshed = { ...props, instances: records.map(r => ({ ...r, shared_history_hidden: true })) };
+  await act(async () => root.render(createElement(InstanceCenter, { ...refreshed, key: 'reload' })));
+  assert.equal(cards().length, 0);
+  await click('待核查（2）');
+  assert.equal(cards().length, 2);
+  assert.doesNotMatch(history().textContent, /从历史移除|清理历史/);
+  assert.doesNotMatch(markup(ColabRuntimeBar, refreshed).textContent, /上次共享/);
+  assert.doesNotMatch(markup(InstanceCenter, { ...refreshed, isAdmin: false }).textContent, /待核查|共享机器历史/);
 });
 
 test('admin edits carry versions and unique keys, idle stop does not consent to interruption', async t => {

@@ -97,7 +97,7 @@ export function ColabRuntimeBar({
   const enableKeys = useRef<Record<string, string>>({});
 
   const summary = describeColabRuntime({ runtime, settings, accounts, instances, runtimeChoice });
-  const hasShared = summary.liveInstances.some(item => item.is_shared);
+  const hasShared = instances.some(item => item.is_shared && item.state !== 'deleted');
   const sharedPrimary = summary.primaryInstance?.is_shared ? summary.primaryInstance : null;
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
   const dailyCap = Number(usage?.daily_limit ?? settings?.budget?.daily_units ?? 0);

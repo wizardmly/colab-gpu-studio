@@ -161,6 +161,18 @@ test('member runtime popover and instance center only offer a shared pin, even w
   assert.doesNotMatch(document.body.textContent, /private-job|pool/);
 });
 
+test('mock shared runtime hides emergency stop for members but keeps it for admins', async t => {
+  const row = { ...shared, provider: 'mock', state: 'busy', busy: true };
+  const props = { ...base, runtime: 'mock', instances: [row], activeJobsCount: 1, isAdmin: false };
+  const root = await mount(t, ColabRuntimeBar, props);
+  await click(query('[aria-haspopup="dialog"]'));
+  const dialog = query('[role="dialog"]');
+  assert.match(dialog.textContent, /1 个进行中/);
+  assert.ok(!buttons(dialog).some(el => el.textContent.includes('急停任务')));
+  await act(async () => root.render(createElement(ColabRuntimeBar, { ...props, isAdmin: true })));
+  assert.equal(button('急停任务 (1)').disabled, false);
+});
+
 test('selection, creation and job rows are read-only for members and show eligibility and handoff', async t => {
   let changed;
   await mount(t, RuntimeSelection, { ...base, provider: 'colab', workflow, instances: [low, shared],

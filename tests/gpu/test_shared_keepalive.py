@@ -29,12 +29,12 @@ def spec(card, shape="STANDARD"):
 
 
 class Rig:
-    def __init__(self, monkeypatch, tmp_path):
+    def __init__(self, monkeypatch, tmp_path, *, database_url="sqlite:///:memory:"):
         from app.config import settings
 
         monkeypatch.setattr(settings, "data_dir", tmp_path)
         monkeypatch.setenv("GPU_STORAGE", "local")
-        self.store = Store("sqlite:///:memory:")
+        self.store = Store(database_url)
         self.repo = Repository(self.store)
         self.now = time.time()
         self.provider = MockColabProvider()

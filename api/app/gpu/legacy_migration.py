@@ -14,6 +14,8 @@ from typing import Any
 
 from sqlalchemy import inspect, text
 
+from . import TERMINAL_STATES
+
 _LEGACY_NAMESPACE = uuid.NAMESPACE_URL
 _LEGACY_ACCOUNT_PREFIX = "colab-gpu-studio:v0.2.0:legacy-account:"
 _LEGACY_INSTANCE_PREFIX = "colab-gpu-studio:v0.2.0:legacy-instance:"
@@ -26,6 +28,7 @@ _IDENTITY_FIELDS = {
     "gpu_instances": ("account_id", "current_job_id"),
 }
 _UNSET = object()
+_SharedRefs = set[tuple[str, str, str, str]]
 
 
 def legacy_account_id(owner_id: str) -> str:
@@ -109,6 +112,136 @@ def _owner_instance(bind, instance_id: str | None, owner_id: str | None) -> str 
     return str(row["id"])
 
 
+def _owned_row(bind, table, key, owner):
+    if not isinstance(key, str) or not key:
+        return {}
+    return bind.execute(
+        text(f"SELECT * FROM {table} WHERE id=:id AND owner_id=:owner"), {"id": key, "owner": owner}
+    ).mappings().first() or {}
+
+
+def _matches(row, data, field, expected):
+    """Allow one missing copy, never two different identities."""
+    typed, stored = row.get(field), data.get(field)
+    return expected in (typed, stored) and all(v in (None, "", expected) for v in (typed, stored))
+
+
+def _closed_segment(bind, job, data, instance_id, account_id):
+    # _complete_shared commits this independent owner record when it unbinds,
+    # even on cancellation before prepare_execution. Keep its key in sync with
+    # InstanceService._shared_usage.
+    attempt = data.get("execution_id") or data.get("attempt_id") or data.get("started_epoch")
+    key = f"shared-job:{instance_id}:{job['id']}:{attempt}"
+    if "gpu_instance_usage_segments" not in _tables(bind):
+        return False
+    segment = _owned_row(
+        bind, "gpu_instance_usage_segments", str(uuid.uuid5(uuid.NAMESPACE_URL, key)), job["owner_id"]
+    )
+    usage = _json(segment.get("data"))
+    return (
+        segment.get("state") == "closed" and usage.get("segment_kind") == "shared_job"
+        and usage.get("segment_key") == key and usage.get("job_id") == job["id"]
+        and usage.get("execution_id") == data.get("execution_id")
+        and _matches(segment, usage, "instance_id", instance_id)
+        and _matches(segment, usage, "account_id", account_id)
+    )
+
+
+def _execution_matches(state, execution_state):
+    # prepare_execution writes "starting" during loading; cleanup leaves the
+    # execution at its last phase until transition_job commits both outcomes.
+    if state == "loading":
+        return execution_state == "starting"
+    if state in {"cleaning_up", "cleanup_pending"}:
+        return execution_state in {"starting", "running", "uploading"}
+    return state in TERMINAL_STATES | {"running", "uploading"} and execution_state == state
+
+
+def _active_binding(instance, inst, lease, binding, jid, owner):
+    handle = binding.get("handle")
+    return (
+        instance["state"] in {"busy", "draining", "releasing"}
+        and not inst.get("runtime_deleted")
+        and inst.get("current_job_id") in (None, "", jid) and inst.get("active_job_owner_id") == owner
+        and lease["state"] == "active" and not binding.get("remote_deleted")
+        and binding.get("owner_job_id") == jid and binding.get("current_job_id") == jid
+        and binding.get("active_job_owner_id") == owner and isinstance(handle, dict)
+        and handle.get("owner_id") == "owner" and handle.get("owner_job_id") == jid
+        and handle.get("job_id") == jid
+        and all(binding.get(k) and handle.get(k) == binding[k] for k in ("runtime_id", "request_id"))
+    )
+
+
+def _shared_refs(bind, job, data, *, previous=False) -> _SharedRefs:
+    """Prove exact cross-owner edges before typed/JSON repair can hide conflicts."""
+    owner, jid = job["owner_id"], job["id"]
+    if (not owner or owner == "owner" or data.get("shared_instance") is not True
+            or data.get("shared_instance_owner_id") != "owner" or data.get("billing_kind") != "shared_job"):
+        return set()
+    source = {} if previous else job
+    iid = source.get("instance_id") or data.get("instance_id")
+    aid = source.get("account_id") or data.get("account_id")
+    if (not iid or not aid or not _matches(source, data, "instance_id", iid)
+            or not _matches(source, data, "account_id", aid) or not _is_registered_multi_user(bind, owner)):
+        return set()
+    instance = _owned_row(bind, "gpu_instances", iid, "owner")
+    inst = _json(instance.get("data"))
+    if (inst.get("is_shared") is not True or inst.get("shared_mode") != "keepalive"
+            or inst.get("shared_created_by") != "owner" or not _matches(instance, inst, "account_id", aid)):
+        return set()
+    account = _owned_row(bind, "gpu_accounts", aid, "owner")
+    lid = inst.get("lease_id")
+    lease = _owned_row(bind, "gpu_leases", lid, "owner")
+    binding = _json(lease.get("data"))
+    if (not account or _json(account["data"]).get("account_id", aid) != aid
+            or binding.get("shared_keepalive") is not True or binding.get("instance_bound") is not True
+            or binding.get("provider") != inst.get("provider")
+            or (instance["state"] == "deleted") != (lease["state"] == "deleted")
+            or any(not binding.get(k) or data.get(k) not in (None, binding[k]) for k in ("runtime_id", "request_id"))
+            or not _matches(lease, binding, "instance_id", iid)
+            or not _matches(lease, binding, "account_id", aid)):
+        return set()
+
+    state = data.get("state") if previous else job["state"]
+    eid = data.get("execution_id")
+    refs = set()
+    if eid is not None:
+        execution = _owned_row(bind, "gpu_executions", eid, owner)
+        attempt = _json(execution.get("data"))
+        if (attempt.get("job_id") != jid or attempt.get("lease_id") != lid or attempt.get("worker_session_id") != lid
+                or execution.get("project_id") != job.get("project_id")
+                or not _matches(execution, attempt, "instance_id", iid)
+                or not _matches(execution, attempt, "account_id", aid)
+                or not _execution_matches(state, execution.get("state"))):
+            return set()
+        refs.add(("gpu_executions", eid, owner, iid))
+    if not previous and instance.get("current_job_id") == jid:
+        if data.get("lease_id") != lid or not _active_binding(instance, inst, lease, binding, jid, owner):
+            return set()
+        if not eid and state not in {
+            "queued", "validating", "waiting_for_capacity", "allocating", "preparing", "loading",
+            "cleaning_up", "cleanup_pending", "cancelled", "failed",
+        }:
+            return set()
+        refs.add(("gpu_instances", iid, "owner", jid))
+    else:
+        # The same lease may already serve another member or a newer attempt.
+        if not _closed_segment(bind, job, data, iid, aid):
+            return set()
+        if previous:
+            # retry_attempt keeps the old execution but replaces the live job identity.
+            return refs if state in {"failed", "cancelled"} and data.get("lease_id") is None else set()
+        if jid in (inst.get("current_job_id"), binding.get("current_job_id"), binding.get("owner_job_id")):
+            return set()
+        if state in TERMINAL_STATES:
+            if data.get("lease_id") is not None or (not eid and state == "completed"):
+                return set()
+        elif state not in {"cleaning_up", "cleanup_pending"} or data.get("lease_id") != lid:
+            return set()
+    refs.add(("gpu_jobs", jid, owner, iid))
+    return refs
+
+
 def _legacy_lease(row: dict) -> bool:
     """Recognize the old lease shape, not a freshly-created modern lease."""
     payload = _json(row.get("data"))
@@ -185,7 +318,7 @@ def _default_accounts(bind, legacy_rows: dict[str, bool]) -> dict[str, str]:
     return accounts
 
 
-def _sync_row(bind, table: str, row: dict, **values: object) -> dict:
+def _sync_row(bind, table: str, row: dict, *, shared=(), **values: object) -> dict:
     """Synchronize only changed identity fields; never rewrite modern rows."""
     columns = _columns(bind, table)
     original_payload = _json(row.get("data"))
@@ -194,7 +327,7 @@ def _sync_row(bind, table: str, row: dict, **values: object) -> dict:
     for field, value in values.items():
         if field not in columns or value is _UNSET:
             continue
-        _validate_identity_owner(bind, field, value, row.get("owner_id"), table=table)
+        _validate_identity_owner(bind, table, row, field, value, shared)
         if value is None:
             if row.get(field, _UNSET) not in (_UNSET, None):
                 updates[field] = None
@@ -260,33 +393,39 @@ def _owner_job(bind, job_id: str | None, owner_id: str | None) -> str | None:
     return str(row["id"])
 
 
-def _validate_identity_owner(
-    bind, field: str, value: object, owner_id: str | None, *, table: str | None = None
-) -> None:
+def _validate_identity_owner(bind, table, row, field, value, shared) -> str | None:
+    owner_id = row.get("owner_id")
     if value in (None, "") or owner_id in (None, ""):
         return
     if field == "account_id":
         allow_pool = table in {"gpu_jobs", "gpu_executions", "gpu_leases", "gpu_instances"}
-        _owner_account(bind, str(value), owner_id, allow_pool=allow_pool)
-        return
+        return _owner_account(bind, str(value), owner_id, allow_pool=allow_pool)
+    if (table, row["id"], owner_id, str(value)) in shared:
+        return str(value)
     validators = {
         "instance_id": _owner_instance,
         "current_job_id": _owner_job,
     }
-    validators[field](bind, str(value), owner_id)
+    return validators[field](bind, str(value), owner_id)
 
 
-def _repair_typed_json_drift(bind, table: str) -> None:
+def _repair_typed_json_drift(bind, table: str, shared: _SharedRefs) -> None:
     for row in _rows(bind, table):
         values: dict[str, object] = {}
         payload = _json(row.get("data"))
+        if table == "gpu_jobs":
+            shared.update(_shared_refs(bind, row, payload))
+            history = payload.get("attempt_history")
+            for previous in history if isinstance(history, list) else []:
+                if isinstance(previous, dict) and previous.get("execution_id"):
+                    shared.update(_shared_refs(bind, row, previous, previous=True))
         for field in _IDENTITY_FIELDS[table]:
             if field not in row:
                 continue
             typed = row.get(field)
             json_value = payload.get(field)
-            _validate_identity_owner(bind, field, typed, row.get("owner_id"), table=table)
-            _validate_identity_owner(bind, field, json_value, row.get("owner_id"), table=table)
+            _validate_identity_owner(bind, table, row, field, typed, shared)
+            _validate_identity_owner(bind, table, row, field, json_value, shared)
             if typed not in (None, ""):
                 if str(json_value) != str(typed):
                     values[field] = typed
@@ -295,7 +434,7 @@ def _repair_typed_json_drift(bind, table: str) -> None:
                 # identity columns the old JSON value is the only binding.
                 values[field] = None if field == "current_job_id" else json_value
         if values:
-            _sync_row(bind, table, row, **values)
+            _sync_row(bind, table, row, shared=shared, **values)
 
 
 def repair_legacy_identity(bind) -> None:
@@ -306,8 +445,9 @@ def repair_legacy_identity(bind) -> None:
     accounts = _default_accounts(bind, _legacy_owner_needs_default(bind))
     # Validate both representations before any legacy pass can overwrite JSON
     # with a typed value from the same row.
+    shared: _SharedRefs = set()
     for table in ("gpu_credentials", "gpu_jobs", "gpu_executions", "gpu_leases", "gpu_instances"):
-        _repair_typed_json_drift(bind, table)
+        _repair_typed_json_drift(bind, table, shared)
     credential_rows = _rows(bind, "gpu_credentials")
     job_rows = _rows(bind, "gpu_jobs")
     lease_rows = _rows(bind, "gpu_leases")
@@ -382,7 +522,7 @@ def repair_legacy_identity(bind) -> None:
             if current_job_id is not None:
                 instance_values["current_job_id"] = current_job_id
             if instance_values:
-                _sync_row(bind, "gpu_instances", dict(existing), **instance_values)
+                _sync_row(bind, "gpu_instances", dict(existing), shared=shared, **instance_values)
         elif instance_id is not None and legacy:
             if legacy_job_id and _same_owner_job(bind, owner, legacy_job_id):
                 current_job_id = None if row.get("state") == "deleted" else legacy_job_id
@@ -438,7 +578,7 @@ def repair_legacy_identity(bind) -> None:
         payload = _json(row.get("data"))
         lease_key = (owner, payload.get("lease_id")) if payload.get("lease_id") else None
         raw_instance = _identity_from_row(row, "instance_id")
-        instance_id = _owner_instance(bind, raw_instance, owner) if raw_instance else None
+        instance_id = _validate_identity_owner(bind, "gpu_jobs", row, "instance_id", raw_instance, shared)
         if instance_id is None and lease_key:
             instance_id = lease_to_instance.get(lease_key)
         if instance_id is None:
@@ -455,7 +595,7 @@ def repair_legacy_identity(bind) -> None:
         if instance_id:
             values["instance_id"] = instance_id
         if values:
-            _sync_row(bind, "gpu_jobs", row, **values)
+            _sync_row(bind, "gpu_jobs", row, shared=shared, **values)
 
     for row in execution_rows:
         owner = row.get("owner_id")
@@ -464,7 +604,7 @@ def repair_legacy_identity(bind) -> None:
         payload = _json(row.get("data"))
         lease_key = (owner, payload.get("lease_id")) if payload.get("lease_id") else None
         raw_instance = _identity_from_row(row, "instance_id")
-        instance_id = _owner_instance(bind, raw_instance, owner) if raw_instance else None
+        instance_id = _validate_identity_owner(bind, "gpu_executions", row, "instance_id", raw_instance, shared)
         if instance_id is None and lease_key:
             instance_id = lease_to_instance.get(lease_key)
         if instance_id is None and payload.get("job_id"):
@@ -481,7 +621,7 @@ def repair_legacy_identity(bind) -> None:
         if instance_id:
             values["instance_id"] = instance_id
         if values:
-            _sync_row(bind, "gpu_executions", row, **values)
+            _sync_row(bind, "gpu_executions", row, shared=shared, **values)
 
 def upgrade_legacy_identity(bind) -> None:
     repair_legacy_identity(bind)

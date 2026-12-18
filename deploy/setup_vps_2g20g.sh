@@ -54,7 +54,7 @@ if [ ! -f .env ]; then
   esac
 
   docker run --rm -v "$PWD":/app -w /app python:3.12-slim \
-    sh -c "pip install -q --no-cache-dir cryptography && python scripts/init_env.py --site-url '$SITE_URL_ARG'"
+    sh -c "pip install -q --no-cache-dir -c requirements.lock cryptography && python scripts/init_env.py --site-url '$SITE_URL_ARG'"
 
   # 针对真实 GPU（出图 + MiniMax H3 出视频 + Google AI Ultra 高额度/30TB Drive）写入生产参数
   set_env_var "ENVIRONMENT" "production"

@@ -62,6 +62,14 @@ grep -Ev '^(psycopg|cryptography==|pillow==|argon2)' requirements.lock > .requir
 
 rm -f .requirements-termux.txt
 
+# Check the system builds against the locked security floors without compiling replacements.
+if ! ./.venv/bin/pip install --dry-run --no-index --no-deps \
+  "$(sed -n 's/^cryptography==/cryptography>=/p' requirements.lock)" \
+  "$(sed -n 's/^pillow==/pillow>=/p' requirements.lock)"; then
+  echo "请先用 pkg 升级 python-cryptography 和 python-pillow，再重新启动。" >&2
+  exit 1
+fi
+
 echo "[4/4] 启动 Colab GPU Studio..."
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true

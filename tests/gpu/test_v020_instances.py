@@ -138,7 +138,7 @@ def test_retention_is_idempotent_and_stop_wins(repo):
     first = service.retention("owner-1", instance["id"], "retain", 10, "retain-key")
     again = service.retention("owner-1", instance["id"], "retain", 10, "retain-key")
     assert first == again
-    assert first["state"] == "retained_idle"
+    assert first["state"] == "allocating"
     assert first["idle_deadline_at"] == 700.0
 
     stopped = service.stop("owner-1", instance["id"], "stop-key")
@@ -151,6 +151,7 @@ def test_retention_never_extends_hard_deadline_and_usage_replay_is_free(repo):
     service = InstanceService(repo, clock=lambda: 100.0, config={"max_idle_minutes": 60})
     instance = service.allocate(job(lifecycle="retain", hard_deadline_at=350.0))
     retained = service.retention("owner-1", instance["id"], "smart", 60, "smart-key")
+    assert retained["state"] == "allocating"
     assert retained["idle_deadline_at"] == 350.0
     assert retained["hard_deadline_at"] == 350.0
 
@@ -344,7 +345,8 @@ def test_instance_retention_override_is_authoritative_and_deletion_requires_conf
 def test_remote_confirmed_deletion_can_close_retained_idle_instance(repo):
     service = InstanceService(repo, clock=lambda: 100.0, config={"max_idle_minutes": 30})
     instance = service.allocate(job(lifecycle="retain"))
-    retained = service.retention("owner-1", instance["id"], "retain", 10, "retained-delete-key")
+    service.retention("owner-1", instance["id"], "retain", 10, "retained-delete-key")
+    retained = service.complete(job(lifecycle="retain"))
     assert retained["state"] == "retained_idle"
     deleted = service.mark_deleted("owner-1", instance["id"], remote_deleted=True)
     assert deleted["state"] == "deleted"

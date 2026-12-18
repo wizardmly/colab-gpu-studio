@@ -14,6 +14,7 @@ from app.gpu.compute import GpuConfig, MockColabProvider
 from app.gpu.instances import BudgetError
 from app.gpu.repository import Repository
 from app.gpu.scheduler import Scheduler
+from test_v020_instance_routes import _client
 
 ADMIN = {"id": "owner", "role": "admin"}
 MEMBER = {"id": "member", "role": "user"}
@@ -30,9 +31,9 @@ def lanes(tmp_path, monkeypatch):
     provider.list_specs = lambda: [{"key": spec, "eligible": True}]
     monkeypatch.setattr(ccu, "maybe_sample_balance", lambda *_: None)
 
-    def reserve(key, aid):
+    def reserve(key, aid, *, unit_rate=0.05):
         scheduler = Scheduler(
-            Store(url), config=GpuConfig(real_enabled=True, unit_rate=0.05),
+            Store(url), config=GpuConfig(real_enabled=True, unit_rate=unit_rate),
             provider_factory=lambda _: provider, clock=lambda: now[0],
         )
         repo = scheduler.store
@@ -80,6 +81,46 @@ def test_first_create_rechecks_committed_limits(lanes, scope):
     assert repo.get("leases", current["lease_id"])["create_attempts"] == 0
     assert provider.delete_calls == 0
     assert not repo.list("usage") and not repo.list("instance_usage_segments")
+
+
+@pytest.mark.parametrize("cap, patch, error", [
+    pytest.param(1.5, None, None, id="exact"),
+    pytest.param(1, None, "gpu_budget_exceeded", id="lowered"),
+    pytest.param(1.5, {"current_job_id": None}, "gpu_instance_conflict", id="detached-job"),
+    pytest.param(1.5, {"lease_id": None}, "gpu_instance_conflict", id="detached-lease"),
+    pytest.param(1.5, {"state": "cleanup_pending"}, "gpu_instance_conflict", id="cleanup"),
+])
+def test_retention_before_first_create(lanes, cap, patch, error, monkeypatch):
+    api, provider, _, reserve = lanes
+    scheduler, job = reserve("a", "one", unit_rate=1)
+    repo = scheduler.store
+    iid = job["instance_id"]
+    budgets.save_global(api, dict(FREE, daily=1.5))
+    with _client(scheduler.instance_service, repo) as client:
+        response = client.patch(
+            f"/api/gpu/instances/{iid}/retention",
+            json={"mode": "retain", "idle_minutes": 1, "key": "retain"},
+        )
+    assert response.status_code == 202
+    instance = repo.get("instances", iid)
+    assert response.json()["data"]["state"] == instance["state"] == "allocating"
+    assert repo.get("jobs", job["id"])["instance_state"] == "allocating"
+    assert instance["current_job_id"] == job["id"]
+    assert (instance["budget_reserved"], instance["retention_reserved"]) == (0.5, 1)
+    if cap < 1.5:
+        budgets.save_global(api, dict(FREE, daily=cap))
+    if patch:
+        # The scheduler samples balance after binding the lease, before the create intent.
+        def invalidate(*_):
+            repo.update("instances", iid, patch, "owner")
+
+        monkeypatch.setattr(ccu, "maybe_sample_balance", invalidate)
+
+    scheduler.tick()
+    current = repo.get("jobs", job["id"])
+    assert current.get("error_code") == error
+    assert current["state"] == ("cleaning_up" if error else "preparing")
+    assert provider.create_calls == repo.get("leases", current["lease_id"])["create_attempts"] == (0 if error else 1)
 
 
 def test_existing_handle_is_recovered_after_budget_cut(lanes):

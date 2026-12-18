@@ -1533,10 +1533,9 @@ class InstanceService:
                 data["retained_until"] = data["idle_deadline_at"]
                 data["retention_mode"] = mode
                 data["retention_overridden"] = True
-                # Retention is an explicit lifecycle transition.  The
-                # scheduler may still finish the current job afterwards, but
-                # the durable instance policy is already retained_idle.
-                state = "retained_idle"
+                # First create requires the allocation to remain live. complete()
+                # applies the updated policy once the job releases the instance.
+                state = "allocating" if instance.state == "allocating" else "retained_idle"
             else:
                 has_jobs_table = False
                 try:

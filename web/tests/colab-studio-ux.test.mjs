@@ -115,23 +115,25 @@ test('describeColabRuntime surfaces warm, busy, ready, attention, and mock state
   assert.equal(busy.pillLabel, 'A100 运行中');
 
   const allocNeeded = describeColabRuntime({
-    runtime: 'colab',
+    runtime: 'mock',
     settings: realSettings,
     accounts: [unallocatedAccount],
     instances: [],
     runtimeChoice: baseChoice,
   });
   assert.equal(allocNeeded.tone, 'attention');
+  assert.equal(allocNeeded.pillLabel, '需开启分配');
   assert.equal(allocNeeded.needsAllocationAccount?.account_id, 'acct-unallocated');
 
   const driveNeeded = describeColabRuntime({
-    runtime: 'colab',
+    runtime: 'mock',
     settings: realSettings,
     accounts: [noDriveAccount],
     instances: [],
     runtimeChoice: baseChoice,
   });
   assert.equal(driveNeeded.tone, 'attention');
+  assert.equal(driveNeeded.pillLabel, '需连接云盘');
   assert.equal(driveNeeded.needsDriveAccount?.account_id, 'acct-no-drive');
 
   const explicitMock = describeColabRuntime({

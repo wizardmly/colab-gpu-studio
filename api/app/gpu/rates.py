@@ -8,6 +8,7 @@ Budget caps still reserve the max-runtime worst case; this number is only what t
 from __future__ import annotations
 
 import statistics
+from datetime import datetime
 
 HOURLY = {
     "L4": 1.64,
@@ -19,6 +20,41 @@ HOURLY = {
 }
 T4_HIGHMEM = 1.2
 A100_HIGHMEM = 7.5
+
+
+def _epoch(value):
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    return value if isinstance(value, (int, float)) else None
+
+
+def rolling_usage_units(row, units, now):
+    """Prorate interval charges in the trailing day and 31 days. Keep legacy point charges intact."""
+    start, end = _epoch(row.get("started_at")), _epoch(row.get("ended_at"))
+    if start is None or end is None or end <= start:
+        stamp = _epoch(row.get("created_epoch"))
+        if stamp is None:
+            stamp = _epoch(row.get("epoch"))
+        if stamp is None:
+            stamp = start if start is not None else now
+        return (units if stamp >= now - 86400 else 0, units if stamp >= now - 31 * 86400 else 0)
+
+    # An hour of overhead may contain gaps billed separately to jobs.
+    intervals = row.get("idle_intervals") or [(start, end)]
+    duration = sum(right - left for left, right in intervals)
+
+    def charge(days):
+        cutoff = now - days * 86400
+        overlap = sum(max(0, min(right, now) - max(left, cutoff)) for left, right in intervals)
+        return units * (overlap / duration)
+
+    return charge(1), charge(31)
 
 
 def minute_rate(spec_key: dict | None) -> float:

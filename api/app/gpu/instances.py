@@ -24,7 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from app.db import utc_isoformat
 
 from .manifest import digest
-from .rates import minute_rate
+from .rates import minute_rate, rolling_usage_units
 from .sharing import (
     GPU_CAPABILITY_TABLE,
     actual_spec,
@@ -397,13 +397,9 @@ class InstanceService:
             value = data.get("actual_units") if data.get("actual_units") is not None else data.get("estimated_units")
             if value is None:
                 continue
-            value = float(value)
-            stamp = data.get("created_epoch", data.get("epoch", data.get("started_at")))
-            stamp = float(stamp) if stamp is not None else None
-            if stamp is None or stamp >= now - 31 * 86400:
-                monthly += value
-            if stamp is None or stamp >= now - 86400:
-                daily += value
+            day, month = rolling_usage_units(data, float(value), now)
+            daily += day
+            monthly += month
 
         for row in self._rows(session, "instances"):
             data = self._data(row)
@@ -653,6 +649,28 @@ class InstanceService:
             raise AllocationError("没有满足预热工作流资源要求的 GPU 规格")
         return specs
 
+    def _select_shared_pair(self, session, provider, specs, accounts, policy):
+        from . import ccu
+
+        balances = ccu.read_state().get("snapshots", {}) if provider != "mock" else {}
+        minimum = self._cfg("shared_min_ccu_balance", 0.5)
+        budget_error = None
+        for index, spec in enumerate(specs):
+            reserved = self._shared_rate(provider, spec) * min(60, policy["max_minutes"] or 60)
+            for account in accounts:
+                if provider != "mock":
+                    if ccu_depleted(spec, balances.get(self._account_id(account)), minimum):
+                        continue
+                    try:
+                        self._check_budget(session, account, reserved)
+                    except BudgetError as exc:
+                        budget_error = exc
+                        continue
+                return account, specs[index:], reserved
+        if budget_error:
+            raise budget_error
+        raise AllocationError("无可用管理员算力账号")
+
     def create_shared(self, owner, key, *, verified_accounts=None, **body):
         if owner != "owner" or not key:
             raise AllocationError("仅管理员可创建共享机，须提供幂等键")
@@ -680,27 +698,9 @@ class InstanceService:
             accounts = self._shared_accounts(session, provider, aid)
             if verified_accounts is not None:
                 accounts = [a for a in accounts if self._account_id(a) in verified_accounts]
-            if provider != "mock":
-                from . import ccu
-
-                balances = ccu.read_state().get("snapshots", {})
-                accounts = [a for a in accounts if not ccu_depleted(
-                    specs[0], balances.get(self._account_id(a)), self._cfg("shared_min_ccu_balance", 0.5)
-                )]
             occupied = {r.account_id for r in live}
             accounts.sort(key=lambda a: self._account_id(a) in occupied)
-            reserved = self._shared_rate(provider, specs[0]) * min(60, policy["max_minutes"] or 60)
-            for account in accounts:
-                if provider != "mock":
-                    try:
-                        self._check_budget(session, account, reserved)
-                    except BudgetError:
-                        if account == accounts[-1]:
-                            raise
-                        continue
-                break
-            else:
-                raise AllocationError("无可用管理员算力账号")
+            account, specs, reserved = self._select_shared_pair(session, provider, specs, accounts, policy)
             data = dict(is_shared=True, shared_mode="keepalive", shared_created_by=owner, provider=provider,
                         account_id=self._account_id(account), account_alias_snapshot=account.data.get("alias"),
                         instance_label=body.get("instance_label") or "共享保活机器", active_job_owner_id=None,
@@ -904,14 +904,14 @@ class InstanceService:
             return
 
         # Charge only the new idle interval. Split even a missed checkpoint
-        # across successive 24-hour buckets anchored to this VM's boot.
+        # across successive hourly buckets anchored to this VM's boot.
         end = data["job_started_at"] if data.get("current_job_id") else now
         billed = cursor.get("billed_overhead_minutes", 0)
         total = max(billed, (end - boot) / 60 - cursor.get("billed_job_minutes", 0))
         start = end - (total - billed) * 60
         while end - start > 1e-6:
-            bucket = max(0, int((start - boot + 1e-6) // 86400))
-            boundary = min(end, boot + (bucket + 1) * 86400)
+            bucket = max(0, int((start - boot + 1e-6) // 3600))
+            boundary = min(end, boot + (bucket + 1) * 3600)
             key = f"shared-overhead:{instance.id}:{bucket}"
             self._write_shared_segment(session, instance, data, key, start, boundary, (boundary - start) / 60)
             start = boundary
@@ -923,17 +923,26 @@ class InstanceService:
         rate = self._shared_rate(data["provider"], actual_spec(data))
         rid = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
         segment = self._find(session, "instance_usage_segments", rid, owner)
+        intervals = []
         if segment:
             if job:
                 return False
-            start = segment.data["started_at"]
-            minutes += segment.data["minutes"]
+            previous = segment.data
+            intervals = copy.deepcopy(previous.get("idle_intervals")) or [[previous["started_at"], previous["ended_at"]]]
+            if start > previous["ended_at"] + 1e-6:
+                intervals.append([start, end])
+            else:
+                intervals[-1][1] = end
+            start = previous["started_at"]
+            minutes += previous["minutes"]
         payload = dict(segment_key=key, segment_kind=kind, billing_kind=kind if job else "shared_keepalive_overhead",
                        instance_id=instance.id, account_id=data["account_id"], provider=data["provider"],
                        job_id=(job or {}).get("id"), execution_id=(job or {}).get("execution_id"),
                        started_at=start, ended_at=end, created_epoch=end if job else start, minutes=minutes,
                        total_duration_minutes=minutes, total_duration_seconds=minutes*60, unit_rate=rate,
                        units=round(minutes*rate, 8), estimated_units=round(minutes*rate, 8), actual_units=None)
+        if len(intervals) > 1:
+            payload["idle_intervals"] = intervals
         for table in ("instance_usage_segments", "usage"):
             row = segment if table == "instance_usage_segments" else self._find(session, table, rid, owner)
             entry = dict(payload, account_id=None) if table == "usage" and owner != "owner" else payload

@@ -375,7 +375,33 @@ def test_lora_https_and_retry_preserves_single_use_grants(rig, monkeypatch):
     retry = lora_tickets.grant(rig.repo, job, eid, [item])[0]["read_token"]
     assert lora_tickets.redeem(rig.repo, eid, token).drive_file_id == item["id"]
     assert lora_tickets.redeem(rig.repo, eid, token) is None
-    assert lora_tickets.redeem(rig.repo, eid, retry).drive_file_id == item["id"]
+    assert lora_tickets.redeem(rig.repo, eid, retry) is None
+    assert lora_tickets.grant(rig.repo, job, eid, [item]) == []
+    execution = rig.repo.get("executions", eid)
+    assert execution["consumed_lora_indexes"] == [0] and not execution["lora_grants"]
+
+
+def test_lora_redemption_invalidates_only_siblings_and_expired_grants(rig, monkeypatch):
+    rig.create("colab")
+    files = [dict(id=str(i), size=10, lora_drive_account_id=None) for i in range(2)]
+    jid = rig.job("b")
+    rig.repo.update("jobs", jid, {"snapshot": {"lora_files": files}}, "b")
+    job = rig.run(jid, "running")
+    eid = job["execution_id"]
+    monkeypatch.setattr(settings, "site_url", "https://example.org")
+    monkeypatch.setattr(lora_tickets, "time", SimpleNamespace(time=lambda: rig.now))
+    first = lora_tickets.grant(rig.repo, dict(job, deadline_epoch=rig.now + 900), eid, files)
+    rig.now += 500
+    second = lora_tickets.grant(rig.repo, job, eid, files)
+    rig.now += 401
+    assert lora_tickets.redeem(rig.repo, eid, second[0]["read_token"]).drive_file_id == "0"
+    grants = rig.repo.get("executions", eid)["lora_grants"]
+    assert [g["index"] for g in grants.values()] == [1]
+    assert lora_tickets.redeem(rig.repo, eid, first[1]["read_token"]) is None
+    late = lora_tickets.grant(rig.repo, job, eid, files)
+    assert [item["id"] for item in late] == ["1"]
+    assert lora_tickets.redeem(rig.repo, eid, late[0]["read_token"]).drive_file_id == "1"
+    assert lora_tickets.redeem(rig.repo, eid, second[1]["read_token"]) is None
 
 
 @pytest.mark.parametrize("limit", ["max_job_units", "daily_units", "monthly_units"])
@@ -454,19 +480,95 @@ def test_draining_auto_reverts_to_ephemeral(rig):
     assert rig.s._lifecycle(job) == "save"
 
 
-def test_overhead_buckets_idempotent_across_multiple_days(rig):
+def test_overhead_buckets_idempotent_across_multiple_days(rig, monkeypatch):
     rig.create("colab", keepalive_mode="unlimited")
-    for duration in (23, 2, 24):
-        rig.now += duration * 3600
-        rig.s.keepalive_retained_instances(interval_seconds=0)
-        rig.s.keepalive_retained_instances(interval_seconds=0)
+    boot = rig.now
+    monkeypatch.setattr(main, "time", SimpleNamespace(time=lambda: rig.now))
+    expected = 24 * 1.64
+    for elapsed in (24 * 3600, 24 * 3600 + 60, 49 * 3600):
+        rig.now = boot + elapsed
+        for _ in range(2):
+            rig.s.keepalive_retained_instances(interval_seconds=0)
+        assert rig.inst()["state"] == "retained_idle"
+        day, month = rig.s._usage_totals("owner")
+        assert day == pytest.approx(expected)
+        assert month == pytest.approx(elapsed / 3600 * 1.64)
+        usage = main.usage(rig.store, "owner", is_admin=True)
+        assert usage["daily_estimated_units"] == pytest.approx(expected)
+        with rig.service._tx() as session:
+            daily, monthly = rig.service._budget_totals(session, "owner", rig.account)
+        assert daily == pytest.approx(expected + 1.64)
+        assert monthly == pytest.approx(month + 1.64)
+        rig.repo.update("accounts", rig.account, {"budget": {"daily": expected - 0.01}}, "owner")
+        assert rig.s._shared_limit(rig.inst(), {}) == "budget_exhausted"
+        rig.repo.update("accounts", rig.account, {"budget": {"daily": expected + 0.01}}, "owner")
+        assert rig.s._shared_limit(rig.inst(), {}) is None
+        rig.repo.update("accounts", rig.account, {"budget": {"daily": 100}}, "owner")
     for name in ("usage", "instance_usage_segments"):
         rows = rig.repo.list(name, "owner")
-        assert len(rows) == 3
-        assert sorted(r["minutes"] for r in rows) == pytest.approx([60, 1440, 1440])
-    day, month = rig.s._usage_totals("owner")
-    assert day == pytest.approx(1.64)
-    assert month == pytest.approx(49 * 1.64)
+        assert len(rows) == 49
+        assert all(r["minutes"] == pytest.approx(60) for r in rows)
+
+
+def test_window_intersects_idle_gaps_and_a_running_jobs_charges(rig):
+    rig.create("colab", keepalive_mode="unlimited")
+    boot = rig.now
+    rig.now += 600
+    jid = rig.job("b")
+    rig.run(jid, "running")
+    rig.now += 1200
+    rig.run(jid, "completed")
+    # The trailing day starts inside the 10m–30m job. Only its final 10m
+    # belong to the tenant, the remaining 23h50m are administrator overhead.
+    rig.now = boot + 86400 + 1200
+    rig.s.keepalive_retained_instances(interval_seconds=0)
+    assert rig.s._usage_totals("b")[0] == pytest.approx(1.64 / 6)
+    assert rig.s._usage_totals("owner")[0] == pytest.approx(1.64 * (24 - 1 / 6))
+    assert rig.s._usage_totals(None)[0] == pytest.approx(24 * 1.64)
+
+
+@pytest.mark.parametrize(
+    "balance, budget, selected",
+    [
+        (0, 100, spec("T4")),
+        (100, 1.18, spec("T4")),
+        (100, 1.25, spec("T4", "HIGHMEM")),
+    ],
+)
+def test_auto_creation_uses_first_affordable_spec(rig, balance, budget, selected):
+    rig.viewer = "owner"
+    rig.balances[rig.account] = {"paid_balance": balance}
+    rig.repo.update("accounts", rig.account, {"budget": {"daily": budget}}, "owner")
+    response = post(
+        rig, "instances/shared", {"provider": "colab", "gpu_selection": "auto", "warmup_mode": "none"}
+    )
+    assert response.status_code == 202, response.text
+    rig.id = response.json()["data"]["id"]
+    row = rig.inst()
+    assert row["state"] == "requested" and row["runtime_spec_requested"] == selected
+    assert row["retention_reserved"] == pytest.approx(1.15 if selected == spec("T4") else 1.2)
+    assert row["provision_spec"]["fallback_specs"][0] == selected
+    rig.s.tick()
+    assert rig.inst()["state"] == "retained_idle" and rig.inst()["runtime_spec_reported"] == selected
+
+
+def test_unavailable_shared_batch_persists_downgraded_policy(rig):
+    rig.create("colab")
+    private = account(rig)
+    rig.store.update("users", "b", {"compute_policy": {"allowed_account_ids": [private]}})
+    rig.repo.update("credentials", rig.credential["id"], {"revoked": True}, "owner")
+    response = post(rig, "batches", {"mode": "smart", "jobs": [submit(rig), submit(rig)]})
+    assert response.status_code == 202, response.text
+    batch = rig.repo.get("batches", response.json()["data"]["id"], "b")
+    assert (
+        batch["mode"] == batch["policy_snapshot"]["lifecycle"] == batch["policy_snapshot"]["mode"] == "save"
+    )
+    jobs = rig.repo.list("jobs", "b")
+    assert len(jobs) == 2
+    for job in jobs:
+        assert not job.get("shared_instance") and job["requested_account_id"] == private
+        assert job["execution_policy"]["lifecycle"] == "save"
+        assert job["request_body"]["execution_policy"]["lifecycle"] == "smart"
 
 
 def test_job_rate_limit_is_scoped_to_shared_credential(rig):

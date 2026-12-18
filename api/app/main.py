@@ -47,7 +47,7 @@ from .gpu.compute import GpuConfig, MockColabProvider
 from .gpu.google import GoogleError
 from .gpu.manifest import bind_parameters, resolve_parameters, validate_manifest
 from .gpu.rates import estimate as estimate_units
-from .gpu.rates import mode_param
+from .gpu.rates import mode_param, rolling_usage_units
 from .gpu.registry import Registry
 from .gpu.repository import Repository
 from .gpu.scheduler import Scheduler
@@ -83,16 +83,12 @@ def usage(st, owner, *, is_admin: bool | None = None):
     rows = repo.list("usage", owner)
     real = [r for r in rows if not r.get("mock") and not r.get("simulated") and r.get("provider") != "mock"]
     estimate = sum(float(r.get("units_estimate", r.get("units", 0)) or 0) for r in real)
-    daily = sum(
-        float(r.get("units_estimate", r.get("units", 0)) or 0)
-        for r in real
-        if float(r.get("created_epoch", 0)) > now - 86400
-    )
-    monthly = sum(
-        float(r.get("units_estimate", r.get("units", 0)) or 0)
-        for r in real
-        if float(r.get("created_epoch", 0)) > now - 31 * 86400
-    )
+    daily = monthly = 0.0
+    for entry in real:
+        units = float(entry.get("units_estimate", entry.get("units", 0)) or 0)
+        day, month = rolling_usage_units(entry, units, now)
+        daily += day
+        monthly += month
     leases = [r for r in repo.list("leases", owner) if r.get("state") != "deleted"]
     measured = [r for r in real if r.get("units_actual") is not None]
     measured_actual = sum(float(r.get("units_actual") or 0) for r in measured)

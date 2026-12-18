@@ -267,10 +267,21 @@ test('runtime pill distinguishes mock VMs and explicit offline mode from online 
   assert.deepEqual(online.liveInstances, [shared]);
   assert.match(online.pillLabel, /共享热机/);
   assert.equal(describe({ ...base, instances: [offline] }).primaryInstance, null);
-  for (const instances of [[shared], [offline], []]) {
-    const status = describe({ ...base, runtime: 'mock', instances });
-    assert.equal(status.tone, 'mock');
-    assert.equal(status.pillLabel, '离线模拟');
+  const explicit = describe({ ...base, runtime: 'mock', instances: [shared] });
+  assert.equal(explicit.tone, 'mock');
+  assert.equal(explicit.pillLabel, '离线模拟');
+});
+
+test('mock startup without a usable Colab route keeps setup guidance visible', () => {
+  for (const instances of [[], [{ ...shared, provider: 'mock' }]]) {
+    const status = mod.exports.describeColabRuntime({ ...base, runtime: 'mock', instances });
+    assert.equal(status.tone, 'attention');
+    assert.equal(status.pillLabel, '连接 Colab');
+    assert.equal(status.pillSub, '当前为模拟');
+    const real = mod.exports.describeColabRuntime({ ...base, runtime: 'colab', instances });
+    assert.equal(real.pillSub, '未授权账号');
+    const offline = mod.exports.describeColabRuntime({ ...base, runtime: 'mock', instances, settings: { offline_mode: true } });
+    assert.equal(offline.tone, 'mock');
   }
 });
 

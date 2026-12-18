@@ -141,7 +141,7 @@ export function describeColabRuntime({
 
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
 
-  if (!realAvailable || runtime === 'mock') {
+  if (!realAvailable || (runtime === 'mock' && (usableAccounts.length > 0 || Boolean(primaryInstance?.is_shared)))) {
     return {
       tone: 'mock',
       pillLabel: '离线模拟',
@@ -199,7 +199,7 @@ export function describeColabRuntime({
     return {
       tone: 'attention',
       pillLabel: '连接 Colab',
-      pillSub: '未授权账号',
+      pillSub: runtime === 'mock' ? '当前为模拟' : '未授权账号',
       liveInstances,
       reusableInstances,
       primaryInstance,

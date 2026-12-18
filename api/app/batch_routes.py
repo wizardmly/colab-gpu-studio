@@ -95,11 +95,18 @@ def build_batch_router(JobInput, admit_job, public_job):
             normalized_jobs.append(raw_job)
         validated = [admit_job(st,user,j,f'validate:{key}:{i}',validate_only=True)
                      for i,j in enumerate(normalized_jobs)]
-        if ('colab' in providers and lifecycle in {"smart", "retain"}
-                and not all(item.get("shared_instance") for item in validated)
+        personal_lifecycles = {
+            (item.get("execution_policy") or {}).get("lifecycle", lifecycle)
+            for item in validated if not item.get("shared_instance")
+        }
+        if ('colab' in providers and personal_lifecycles & {"smart", "retain"}
                 and os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1"
                 and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1"):
             raise APIError("REAL_LIFECYCLE_UNVERIFIED", "真实 GPU 的智能/保留生命周期尚未完成真机验证", 503)
+        # The batch policy is copied onto each child. Never overwrite a safe
+        # personal fallback with the original shared retention request.
+        if "save" in personal_lifecycles:
+            lifecycle = "save"
         with st.admission_lock() as acquired:
             if not acquired:
                 raise APIError("SCHEDULER_BUSY", "请沿用幂等键重试", 503, True)

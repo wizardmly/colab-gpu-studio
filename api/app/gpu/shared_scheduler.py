@@ -8,7 +8,7 @@ from . import TERMINAL_STATES, managed
 from .colab import ColabAllocationError
 from .instances import BudgetError, InstanceConflict, InstanceServiceError
 from .mcp import MCPRateLimited, MCPTransient
-from .rates import minute_rate
+from .rates import minute_rate, rolling_usage_units
 from .sharing import (
     actual_spec,
     ccu_depleted,
@@ -118,11 +118,9 @@ class SharedScheduler:
                         continue
                     units = item.get("actual_units")
                     value = float(units if units is not None else item.get("estimated_units") or 0)
-                    stamp = float(item.get("created_epoch") or now)
-                    if stamp >= now - 86400:
-                        used_day += value
-                    if stamp >= now - 31 * 86400:
-                        used_month += value
+                    daily_units, monthly_units = rolling_usage_units(item, value, now)
+                    used_day += daily_units
+                    used_month += monthly_units
                 for row in active:
                     if account_id and row.account_id != account_id or row.data.get("provider") == "mock":
                         continue
@@ -131,9 +129,10 @@ class SharedScheduler:
                     unbilled = (
                         live - cursor.get("billed_job_minutes", 0) - cursor.get("billed_overhead_minutes", 0)
                     )
-                    delta = max(0, unbilled) * minute_rate(actual_spec(row.data))
-                    used_day += delta
-                    used_month += delta
+                    # An overdue checkpoint can itself span more than one window.
+                    rate = minute_rate(actual_spec(row.data))
+                    used_day += min(max(0, unbilled), 24 * 60) * rate
+                    used_month += min(max(0, unbilled), 31 * 24 * 60) * rate
                 if used_day >= day or (month is not None and used_month >= month):
                     return "budget_exhausted"
         return None

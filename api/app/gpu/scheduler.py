@@ -32,6 +32,7 @@ from .instances import InstanceConflict, InstanceServiceError
 from .mcp import MCPError, MCPGPUExecutor, MCPRateLimited, MCPTransient
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
+from .rates import rolling_usage_units
 from .runtime_logs import public_runtime_logs, runtime_log_text
 from .shared_scheduler import SharedScheduler
 from .sharing import evaluate_shared_access, shared_candidates
@@ -915,9 +916,9 @@ class Scheduler(SharedScheduler):
         daily = monthly = 0.0
         for row in self._list("usage", owner_id):
             units = float(row.get("units") or 0)
-            stamp = float(row.get("created_epoch") or row.get("epoch") or 0)
-            monthly += units if stamp >= now - 31 * 86400 else 0
-            daily += units if stamp >= now - 86400 else 0
+            day, month = rolling_usage_units(row, units, now)
+            daily += day
+            monthly += month
         for row in self.store.list("jobs", owner_id, states=ACTIVE_STATES, include_snapshot=False):
             if row.get("id") in (exclude_job_id, releasing_job_id):
                 continue

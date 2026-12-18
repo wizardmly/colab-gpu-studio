@@ -4,9 +4,27 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
 from app.db import Store, utc_isoformat
 from app.filelocks import file_lock
 from app.gpu.repository import Repository
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows byte-range admission lock")
+def test_first_admission_contender_never_writes_a_locked_byte(tmp_path):
+    import msvcrt
+
+    path = tmp_path / "admission.lock"
+    with path.open("a+") as first, path.open("a+") as other:
+        # Stop the first owner between taking the range and initializing it.
+        msvcrt.locking(first.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            with file_lock(other, blocking=False) as acquired:
+                assert not acquired
+        finally:
+            msvcrt.locking(first.fileno(), msvcrt.LK_UNLCK, 1)
+        with file_lock(other, blocking=False) as acquired:
+            assert acquired
 
 
 def test_process_lock_exclusion_and_release(tmp_path):

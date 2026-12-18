@@ -11,9 +11,6 @@ def file_lock(handle, *, blocking=True):
     if os.name == "nt":
         import msvcrt
 
-        # msvcrt locks a byte range, so the file needs at least one byte.
-        if os.fstat(handle.fileno()).st_size == 0:
-            os.write(handle.fileno(), b"\0")
         handle.seek(0)
         while True:
             try:
@@ -25,6 +22,11 @@ def file_lock(handle, *, blocking=True):
                     return
                 time.sleep(0.05)
         try:
+            # The range can extend beyond EOF. Only the owner may initialize
+            # it, otherwise two first admissions can race a locked write.
+            if os.fstat(handle.fileno()).st_size == 0:
+                os.write(handle.fileno(), b"\0")
+                handle.seek(0)
             yield True
         finally:
             handle.seek(0)

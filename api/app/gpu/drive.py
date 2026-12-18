@@ -236,8 +236,17 @@ class DriveStorage(_GoogleAdapter):
         from app.users import credential_owner_for_account
 
         self.account_owner_id = credential_owner_for_account(store, self.owner_id, raw_account_id, drive=True) or self.owner_id
+        if self.job.get("shared_instance") and self.job.get("lease_id"):
+            lease = store.get("leases", self.job["lease_id"], "owner")
+            if (not lease or not lease.get("shared_keepalive") or lease.get("owner_job_id") != self.job_id
+                    or lease.get("active_job_owner_id") != self.owner_id or lease.get("account_id") != self.compute_account_id):
+                raise DriveError("共享租约归属不匹配")
+            self.account_owner_id = "owner"
+            raw_account_id = self.compute_account_id
         self.account_id = self._resolve_storage_account_id(raw_account_id)
         self.credential_owner_id = credential_owner_for_account(store, self.owner_id, self.account_id, drive=True) or self.account_owner_id
+        if self.job.get("shared_instance") and self.job.get("lease_id"):
+            self.credential_owner_id = "owner"
         super().__init__(client, timeout, google, self.credential_owner_id)
         self.base_url = base_url.rstrip("/")
         self.upload_url = upload_url.rstrip("/")

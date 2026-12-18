@@ -146,16 +146,93 @@ else:
         _result["existing"] = True
     else:
         _worker.write_bytes(_base64.b64decode({source_b64!r}))
+        _payload.touch(mode=0o600, exist_ok=False)
         _payload.write_bytes(_base64.b64decode({payload_b64!r}))
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved"}}, sort_keys=True), encoding="utf-8")
         _log_handle = _log.open("ab")
         _proc = _subprocess.Popen([_sys.executable, "-u", str(_worker), str(_payload)], cwd=str(_dir),
                                   stdin=_subprocess.DEVNULL, stdout=_log_handle, stderr=_subprocess.STDOUT,
+                                  env=dict(_os.environ, AI_STUDIO_EXECUTION=_execution_id),
                                   shell=False, start_new_session=True)
         _log_handle.close()
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
         _result.update({{"started": True, "pid": _proc.pid}})
 print(_json.dumps(_result, separators=(",", ":")))
+"""
+
+
+def build_cancel_code(execution_id: str) -> str:
+    """Terminate only the worker's group and descendants tagged at launch."""
+    eid = _uuid4(execution_id)
+    return f"""import json, os, signal, time, urllib.request
+from pathlib import Path
+_eid = {eid!r}
+_marker = Path('/content/ai-studio') / _eid / 'marker.json'
+_record = json.loads(_marker.read_text()) if _marker.is_file() else {{}}
+if _record and _record.get('execution_id') != _eid:
+    raise ValueError('wrong execution')
+_tag = ('AI_STUDIO_EXECUTION=' + _eid).encode()
+def _members():
+    result = []
+    for p in Path('/proc').glob('[0-9]*'):
+        try:
+            if _tag in (p / 'environ').read_bytes().split(bytes([0])):
+                result.append(int(p.name))
+        except (ProcessLookupError, FileNotFoundError, PermissionError):
+            continue
+    return result
+if _members():
+    for _url, _data in [('interrupt', b'{{}}'), ('queue', b'{{"clear": true}}')]:
+        try:
+            with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8188/'+_url, data=_data,
+                    headers={{'Content-Type':'application/json'}}), timeout=2):
+                pass
+        except OSError:
+            pass
+    for _sig in (signal.SIGTERM, signal.SIGKILL):
+        for _pid in _members():
+            try:
+                if _pid == _record.get('pid') and os.getpgid(_pid) == _pid:
+                    os.killpg(_pid, _sig)
+                else:
+                    os.kill(_pid, _sig)
+            except ProcessLookupError:
+                pass
+        for _ in range(30):
+            if not _members():
+                break
+            time.sleep(.1)
+print(json.dumps({{'cancelled': not _members()}}))
+"""
+
+
+def build_purge_code(execution_id: str) -> str:
+    eid = _uuid4(execution_id)
+    return f"""import json, shutil, os
+from pathlib import Path
+_eid = {eid!r}
+_base = Path('/content/ai-studio')
+_dir = _base / _eid
+_tag = ('AI_STUDIO_EXECUTION=' + _eid).encode()
+for _p in Path('/proc').glob('[0-9]*'):
+    try:
+        if _tag in (_p / 'environ').read_bytes().split(bytes([0])):
+            raise RuntimeError('execution still active')
+    except (ProcessLookupError, FileNotFoundError, PermissionError):
+        continue
+_paths = [_dir, *Path('/tmp').glob('ai-studio-*')]
+for _tree in [Path('/content/ComfyUI'), _base / '.warm/ComfyUI', *(_base / '.warm-pool').glob('*/ComfyUI')]:
+    for _name in ('input', 'output', 'temp', 'models/loras/user'):
+        _path = _tree / _name
+        if _path.resolve() != _path.absolute():
+            raise ValueError('unsafe tenant path')
+        _paths.append(_path)
+for _path in _paths:
+    if _path.is_symlink() or _path.is_file():
+        _path.unlink()
+    elif _path.exists():
+        shutil.rmtree(_path)
+print(json.dumps({{'purged': not any(os.path.lexists(p) for p in _paths) and not any(Path('/tmp').glob('ai-studio-*'))}}))
 """
 
 
@@ -215,7 +292,7 @@ if _status.get("state", "running") in ("running", "starting", "reserved"):
                     _status.update({{'state':'failed', 'error_code':'gpu_worker_exited',
                         'error_message':'Worker process exited before completion'}})
 if _status:
-    _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "gpu_diagnostics") if key in _status}})
+    _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "gpu_diagnostics", "warmup") if key in _status}})
 if _result.get("state") == "completed" and _meta_path.exists():
     _meta = _json.loads(_meta_path.read_text(encoding="utf-8"))
     _artifacts = _meta.get("artifacts") if isinstance(_meta, dict) else None
@@ -316,6 +393,7 @@ class MCPGPUExecutor(_GoogleAdapter):
             raise MCPError("MCPGPUExecutor需要Repository和owner_id")
         self.artifact_store = artifact_store
         self.store = store
+        self.lease_owner_id = owner_id
         self.owner_id, self.account_id = owner_id, account_id
         cred_owner = None
         if google is None:
@@ -785,13 +863,57 @@ class MCPGPUExecutor(_GoogleAdapter):
             arguments["session"] = self._session(handle, job_id)
             return self._tool("execute_code", arguments)
 
+    def _control(self, handle, code):
+        session = self._session(handle, handle["owner_job_id"])
+        return self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+
+    def probe_hardware(self, handle):
+        result = self._control(handle, """import json, os, shutil, subprocess
+_gpu = subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader,nounits'],
+                               text=True, timeout=10).splitlines()[0].rsplit(',',1)
+_disk = shutil.disk_usage('/content')
+print(json.dumps(dict(gpu_name=_gpu[0], vram_total_mb=int(_gpu[1]),
+    ram_total_mb=os.sysconf('SC_PAGE_SIZE')*os.sysconf('SC_PHYS_PAGES')//1048576,
+    disk_total_gb=_disk.total/2**30, disk_free_gb=_disk.free/2**30)))
+""")
+        if not isinstance(result, dict) or not result.get("vram_total_mb"):
+            raise MCPError("invalid hardware response")
+        return result
+
+    def start_warmup(self, handle, payload, execution_id):
+        payload = dict(payload, mode="warmup", execution_id=execution_id,
+                       execution_dir="/content/ai-studio/"+_uuid4(execution_id))
+        return self._control(handle, build_bootstrap_code(execution_id, payload))
+
+    def poll_warmup(self, handle, execution_id):
+        result = self._control(handle, build_poll_code(execution_id))
+        if not isinstance(result, dict) or result.get("execution_id") != execution_id:
+            raise MCPError("invalid warmup response")
+        return result
+
+    def purge_execution(self, handle, execution_id):
+        result = self._control(handle, build_purge_code(execution_id))
+        return isinstance(result, dict) and result.get("purged") is True
+
+    def cancel_and_purge(self, handle, execution_id):
+        result = self._control(handle, build_cancel_code(execution_id))
+        if not isinstance(result, dict) or result.get("cancelled") is not True:
+            return False
+        return self.purge_execution(handle, execution_id)
+
     def start(self, handle: dict, job: dict, execution_id: str) -> dict:
         execution_id = _uuid4(execution_id)
         if not isinstance(job, dict) or not isinstance(job.get("id"), str):
             raise MCPError("job无效")
         session = self._session(handle, job["id"])
         root = "/content/ai-studio/" + execution_id
-        code = build_bootstrap_code(execution_id, self._payload(job, execution_id, root))
+        payload = self._payload(job, execution_id, root)
+        files = payload["snapshot"].get("lora_files")
+        if job.get("shared_instance") and files:
+            from .lora_tickets import grant
+
+            payload["snapshot"] = dict(payload["snapshot"], lora_files=grant(self.store, job, execution_id, files))
+        code = build_bootstrap_code(execution_id, payload)
         result = self._exec_code_on_handle(handle, session, execution_id, code)
         return {
             "execution_id": execution_id,
@@ -812,6 +934,8 @@ class MCPGPUExecutor(_GoogleAdapter):
             raise MCPError("Colab状态响应无效")
         if result.get("execution_id") not in {None, execution_id}:
             raise MCPError("Colab状态执行标识不匹配")
+        if result.get("deleted") is True:
+            return {"state": "failed", "deleted": True, "execution_id": execution_id}
         state = result.get("state", "running")
         # The scheduler cleans gpu_diagnostics before saving it.
         evidence = {
@@ -850,12 +974,13 @@ class MCPGPUExecutor(_GoogleAdapter):
 
                 from .artifacts import LocalArtifactStore
                 objects = self.artifact_store or LocalArtifactStore(settings.data_dir / 'assets' / 'artifacts')
+                artifact_owner_id = job.get("owner_id") or self.owner_id
                 local = []
                 for index, item in enumerate(artifacts):
-                    value = objects.begin(self.owner_id, execution_id, item['filename'], item['mime'],
+                    value = objects.begin(artifact_owner_id, execution_id, item['filename'], item['mime'],
                         item['size_bytes'], item['sha256'])
                     key = value['artifact_id']
-                    offset = objects.offset(key, self.owner_id, execution_id)
+                    offset = objects.offset(key, artifact_owner_id, execution_id)
                     while offset < item['size_bytes']:
                         reply = self._exec_code_on_handle(
                             handle,
@@ -871,8 +996,8 @@ class MCPGPUExecutor(_GoogleAdapter):
                             raise MCPError('artifact chunk encoding invalid') from exc
                         if not chunk or len(chunk) > 1024**2:
                             raise MCPError('artifact chunk size invalid')
-                        offset = objects.append(key, self.owner_id, execution_id, offset, chunk)
-                    verified = objects.verify(key, self.owner_id, execution_id)
+                        offset = objects.append(key, artifact_owner_id, execution_id, offset, chunk)
+                    verified = objects.verify(key, artifact_owner_id, execution_id)
                     if verified["mime"].startswith("audio/"):
                         verified["metadata"] = item.get("metadata", {})
                     local.append(verified)

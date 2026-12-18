@@ -171,7 +171,12 @@ def _status(root: Path, state: str, **fields: Any) -> None:
     # Later stage updates keep the measured GPU so the coordinator can still poll it.
     path = root / "status.json"
     if "gpu_diagnostics" not in fields and path.exists():
-        previous = json.loads(path.read_text(encoding="utf-8")).get("gpu_diagnostics")
+        prior_status = json.loads(path.read_text(encoding="utf-8"))
+        if prior_status.get("warmup") and "warmup" not in fields:
+            fields["warmup"] = prior_status["warmup"]
+            if fields.get("stage"):
+                fields["warmup"]["current_stage"] = fields["stage"]
+        previous = prior_status.get("gpu_diagnostics")
         if previous:
             fields["gpu_diagnostics"] = previous
     _atomic_json(root / "status.json", {"state": state, "updated_at": time.time(), **fields})
@@ -1950,14 +1955,34 @@ def _check_loras(graph: dict, manifest: dict, user_files: list[dict]) -> None:
 
 def _restore_user_loras(comfy: Path, files: list[dict], cache: DriveCache | None) -> None:
     """The owner's own LoRAs from Drive (``loras/h3``) into models/loras/user/."""
-    if cache is None:
-        raise WorkerError("自定义 LoRA 需要 Drive 存储")
-    loras = (comfy / "models" / "loras").resolve()
+
+    loras = comfy.resolve() / "models" / "loras"
     for item in files:
-        target = (loras / item["target"]).resolve()
-        if loras not in target.parents or not target.name.endswith(".safetensors"):
+        relative = Path(item["target"])
+        target = (loras / relative).resolve()
+        if (relative.parent != Path("user") or target.parent != loras / "user"
+                or target.name != relative.name or not target.name.lower().endswith(".safetensors")):
             raise WorkerError("LoRA target is invalid")
-        cache.fetch({"id": item["id"], "size": item["size"], "md5Checksum": item.get("md5Checksum")}, target)
+        token = item.pop("read_token", None)
+        if token:
+            url = item.pop("download_url")
+            if not url.startswith("https://"):
+                raise WorkerError("invalid LoRA download origin")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            req = Request(url)
+            req.add_unredirected_header("Authorization", "Bearer " + token)
+            try:
+                with urlopen(req, timeout=90) as response:
+                    _stream_output(response, target, int(item["size"]))
+                if target.stat().st_size != item["size"] or (item.get("md5Checksum") and
+                        _hash_file(target)[1] != item["md5Checksum"]):
+                    raise WorkerError("LoRA checksum mismatch")
+            finally:
+                del token, req
+        elif cache is not None:
+            cache.fetch({"id": item["id"], "size": item["size"], "md5Checksum": item.get("md5Checksum")}, target)
+        else:
+            raise WorkerError("自定义 LoRA 需要 Drive 存储")
 
 
 class _DiskBudget:
@@ -2473,7 +2498,116 @@ def _restore_comfy(
     return env, weights, (prestarted or None)
 
 
+def _wipe_tenant_dirs(root: Path):
+    for name in _WARM_LEFTOVERS:
+        _remove(root / "ComfyUI" / name)
+    if root.parent == Path("/content/ai-studio"):
+        for path in Path("/tmp").glob("ai-studio-*"):
+            _remove(path)
+
+
 def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _Stages) -> list[dict]:
+    try:
+        return _execute_comfy(root, payload, manifest, graph, stages)
+    finally:
+        _wipe_tenant_dirs(root)
+
+
+def _prestart_comfy(root, diagnostics):
+    """Prime imports and verify the final warm tree without leaving a tenant process."""
+    comfy = root.parent / ".warm" / "ComfyUI"
+    if not (comfy / "main.py").is_file():
+        return
+    with (root / "prestart.log").open("ab") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188",
+             *_detect_comfy_flags(comfy, diagnostics)], cwd=comfy, stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    return
+                try:
+                    _http_json("http://127.0.0.1:8188/system_stats", timeout=2)
+                    return
+                except WorkerError:
+                    time.sleep(1)
+        finally:
+            _terminate_process_tree(proc)
+
+
+def _warm_one(root, payload, target, stages):
+    manifest = target["manifest"]
+    commit = manifest.get("comfy_commit", manifest.get("comfy_version"))
+    if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+        raise WorkerError("invalid Comfy commit")
+    nodes = _reviewed_custom_nodes(manifest.get("custom_nodes"))
+    weights = _validate_weights(manifest)
+    fingerprint = _warm_fingerprint(commit, nodes, weights)
+    meta = {}
+    if _warm_take(root, fingerprint, nodes, weights, meta_out=meta):
+        key = meta.get("env_key")
+    else:
+        pool = root.parent / ".model-cache"
+        missing = [w for w in weights if not _pool_lookup(pool, w["sha256"], w.get("size"))]
+        needed = sum(w.get("size") or 0 for w in missing)
+        if any(not w.get("size") for w in missing):
+            needed = max(needed, target.get("estimated_bytes", 0))
+        if shutil.disk_usage(root).free-needed < 10*1024**3:
+            return "skipped_disk_limit", None
+        env, _, proc = _restore_comfy(root, payload, manifest, commit, nodes, 600, stages)
+        _stop_prestarted(proc)
+        key = env.get("key")
+    _wipe_tenant_dirs(root)
+    _warm_put(root, fingerprint, env_key=key)
+    return "ready", key
+
+
+def _run_warmup(root, payload, stages):
+    global MODEL_CACHE_MAX_BYTES, WARM_POOL_MAX_ENTRIES
+    targets = payload["targets"]
+    MODEL_CACHE_MAX_BYTES = max(MODEL_CACHE_MAX_BYTES, int(shutil.disk_usage(root).total * 0.72))
+    WARM_POOL_MAX_ENTRIES = max(WARM_POOL_MAX_ENTRIES, len(targets))
+    payload["_gpu_diagnostics"] = _probe_gpu()
+    items = [{k: target.get(k) for k in ("workflow_key", "workflow_version", "state")} for target in targets]
+    report = dict(items=items, warmed_workflows=[], warmed_env_keys=[], progress=0)
+
+    def timeout(*_):
+        raise WorkerError("warmup timed out")
+
+    for i, (target, item) in enumerate(zip(targets, items, strict=True)):
+        if item["state"] == "pending":
+            start = time.monotonic()
+            item["state"] = "warming"
+            report.update(current_workflow_key=item["workflow_key"], current_stage="env_setup")
+            _status(root, "running", warmup=report)
+            try:
+                if hasattr(signal, "SIGALRM"):
+                    old = signal.signal(signal.SIGALRM, timeout)
+                    signal.alarm(900)
+                item["state"], key = _warm_one(root, payload, target, stages)
+                if item["state"] == "ready":
+                    report["warmed_workflows"].append(item["workflow_key"])
+                    if key and key not in report["warmed_env_keys"]:
+                        report["warmed_env_keys"].append(key)
+            except Exception as exc:
+                item.update(state="failed", error_code=type(exc).__name__, error_message=_safe_error(exc)[:250])
+            finally:
+                if hasattr(signal, "SIGALRM"):
+                    signal.alarm(0)
+                    signal.signal(signal.SIGALRM, old)
+                item["duration_seconds"] = round(time.monotonic()-start, 2)
+                _remove(root / "ComfyUI")
+        report["progress"] = (i+1)/len(targets)
+        _status(root, "running", warmup=report)
+    if report["warmed_workflows"]:
+        report.update(current_stage="prestarting_comfy")
+        _status(root, "running", warmup=report)
+        _prestart_comfy(root, payload["_gpu_diagnostics"])
+    _status(root, "completed", warmup=report)
+
+
+def _execute_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _Stages) -> list[dict]:
     commit = manifest.get("comfy_commit", manifest.get("comfy_version"))
     if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
         raise WorkerError("Comfy workflow must lock a 40-character commit")
@@ -2657,6 +2791,7 @@ def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _
             log.close()
     finally:
         active_env_key = env.get("key") if isinstance(env, dict) else None
+        _wipe_tenant_dirs(root)
         _warm_put(root, fingerprint, env_key=active_env_key)  # restore succeeded above, so the tree is reusable even if this job failed later
 
 
@@ -2708,6 +2843,9 @@ def run_job(payload: dict, root: Path, *, artifact_store=None) -> None:
     stages = _Stages(root)
     try:
         _status(root, "running")
+        if payload.get("mode") == "warmup":
+            _run_warmup(root, payload, stages)
+            return
         snapshot, manifest, graph = _snapshot(payload)
         diagnostics = None
         if snapshot.get("prep") is not True:
@@ -2796,10 +2934,10 @@ def main(argv: list[str] | None = None) -> int:
             raise WorkerError("payload must be an object")
         root = Path(payload["execution_dir"]).resolve()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if "drive_cache" in payload:  # keep the Drive token out of files that outlive the worker's read
-            payload_path.chmod(0o600)
-            _atomic_json(payload_path, {k: v for k, v in payload.items() if k != "drive_cache"})
-            payload_path.chmod(0o600)
+        root.chmod(0o700)
+        payload_path.chmod(0o600)
+        _atomic_json(payload_path, {"execution_id": payload.get("execution_id")})
+        payload_path.chmod(0o600)
         artifacts = _MCPManifestStore(root) if payload.get('output_transport') == 'mcp-chunks-v1' else None
         run_job(payload, root, artifact_store=artifacts)
         return 0

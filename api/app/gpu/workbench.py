@@ -627,6 +627,8 @@ class WorkbenchService:
         return artifacts, logs
 
     def describe(self, owner: str, instance: Mapping) -> dict:
+        if instance.get("is_shared") and owner != "owner":
+            raise WorkbenchError("FORBIDDEN", "共享机器仅管理员可管理", 403)
         drafts = self._draft_values(owner, instance)
         workflows = []
         for row in self._workflows(owner):
@@ -703,6 +705,8 @@ class WorkbenchService:
         return result
 
     def execute(self, owner: str, instance: Mapping, action: str, payload: Mapping | None = None, key: str | None = None):
+        if instance.get("is_shared") and owner != "owner":
+            raise WorkbenchError("FORBIDDEN", "共享机器仅管理员可管理", 403)
         payload = dict(payload or {})
         if not isinstance(action, str):
             raise WorkbenchError("VALIDATION_ERROR", "action必须是字符串")

@@ -24,6 +24,17 @@ from sqlalchemy.exc import IntegrityError
 from app.db import utc_isoformat
 
 from .manifest import digest
+from .rates import minute_rate
+from .sharing import (
+    GPU_CAPABILITY_TABLE,
+    actual_spec,
+    compatible_job,
+    evaluate_shared_access,
+    healthy_account,
+    rank_shared_instances,
+    remaining,
+    spec_key,
+)
 
 
 class InstanceServiceError(RuntimeError):
@@ -50,10 +61,13 @@ class InstanceService:
     migration register the v0.2 tables without changing this domain service.
     """
 
-    _INSTANCE_STATES = {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "deleted", "unknown", "cleanup_pending", "quarantined"}
+    _INSTANCE_STATES = {"requested", "allocating", "warming", "draining", "ready", "busy", "retained_idle", "releasing", "deleted", "unknown", "cleanup_pending", "quarantined"}
     _IDLE_STATES = {"ready", "retained_idle"}
     _SENSITIVE = {"token", "access_token", "refresh_token", "connectioninfo", "connection_info", "handle", "secret", "password", "authorization", "signed_url"}
     _PUBLIC = {
+        "is_shared", "shared_mode", "sharing_scope", "shared_user_ids", "active_job_owner_id", "warmup",
+        "keepalive_policy", "hardware_profile", "drain_reason", "release_reason", "dirty_state", "error_code",
+        "provision_spec", "billing_cursor", "drain_requested_at", "shared_created_by", "hard_deadline_source",
         "id", "owner_id", "project_id", "state", "version", "account_id", "account_alias_snapshot", "provider",
         "instance_label", "runtime_spec_requested", "runtime_spec_reported", "gpu_reported", "current_job_id",
         "lease_id", "hard_deadline_at", "idle_deadline_at", "retention_mode", "manual_stop_requested",
@@ -388,8 +402,13 @@ class InstanceService:
             if stamp is None or stamp >= now - 86400:
                 daily += value
 
-        for row in self._rows(session, "instances", owner_id):
+        for row in self._rows(session, "instances"):
             data = self._data(row)
+            if owner_id is not None and row.owner_id != owner_id:
+                if data.get("is_shared") and data.get("active_job_owner_id") == owner_id:
+                    daily += float(data.get("budget_reserved") or 0)
+                    monthly += float(data.get("budget_reserved") or 0)
+                continue
             if account_id is not None and data.get("account_id") != account_id:
                 continue
             # retained_idle and releasing are billable until remote deletion is
@@ -397,12 +416,19 @@ class InstanceService:
             if row.state == "deleted":
                 continue
             reserved = float(data.get("budget_reserved") or 0) + float(data.get("retention_reserved") or 0)
+            if data.get("is_shared"):
+                task = float(data.get("budget_reserved") or 0)
+                if owner_id and data.get("active_job_owner_id") != owner_id:
+                    task = 0
+                reserved = max(task, float(data.get("retention_reserved") or 0))
             daily += reserved
             monthly += reserved
         return daily, monthly
 
-    def _check_budget(self, session, account, additional_units, *, job_owner_id=None):
+    def _check_budget(self, session, account, additional_units, *, job_owner_id=None, reserved_slice=0):
         account_daily, account_monthly = self._account_budget_limits(account)
+        # A shared job consumes time already reserved for this machine.
+        incremental = max(0, additional_units-reserved_slice)
         global_daily = self._cfg("daily_units")
         global_monthly = self._cfg("monthly_units")
         if global_daily is None:
@@ -413,7 +439,7 @@ class InstanceService:
         account_daily_used, account_monthly_used = self._budget_totals(
             session, None, account_id, legacy_account_owner=account.owner_id
         )
-        if account_daily_used + additional_units > account_daily or (account_monthly is not None and account_monthly_used + additional_units > account_monthly):
+        if account_daily_used + incremental > account_daily or (account_monthly is not None and account_monthly_used + incremental > account_monthly):
             raise BudgetError("GPU account budget exceeded")
 
         # User-level quota applies independently to each registered user.
@@ -429,7 +455,7 @@ class InstanceService:
                     raise BudgetError("用户每月算力配额已满")
 
         global_daily_used, global_monthly_used = self._budget_totals(session, None)
-        if global_daily_used + additional_units > global_daily or (global_monthly is not None and global_monthly_used + additional_units > global_monthly):
+        if global_daily_used + incremental > global_daily or (global_monthly is not None and global_monthly_used + incremental > global_monthly):
             raise BudgetError("GPU global budget exceeded")
 
     def _reserve_budget(self, session, job, account, provider):
@@ -551,6 +577,357 @@ class InstanceService:
         signature = job.get("compatibility_signature")
         return not signature or data.get("compatibility_signature") == signature
 
+    # Shared instances always belong to the administrator. The lease's idle
+    # owner_job_id is the provisioning identity required by the Colab adapter.
+    def _shared_scope(self, session, body):
+        scope = body.get("sharing_scope", "all_enabled")
+        users = sorted(set(body.get("shared_user_ids") or [])) if scope == "selected_users" else []
+        if scope not in {"all_enabled", "account_assigned", "selected_users"} or (
+            scope == "selected_users" and (not users or any(not self._user_row(session, uid) for uid in users))
+        ):
+            raise AllocationError("请选择有效的共享用户")
+        return dict(sharing_scope=scope, shared_user_ids=users)
+
+    def _warmup(self, session, body, previous=None):
+        mode = body.get("warmup_mode", "all_published")
+        published = {row.workflow_key for row in self._rows(session, "workflows", "owner")
+                     if row.state == "published"}
+        keys = sorted(published) if mode == "all_published" else []
+        if mode == "selected":
+            keys = list(dict.fromkeys(body.get("warmup_workflows") or []))
+            if not keys or not set(keys) <= published:
+                raise AllocationError("请选择已发布的工作流")
+        previous = previous or {}
+        return dict(mode=mode, requested_workflows=keys, state="pending" if keys else "none",
+                    progress=0, items=[], execution_id=None,
+                    warmed_workflows=previous.get("warmed_workflows", []),
+                    warmed_env_keys=previous.get("warmed_env_keys", []))
+
+    def _keepalive(self, body, old=None):
+        old = old or {}
+        mode = body.get("keepalive_mode", "timed")
+        minutes = body.get("keepalive_minutes")
+        extend = body.get("extend_minutes")
+        if extend is not None:
+            if not old.get("max_minutes") or minutes is not None or mode != "timed" or not 30 <= extend <= 360:
+                raise AllocationError("不能延长该保活策略")
+            minutes = old["max_minutes"] + extend
+        if mode == "timed" and minutes is None:
+            minutes = 240
+        if (mode == "timed" and not 30 <= minutes <= 720) or (mode == "unlimited" and minutes is not None):
+            raise AllocationError("保活时长须为 30–720 分钟或不限时")
+        start = old.get("started_at")
+        return dict(old, mode=mode, max_minutes=minutes, started_at=start,
+                    deadline_at=start + minutes*60 if start is not None and minutes else None,
+                    boot_hard_deadline_at=old.get("boot_hard_deadline_at", self.clock()+2700),
+                    ping_failures=old.get("ping_failures", 0))
+
+    def _shared_accounts(self, session, provider, requested):
+        if provider == "mock" and not requested:
+            return [self._make_mock_account(session, "owner")]
+        rows = self._legal_accounts(session, "owner", None, provider, requested)
+        return [r for r in rows if healthy_account(self._dict(r)) and
+                (r.data.get("provider") == "mock") == (provider == "mock")]
+
+    def create_shared(self, owner, key, *, verified_accounts=None, **body):
+        if owner != "owner" or not key:
+            raise AllocationError("仅管理员可创建共享机，须提供幂等键")
+        provider = body.get("provider", "colab")
+        if provider != "mock" and (not self._cfg("real_enabled") or not self._cfg("unit_rate")):
+            raise AllocationError("未启用真实 GPU 或未设置算力费率")
+        with self._admission(), self._tx() as session:
+            op, result, done = self._operation(session, owner, None, "shared", key, body)
+            if done:
+                return result
+            live = [r for r in self._rows(session, "instances") if r.state != "deleted"]
+            limit = self._cfg("max_concurrent_instances") or self._user_policy(session, owner)["max_concurrent_instances"]
+            if (sum(bool(r.data.get("is_shared")) for r in live) >= self._cfg("max_shared_instances", 2)
+                    or (limit and len(live) >= limit)):
+                raise InstanceConflict("SHARED_INSTANCE_LIMIT_REACHED")
+            warm = self._warmup(session, body)
+            policy = self._keepalive(body)
+            requested = body.get("requested_spec")
+            if body.get("gpu_selection") == "specific" and not requested:
+                raise AllocationError("指定 GPU 需要 requested_spec")
+            if requested and spec_key(requested) not in GPU_CAPABILITY_TABLE:
+                raise AllocationError("不支持该 GPU 规格")
+            large = any(k.startswith("minimax-h3") for k in warm["requested_workflows"])
+            choices = ["L4", "A100", "A100:HIGHMEM"] if large else ["L4", "T4:HIGHMEM", "T4"]
+            specs = [requested] if requested else [
+                dict(variant="VARIANT_GPU", accelerator=k.split(":")[0],
+                     shape="SHAPE_HIGHMEM" if ":" in k else "SHAPE_STANDARD") for k in choices]
+            aid = body.get("account_id")
+            accounts = self._shared_accounts(session, provider, aid)
+            if verified_accounts is not None:
+                accounts = [a for a in accounts if self._account_id(a) in verified_accounts]
+            occupied = {r.account_id for r in live}
+            accounts.sort(key=lambda a: self._account_id(a) in occupied)
+            reserved = self._shared_rate(provider, specs[0]) * min(60, policy["max_minutes"] or 60)
+            for account in accounts:
+                if provider != "mock":
+                    try:
+                        self._check_budget(session, account, reserved)
+                    except BudgetError:
+                        if account == accounts[-1]:
+                            raise
+                        continue
+                break
+            else:
+                raise AllocationError("无可用管理员算力账号")
+            data = dict(is_shared=True, shared_mode="keepalive", shared_created_by=owner, provider=provider,
+                        account_id=self._account_id(account), account_alias_snapshot=account.data.get("alias"),
+                        instance_label=body.get("instance_label") or "共享保活机器", active_job_owner_id=None,
+                        current_job_id=None, keepalive_policy=policy, warmup=warm,
+                        provision_spec=dict(account_selection="specific" if aid else "auto",
+                                            requested_account_id=aid, verified_accounts=verified_accounts, gpu_selection="specific" if requested else "auto",
+                                            requested_spec=requested, fallback_specs=specs, attempted_pairs=[]),
+                        runtime_spec_requested=specs[0], retention_reserved=round(reserved, 4),
+                        budget_reserved=0, dirty_state=False, hardware_profile={}, billing_cursor={},
+                        hard_deadline_source="shared_keepalive", **self._shared_scope(session, body))
+            row = self._model("instances")(id=str(uuid.uuid4()), owner_id=owner, account_id=data["account_id"],
+                                           data=data, state="requested", version=1)
+            session.add(row)
+            session.flush()
+            result = self._dict(row)
+            self._emit(session, owner, None, row.id, None, row.state, "shared instance requested")
+            self._finish_operation(op, result, session)
+            return result
+
+    def _edit_shared(self, owner, id, key, kind, body):
+        if owner != "owner" or not key:
+            raise KeyError(id)
+        with self._admission(), self._tx() as session:
+            op, result, done = self._operation(session, owner, id, kind, key, body)
+            if done:
+                return result
+            row = self._find(session, "instances", id, owner)
+            if not row or not row.data.get("is_shared"):
+                raise KeyError(id)
+            if row.state not in {"requested", "allocating", "warming", "ready", "retained_idle", "busy"}:
+                raise InstanceConflict("SHARED_INSTANCE_DRAINING")
+            data, state = self._data(row), row.state
+            if kind == "sharing":
+                data.update(self._shared_scope(session, body))
+            elif kind == "warmup":
+                if state not in self._IDLE_STATES or row.current_job_id or data.get("io_token"):
+                    raise InstanceConflict("实例忙碌中")
+                data["warmup"] = self._warmup(session, body, data["warmup"])
+                data["keepalive_policy"]["boot_hard_deadline_at"] = self.clock()+2700
+                state = "warming"
+            else:
+                data["keepalive_policy"] = self._keepalive(body, data["keepalive_policy"])
+                data["hard_deadline_at"] = data["keepalive_policy"]["deadline_at"]
+                self._reserve_slice(data)
+            if data.get("lease_id") and kind != "sharing":
+                lease = self._find(session, "leases", data["lease_id"], owner)
+                self._set(lease, dict(lease.data, **self.lease_policy(data)),
+                          state="active" if state == "warming" else lease.state, session=session)
+            self._set(row, data, state=state, expected_version=body.get("expected_version"), session=session)
+            result = self._dict(row)
+            self._emit(session, owner, None, id, None, state, f"shared {kind} updated")
+            self._finish_operation(op, result, session)
+            return result
+
+    def update_keepalive(self, owner, id, key, **body):
+        return self._edit_shared(owner, id, key, "keepalive", body)
+
+    def update_sharing(self, owner, id, key, **body):
+        return self._edit_shared(owner, id, key, "sharing", body)
+
+    def trigger_warmup(self, owner, id, key, **body):
+        return self._edit_shared(owner, id, key, "warmup", body)
+
+    def enter_draining(self, owner, id, reason, expected_version=None):
+        with self._admission(), self._tx() as session:
+            row = self._find(session, "instances", id, owner)
+            if owner != "owner" or not row or not row.data.get("is_shared"):
+                raise KeyError(id)
+            if row.state in {"deleted", "draining", "releasing", "quarantined"}:
+                return self._dict(row)
+            state = "draining" if row.current_job_id else "releasing"
+            data = dict(row.data, drain_reason=reason, release_reason=reason, drain_requested_at=self.clock())
+            self._set(row, data, state=state, expected_version=expected_version, session=session)
+            self._emit(session, owner, None, id, None, state, reason)
+            return self._dict(row)
+
+    def lease_policy(self, data):
+        policy = data["keepalive_policy"]
+        deadline = policy["deadline_at"]
+        horizon = self.clock()+43200 if policy["mode"] == "unlimited" else None
+        return dict(keepalive_mode=policy["mode"], keepalive_deadline_at=deadline,
+                    deadline_epoch=deadline or horizon or policy["boot_hard_deadline_at"], rolling_horizon_at=horizon)
+
+    @staticmethod
+    def _shared_rate(provider, spec):
+        return 0 if provider == "mock" else minute_rate(spec)
+
+    def _reserve_slice(self, data):
+        minutes = min(60, remaining(data, self.clock())/60, data["keepalive_policy"]["max_minutes"] or 60)
+        data["retention_reserved"] = round(minutes*self._shared_rate(data["provider"], actual_spec(data)), 4)
+
+    def public_for_viewer(self, instance, viewer, *, queue_depth=0):
+        uid = viewer["id"] if isinstance(viewer, Mapping) else viewer
+        row = self.public(instance)
+        if not instance.get("is_shared"):
+            if instance.get("owner_id") != uid:
+                raise KeyError(instance["id"])
+            return dict(row, can_manage=True, is_shared=False)
+        access = evaluate_shared_access(self.repo, uid, instance)
+        if not access.can_use:
+            raise KeyError(instance["id"])
+        mine = instance.get("active_job_owner_id") == uid
+        row.update(can_manage=access.can_manage, busy=bool(instance.get("current_job_id")),
+                   active_job_is_mine=mine, queue_depth=queue_depth)
+        left = remaining(instance, self.clock())
+        row["keepalive_policy"]["remaining_seconds"] = int(left) if math.isfinite(left) else None
+        if access.can_manage:
+            return row
+
+        def only(data, keys):
+            return {k: data[k] for k in keys.split() if k in data}
+
+        safe = only(row, "id state provider instance_label is_shared shared_mode can_manage gpu_reported queue_depth busy active_job_is_mine")
+        for field in ("runtime_spec_requested", "runtime_spec_reported"):
+            spec = row.get(field) or {}
+            safe[field] = only(spec.get("key", spec), "variant accelerator shape")
+        safe["hardware_profile"] = only(row.get("hardware_profile") or {}, "vram_total_mb ram_total_mb gpu_name")
+        safe["keepalive_policy"] = only(row["keepalive_policy"], "mode deadline_at remaining_seconds")
+        warm = row["warmup"]
+        safe["warmup"] = only(warm, "mode state progress current_workflow_key warmed_workflows")
+        safe["warmup"]["items"] = [only(item, "workflow_key state") for item in warm.get("items", [])]
+        safe.update(account_id=None, account_alias_snapshot=None, current_job_id=row.get("current_job_id") if mine else None)
+        return safe
+
+    def _claim_shared(self, session, instance, job):
+        data, owner = self._data(instance), job["owner_id"]
+        queued = self._find(session, "jobs", job["id"], owner)
+        if (not queued or queued.state not in {"queued", "validating", "waiting_for_capacity"}
+                or queued.data.get("cancel_requested") or queued.data.get("lease_id")):
+            raise InstanceConflict("共享机任务已变更")
+        if data.get("io_token") and (data.get("io_until") or 0) > self.clock():
+            raise InstanceConflict("shared operation pending")
+        if (instance.owner_id != "owner" or not data.get("is_shared") or instance.state not in self._IDLE_STATES
+                or instance.current_job_id or data.get("dirty_state") or remaining(data, self.clock()) <= 0):
+            raise InstanceConflict("共享实例不可用")
+        policy = self._user_policy(session, owner)
+        policy["enabled"] = (self._user_row(session, owner) or {}).get("enabled") is True
+        if data["sharing_scope"] == "account_assigned":
+            policy["accessible_ids"] = {self._account_id(r) for r in self._pool_account_rows(session, owner)
+                                        if r.data.get("enabled", True)}
+        inst = self._dict(instance)
+        if not evaluate_shared_access(self.repo, owner, inst, policy=policy).can_use:
+            raise AllocationError("SHARED_INSTANCE_ACCESS_REVOKED")
+        if not compatible_job(inst, job):
+            raise AllocationError("INSTANCE_SPEC_INCOMPATIBLE")
+        lease = self._find(session, "leases", data["lease_id"], "owner")
+        if (not lease or lease.state != "idle" or not lease.data.get("shared_keepalive")
+                or lease.instance_id != instance.id or lease.account_id != instance.account_id
+                or lease.data.get("active_job_owner_id") or not lease.data.get("handle")):
+            raise InstanceConflict("共享租约已失效")
+        account = self._account_row(session, data["account_id"], "owner")
+        if not account or not healthy_account(self._dict(account)):
+            raise AllocationError("管理员账号已停用")
+        maximum = policy.get("max_concurrent_instances")
+        if maximum and owner != "owner" and data["provider"] != "mock":
+            count = sum(r.state != "deleted" and r.data.get("provider") != "mock" and
+                        (r.owner_id == owner or r.data.get("active_job_owner_id") == owner)
+                        for r in self._rows(session, "instances"))
+            if count >= maximum:
+                raise InstanceConflict("已达到当前用户并发实例上限")
+        now = self.clock()
+        minutes = min(int(job.get("max_runtime_minutes") or 30), policy["max_runtime_minutes"])
+        rate = self._shared_rate(data["provider"], actual_spec(data))
+        units = self._estimate_units(dict(job, budget_units=minutes*rate), data["provider"], session=session)
+        if data["provider"] != "mock":
+            self._check_budget(session, account, units, job_owner_id=owner, reserved_slice=data["retention_reserved"])
+        data.update(current_job_id=job["id"], active_job_owner_id=owner, job_started_at=now,
+                    last_seen_at=now, selection_reason="shared_reuse", budget_reserved=units)
+        self._set(instance, data, state="busy", session=session)
+        handle = dict(lease.data["handle"], owner_id="owner", job_id=job["id"], owner_job_id=job["id"])
+        self._set(lease, dict(lease.data, owner_job_id=job["id"], current_job_id=job["id"],
+                             active_job_owner_id=owner, handle=handle, last_active_at=now),
+                  state="active", session=session)
+        self._bind_job_rows(session, dict(job, lease_id=lease.id, max_runtime_minutes=minutes,
+                                          deadline_epoch=now+minutes*60, unit_rate=rate), instance, account, units)
+        self._emit(session, "owner", None, instance.id, job["id"], "busy", "shared job bound")
+        return self._dict(instance)
+
+    def _shared_usage(self, session, instance, data, now, job=None):
+        cursor = data["billing_cursor"]
+        boot = cursor.get("boot_started_at")
+        if boot is None:
+            return
+        rate = self._shared_rate(data["provider"], actual_spec(data))
+        if job:
+            start = data["job_started_at"]
+            minutes = max(0, now-start)/60
+            owner, kind = job["owner_id"], "shared_job"
+            key = f"shared-job:{instance.id}:{job['id']}:{job.get('execution_id') or job.get('attempt_id') or start}"
+        else:
+            start = boot
+            end = data["job_started_at"] if data.get("current_job_id") else now
+            minutes = max(0, (end-boot)/60 - cursor.get("billed_job_minutes", 0))
+            owner, kind = "owner", "shared_overhead"
+            key = f"shared-overhead:{instance.id}"
+        rid = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+        payload = dict(segment_key=key, segment_kind=kind, billing_kind=kind if job else "shared_keepalive_overhead",
+                       instance_id=instance.id, account_id=data["account_id"], provider=data["provider"],
+                       job_id=(job or {}).get("id"), execution_id=(job or {}).get("execution_id"),
+                       started_at=start, ended_at=now, created_epoch=now, minutes=minutes,
+                       total_duration_minutes=minutes, total_duration_seconds=minutes*60, unit_rate=rate,
+                       units=round(minutes*rate, 8), estimated_units=round(minutes*rate, 8), actual_units=None)
+        for table in ("instance_usage_segments", "usage"):
+            row = self._find(session, table, rid, owner)
+            if row:
+                if job:
+                    return
+                self._set(row, payload, session=session)
+            else:
+                row = self._model(table)(id=rid, owner_id=owner, project_id=(job or {}).get("project_id"),
+                                         data=payload, state="closed")
+                if table == "instance_usage_segments":
+                    row.instance_id, row.account_id = instance.id, data["account_id"]
+                session.add(row)
+        if job:
+            cursor["billed_job_minutes"] = cursor.get("billed_job_minutes", 0) + minutes
+        else:
+            cursor.update(billed_overhead_minutes=minutes, last_checkpoint_at=now)
+
+    def _complete_shared(self, session, instance, job, *, clean, remote=False):
+        data = self._data(instance)
+        lease = self._find(session, "leases", data["lease_id"], "owner")
+        if (not lease or lease.data.get("shared_keepalive") is not True or lease.instance_id != instance.id
+                or lease.data.get("owner_job_id") != job["id"] or lease.data.get("active_job_owner_id") != job["owner_id"]
+                or instance.current_job_id != job["id"] or data.get("active_job_owner_id") != job["owner_id"]):
+            raise InstanceConflict("共享租约绑定冲突")
+        now = self.clock()
+        self._shared_usage(session, instance, data, now, job)
+        data.update(current_job_id=None, active_job_owner_id=None, last_job_owner_id=job["owner_id"],
+                    last_seen_at=now, budget_reserved=0, dirty_state=not clean)
+        state = "retained_idle"
+        if remote:
+            state = "deleted"
+            data.update(release_reason="remote_reclaimed", runtime_deleted=True, deletion_confirmed_at=now)
+        elif not clean:
+            state = "quarantined"
+            data["release_reason"] = "purge_failed"
+        elif instance.state in {"draining", "releasing"} or remaining(data, now) <= 0:
+            state = "releasing"
+            data["release_reason"] = data.get("drain_reason") or "keepalive_expired"
+        self._shared_usage(session, instance, data, now)
+        self._reserve_slice(data)
+        if state != "retained_idle":
+            data["retention_reserved"] = 0
+        handle = dict(lease.data["handle"], owner_job_id=instance.id, job_id=instance.id)
+        patch = dict(lease.data, owner_job_id=instance.id, current_job_id=None, active_job_owner_id=None,
+                     last_seen=now, handle=handle, **self.lease_policy(data))
+        if remote:
+            patch.update(remote_deleted=True, remote_delete_source="remote_reclaimed")
+        self._set(lease, patch, state="idle" if state == "retained_idle" else state, session=session)
+        self._set(instance, data, state=state, session=session)
+        self._emit(session, "owner", None, instance.id, job["id"], state, "shared job finished")
+        return self._dict(instance)
+
     def _claim_existing(self, session, instance, job, account, key, stable_id, reason, units):
         data = self._data(instance)
         if data.get("current_job_id") not in {None, job.get("id")}:
@@ -616,12 +993,23 @@ class InstanceService:
             data = self._data(job_row)
             existing = data.get("instance_id")
             if existing not in {None, instance.id}:
-                prior = self._find(session, "instances", existing, job["owner_id"])
+                prior = self._find(session, "instances", existing)
                 if prior is not None and prior.state not in {
                     "deleted", "unknown", "releasing", "cleanup_pending", "quarantined",
                 }:
                     raise InstanceConflict("job already belongs to another instance")
             data.update(account_id=account_id, instance_id=instance.id, account_alias_snapshot=account_alias)
+            if instance.data.get("is_shared"):
+                if drive_account_id != account_id and not self._find(session, "accounts", drive_account_id, "owner"):
+                    drive_account_id = account_id
+                data.update(shared_instance=True, shared_instance_owner_id="owner", billing_kind="shared_job",
+                            preferred_instance_id=None, drive_account_id=drive_account_id,
+                            max_runtime_minutes=job["max_runtime_minutes"], deadline_epoch=job["deadline_epoch"],
+                            unit_rate=job["unit_rate"], budget_units=units, started_epoch=instance.data["job_started_at"],
+                            started_at=instance.data["job_started_at"], queue_state=None, queue_message=None)
+            elif data.get("shared_instance"):
+                data.update(shared_instance=False, shared_instance_owner_id=None, billing_kind="standard",
+                            preferred_instance_id=None, drive_account_id=drive_account_id)
             if units is not None:
                 data["budget_reserved"] = units
             elif data.get("budget_reserved") is None and job.get("budget_reserved") is not None:
@@ -656,6 +1044,20 @@ class InstanceService:
         with self._admission(), self._tx() as session:
             if provider != "mock" and not self._user_policy(session, owner_id)["allow_real_gpu"]:
                 raise AllocationError("管理员未向当前用户开放真实 GPU 算力权限")
+            shared = [r for r in self._rows(session, "instances", "owner") if r.data.get("is_shared")]
+            for r in shared:
+                if r.current_job_id == job["id"] and r.data.get("active_job_owner_id") == owner_id:
+                    return self._dict(r)
+            idle_shared = [self._dict(r) for r in shared if r.state in self._IDLE_STATES and
+                           (requested_instance or remaining(r.data, self.clock()) >= max(600, (job.get("estimated_minutes") or 10)*60))]
+            for inst in rank_shared_instances(idle_shared, job, self.clock()):
+                try:
+                    return self._claim_shared(session, self._find(session, "instances", inst["id"], "owner"), job)
+                except AllocationError:
+                    if requested_instance:
+                        raise
+            if any(r.id == requested_instance for r in shared):
+                raise InstanceConflict("指定共享实例不可用")
             accounts = self._legal_accounts(session, owner_id, project_id, provider, requested_account, verified_account_ids)
             model = self._model("instances")
             existing = session.scalar(select(model).where(model.owner_id == owner_id, model.id == stable_id))
@@ -691,7 +1093,7 @@ class InstanceService:
             idle = (
                 []
                 if queue_mode == "new_instance"
-                else [r for r in self._rows(session, "instances", owner_id) if r.id != stable_id and r.state not in {"unknown", "cleanup_pending"}]
+                else [r for r in self._rows(session, "instances", owner_id) if not r.data.get("is_shared") and r.id != stable_id and r.state not in {"unknown", "cleanup_pending"}]
             )
             if requested_account:
                 account = accounts[0]
@@ -712,10 +1114,10 @@ class InstanceService:
             max_conc = user_policy.get("max_concurrent_instances")
             if max_conc is not None and provider != "mock":
                 live_user_instances = [
-                    r for r in self._rows(session, "instances", owner_id)
-                    if r.id != stable_id
+                    r for r in self._rows(session, "instances")
+                    if (r.owner_id == owner_id or r.data.get("active_job_owner_id") == owner_id) and r.id != stable_id
                     and self._data(r).get("provider", provider) != "mock"
-                    and r.state in {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "cleanup_pending", "unknown", "quarantined"}
+                    and r.state in {"requested", "allocating", "warming", "draining", "ready", "busy", "retained_idle", "releasing", "cleanup_pending", "unknown", "quarantined"}
                 ]
                 if len(live_user_instances) >= int(max_conc):
                     raise InstanceConflict(f"已达到当前用户的并发实例上限（{int(max_conc)} 台）")
@@ -729,7 +1131,12 @@ class InstanceService:
         owner_id = owner_id or job.get("owner_id")
         instance_id = job.get("instance_id")
         if instance_id:
-            return self._find(session, "instances", instance_id, owner_id)
+            row = self._find(session, "instances", instance_id)
+            if row and row.data.get("is_shared"):
+                if row.owner_id == "owner" and row.current_job_id == job["id"] and row.data.get("active_job_owner_id") == owner_id:
+                    return row
+                return None
+            return row if row and row.owner_id == owner_id else None
         rows = self._rows(session, "instances", owner_id)
         return next((row for row in rows if self._data(row).get("current_job_id") == job.get("id") or self._data(row).get("allocation_key", "").startswith(f"{job.get('id')}:")), None)
 
@@ -738,6 +1145,8 @@ class InstanceService:
             instance = self._instance_for_job(session, job)
             if instance is None:
                 raise AllocationError("job has no instance")
+            if instance.data.get("is_shared"):
+                return self._dict(instance)
             if instance.state == "unknown":
                 raise InstanceConflict("unknown instance cannot be advanced")
             data = self._data(instance)
@@ -761,7 +1170,7 @@ class InstanceService:
     def job_busy(self, job):
         return self._transition(job, "busy", "job started")
 
-    def complete(self, job, success=True):
+    def complete(self, job, success=True, *, purged=False, remote=False):
         with self._admission(), self._tx() as session:
             instance = self._instance_for_job(session, job)
             if instance is None:
@@ -771,6 +1180,8 @@ class InstanceService:
             data = self._data(instance)
             if data.get("current_job_id") not in {None, job.get("id")}:
                 raise InstanceConflict("instance is owned by another job")
+            if data.get("is_shared"):
+                return self._complete_shared(session, instance, job, clean=purged, remote=remote)
             policy = self._job_policy(job)
             # The instance override is authoritative: a later job payload must
             # not turn an explicitly retained instance back into a release.
@@ -799,7 +1210,11 @@ class InstanceService:
         if not lease_id:
             raise AllocationError("lease id is required")
         with self._admission(), self._tx() as session:
-            instance = self._find(session, "instances", instance_id, job.get("owner_id")) if instance_id else self._instance_for_job(session, job)
+            instance = self._instance_for_job(session, dict(job, instance_id=instance_id))
+            if instance and instance.data.get("is_shared"):
+                if lease_id != instance.data["lease_id"] or lease.get("active_job_owner_id") != job["owner_id"]:
+                    raise InstanceConflict("共享租约不匹配")
+                return self._dict(instance)
             if instance is None:
                 raise AllocationError("job has no instance")
             data = self._data(instance)
@@ -886,6 +1301,8 @@ class InstanceService:
             instance = self._find(session, "instances", id, owner)
             if instance is None:
                 raise KeyError(id)
+            if instance.data.get("is_shared"):
+                raise InstanceConflict("USE_SHARED_KEEPALIVE_API")
             if expected_version is not None and int(instance.version) != int(expected_version):
                 raise InstanceConflict("instance version conflict")
             if instance.state in {"releasing", "deleted", "unknown", "cleanup_pending", "quarantined"}:
@@ -991,10 +1408,10 @@ class InstanceService:
             self._emit(session, owner, instance.project_id, id, data.get("current_job_id"), state, "retention updated")
             return result
 
-    def stop(self, owner, id, key):
+    def stop(self, owner, id, key, *, stop_mode="graceful", force_interrupt_active_job=False):
         if not isinstance(key, str) or not key:
             raise AllocationError("idempotency key is required")
-        body = {"action": "stop"}
+        body = dict(action="stop", stop_mode=stop_mode, force_interrupt_active_job=force_interrupt_active_job)
         with self._admission(), self._tx() as session:
             operation, prior, done = self._operation(session, owner, id, "stop", key, body)
             if done:
@@ -1009,7 +1426,21 @@ class InstanceService:
                 # reconcile the owned lease and confirm remote deletion.
                 data = self._data(instance)
                 current_job_id = data.get("current_job_id") or instance.current_job_id
-                current_job = self._find(session, "jobs", current_job_id, owner) if current_job_id else None
+                job_owner = owner
+                if data.get("is_shared"):
+                    if owner != "owner":
+                        raise KeyError(id)
+                    job_owner = data.get("active_job_owner_id") or owner
+                    data.update(drain_requested_at=self.clock(), drain_reason="manual_stop", release_reason="manual_stop")
+                    if current_job_id and stop_mode == "graceful":
+                        self._set(instance, data, state="draining", session=session)
+                        result = self._dict(instance)
+                        self._emit(session, owner, None, id, current_job_id, "draining", "manual stop requested")
+                        self._finish_operation(operation, result, session)
+                        return result
+                    if current_job_id and not force_interrupt_active_job:
+                        raise InstanceConflict("SHARED_INSTANCE_BUSY_CONFIRM_REQUIRED")
+                current_job = self._find(session, "jobs", current_job_id, job_owner) if current_job_id else None
                 if current_job is not None:
                     if current_job.state in {"completed", "failed", "cancelled"}:
                         data["current_job_id"] = None
@@ -1019,6 +1450,8 @@ class InstanceService:
                         if bound_instance not in {None, id}:
                             raise InstanceConflict("实例与当前任务绑定不一致，请先核查关联记录")
                         job_data.update(cancel_requested=True, requested_outcome="cancelled")
+                        if data.get("is_shared"):
+                            job_data.update(error_code="SHARED_INSTANCE_STOPPED_BY_ADMIN", cleanup_final_state="cancelled")
                         self._set(current_job, job_data, state=current_job.state, session=session)
                 data.update(
                     manual_stop_requested=True, retention_mode="save", idle_deadline_at=None,
@@ -1053,7 +1486,7 @@ class InstanceService:
             return self._dict(instance)
 
     # ---- accounting, events and safe reads ----------------------------------------
-    def record_usage(self, owner, payload):
+    def record_usage(self, owner, payload, *, instance_owner_id=None):
         if not isinstance(payload, Mapping):
             raise ValueError("usage payload must be an object")
         instance_id = payload.get("instance_id")
@@ -1064,7 +1497,20 @@ class InstanceService:
             segment_key = digest({k: payload.get(k) for k in ("job_id", "started_at", "ended_at", "kind")})
         segment_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"colab-gpu-usage:{owner}:{instance_id}:{segment_key}"))
         with self._tx() as session:
-            instance = self._find(session, "instances", instance_id, owner)
+            instance = self._find(session, "instances", instance_id, instance_owner_id or owner)
+            if instance and instance.data.get("is_shared"):
+                data = self._data(instance)
+                job = None
+                if payload.get("job_id"):
+                    job = self._find(session, "jobs", payload["job_id"], owner)
+                    if not job or instance.current_job_id != job.id or data.get("active_job_owner_id") != owner:
+                        raise KeyError(instance_id)
+                elif owner != "owner":
+                    raise KeyError(instance_id)
+                self._shared_usage(session, instance, data, self.clock(), self._dict(job) if job else None)
+                self._reserve_slice(data)
+                self._set(instance, data, session=session)
+                return data["billing_cursor"]
             if instance is None:
                 raise KeyError(instance_id)
             model = self._model("instance_usage_segments")

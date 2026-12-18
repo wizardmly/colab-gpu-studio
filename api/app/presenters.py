@@ -105,13 +105,18 @@ def public_job(job, *, include_runtime_logs=False):
         "queue_gpu",
         "queue_message",
     }
+    keys.add("shared_instance")
     if job.get("owner_id") != "owner":
+        if job.get("shared_instance"):
+            keys -= {"account_id", "requested_account_id", "account_alias_snapshot"}
         keys -= {"ccu_before", "ccu_before_at", "ccu_after", "ccu_after_at", "drive_account_id"}
     result = {k: v for k, v in job.items() if k in keys}
     if isinstance(job.get("execution_policy"), dict):
         result["execution_policy"] = {
             k: v for k, v in job["execution_policy"].items() if k in _PUBLIC_POLICY_KEYS
         }
+    if job.get("shared_instance") and job.get("owner_id") != "owner":
+        result.get("execution_policy", {}).pop("account_id", None)
     if include_runtime_logs:
         result["runtime_logs"] = public_runtime_logs(job.get("runtime_logs"))
         if job.get("poll_last_error"):

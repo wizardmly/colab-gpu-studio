@@ -1,6 +1,7 @@
 """Job admission domain service: validate, freeze inputs, estimate and persist."""
 import copy
 import os
+import time
 
 from pydantic import ValidationError
 
@@ -13,6 +14,13 @@ from .gpu.rates import estimate as estimate_units
 from .gpu.rates import length_factor, mode_param
 from .gpu.registry import Registry
 from .gpu.repository import Repository
+from .gpu.sharing import (
+    compatible_job,
+    evaluate_shared_access,
+    healthy_account,
+    remaining,
+    shared_candidates,
+)
 from .job_schemas import Policy, normalize_policy
 from .users import (
     accessible_accounts,
@@ -68,7 +76,7 @@ def _account_is_usable(account: dict, *, provider: str = "colab") -> bool:
     )
 
 
-def _validate_allocation(repo, user, policy: dict) -> dict:
+def _validate_allocation(repo, user, policy: dict, *, job=None, shared=None) -> dict:
     """Validate explicit account/instance requests without cross-identity fallback."""
     checked = dict(policy)
     user_policy = effective_compute_policy(repo, user["id"])
@@ -85,6 +93,52 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
             raise APIError("ACCOUNT_NOT_FOUND", "指定的 Google 账号不存在或未分配给当前用户", 404)
         if not _account_is_usable(account, provider=checked["provider"]):
             raise APIError("ACCOUNT_UNAVAILABLE", "指定账号已停用、未授权或不允许自动分配", 409)
+
+    candidate = dict(job or {}, owner_id=user["id"], execution_policy=checked, provider=checked["provider"],
+                     requested_instance_id=checked.get("instance_id"), requested_account_id=checked.get("account_id"),
+                     requested_spec=checked.get("requested_spec"))
+    target = None
+    if checked.get("instance_id"):
+        instance = repo.get("instances", checked["instance_id"], "owner")
+        if instance and instance.get("is_shared"):
+            if not evaluate_shared_access(repo, user["id"], instance).can_use:
+                raise APIError("NOT_FOUND", "实例不存在", 404)
+            if instance["state"] == "draining" or remaining(instance, time.time()) <= 0:
+                raise APIError("SHARED_INSTANCE_DRAINING", "共享实例正在排空", 409)
+            if instance["state"] not in {"ready", "retained_idle", "busy", "warming"} or instance.get("dirty_state"):
+                raise APIError("INSTANCE_UNAVAILABLE", "共享实例不可用", 409)
+            if not compatible_job(instance, candidate):
+                raise APIError("INSTANCE_SPEC_INCOMPATIBLE", "共享实例规格不满足工作流要求", 422)
+            target = instance
+    else:
+        idle, waiting = shared_candidates(repo, candidate, time.time(), GpuConfig.from_env())
+        target = next(iter(idle or waiting), None)
+    if target:
+        aid = target["account_id"]
+        source = repo.get("accounts", aid, "owner")
+        if not source or not healthy_account(source):
+            raise APIError("ACCOUNT_UNAVAILABLE", "共享机账号不可用", 409)
+        if checked["provider"] == "colab":
+            if not _google_status(repo, "owner", aid)["colab"]["connected"]:
+                raise APIError("GOOGLE_NOT_CONNECTED", "共享机需要重新授权", 409)
+            from .gpu import ccu
+            from .gpu.sharing import actual_spec, spec_key
+
+            sample = ccu.maybe_sample_balance(repo, "owner", aid)
+            if (sample and sample.get("balance") is not None and spec_key(actual_spec(target)) != "T4:SHAPE_STANDARD"
+                    and sample["balance"] <= GpuConfig.from_env().shared_min_ccu_balance):
+                raise APIError("ACCOUNT_UNAVAILABLE", "共享机算力不足", 409)
+        if shared is not None:
+            if checked["provider"] == "colab":
+                from .gpu.rates import minute_rate
+
+                rate = minute_rate(actual_spec(target))
+                cap = min(checked.get("max_runtime_minutes") or 30, user_policy["max_runtime_minutes"])
+                shared.update(unit_rate=rate, budget_units=rate*cap)
+            shared.update(shared_instance=True, shared_instance_owner_id="owner", billing_kind="shared_job",
+                          preferred_instance_id=None if checked.get("instance_id") else target["id"],
+                          drive_account_id=_resolve_drive_account_id(repo, "owner", aid))
+        return checked
 
     if checked.get("instance_id"):
         instance = _resource(repo, "instances", checked["instance_id"], user,
@@ -118,6 +172,8 @@ def _validate_allocation(repo, user, policy: dict) -> dict:
         accounts = accessible_accounts(repo, user["id"])
         usable = [item.get("account_id") or item["id"] for item in accounts if _account_is_usable(item)]
         if (accounts or user_policy["is_registered"] and not user_policy["is_super_admin"]) and not usable:
+            if not accounts:
+                raise APIError("NO_COMPATIBLE_SHARED_INSTANCE", "暂无兼容共享机，且未分配独立算力账号", 409)
             raise APIError("ACCOUNT_UNAVAILABLE", "没有已分配且允许自动分配的 Google 算力账号，请联系超级管理员", 409)
         # #24: bind the only Colab-connected account before its OAuth status is checked;
         # with several connected accounts the instance service keeps choosing.
@@ -217,7 +273,7 @@ def validate_retry_compute(repo, user, original, *, execution_policy: dict | Non
             raise APIError("REAL_GPU_DISABLED", "真实 GPU 未启用，不能重试真实任务", 403)
         # Same-job retry drops the old instance, but keeps its explicit account binding.
         account_id = original.get("requested_account_id") or policy.get("account_id") or policy.get("requested_account_id")
-        _validate_allocation(repo, user, {"provider": "colab", "account_id": account_id})
+        _validate_allocation(repo, user, {"provider": "colab", "account_id": account_id}, job=original)
         if account_id and not _google_status(repo, user["id"], account_id)["colab"]["connected"]:
             raise APIError("GOOGLE_NOT_CONNECTED", "指定 Google Colab 账号需要重新授权", 409)
         limits = effective_compute_policy(repo, user["id"], cfg)
@@ -227,8 +283,11 @@ def validate_retry_compute(repo, user, original, *, execution_policy: dict | Non
         return None
 
     checked_policy = merge_retry_policy(original, execution_policy)
+    shared = {}
     if checked_policy["provider"] != "colab":
+        _validate_allocation(repo, user, checked_policy, job=original, shared=shared)
         return {
+            **shared,
             "execution_policy": checked_policy,
             "requested_account_id": checked_policy.get("account_id"),
             "requested_instance_id": checked_policy.get("instance_id"),
@@ -237,10 +296,10 @@ def validate_retry_compute(repo, user, original, *, execution_policy: dict | Non
     cfg = GpuConfig.from_env()
     if not cfg.real_enabled or os.getenv("STUDIO_OFFLINE_TEST") == "1":
         raise APIError("REAL_GPU_DISABLED", "真实 GPU 未启用，不能重试真实任务", 403)
-    if checked_policy["lifecycle"] in {"smart", "retain"}:
+    checked_policy = _validate_allocation(repo, user, checked_policy, job=original, shared=shared)
+    if not shared and checked_policy["lifecycle"] in {"smart", "retain"}:
         if os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1" and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1":
             raise APIError("REAL_LIFECYCLE_UNVERIFIED", "真实 GPU 的智能/保留生命周期尚未完成真机验证", 503)
-    checked_policy = _validate_allocation(repo, user, checked_policy)
     account_id = checked_policy.get("account_id")
     if account_id and not _google_status(repo, user["id"], account_id)["colab"]["connected"]:
         raise APIError("GOOGLE_NOT_CONNECTED", "指定 Google Colab 账号需要重新授权", 409)
@@ -257,6 +316,7 @@ def validate_retry_compute(repo, user, original, *, execution_policy: dict | Non
         )
     else:
         estimate_fields = {}
+    estimate_fields.update(shared)
     units = estimate_fields.get(
         "budget_units",
         estimate_fields.get("estimated_units", original.get("budget_units", original.get("estimated_units"))),
@@ -269,6 +329,7 @@ def validate_retry_compute(repo, user, original, *, execution_policy: dict | Non
         "requested_account_id": account_id,
         "requested_instance_id": checked_policy.get("instance_id"),
         **({"drive_account_id": drive_account_id} if drive_account_id else {}),
+        **shared,
         "max_runtime_minutes": effective_max_runtime,
         **estimate_fields,
     }
@@ -290,12 +351,10 @@ def admit_job(st, user, body, key, *, validate_only=False):
     policy = normalize_policy(body["execution_policy"])
     if policy["provider"] not in {"mock", "colab"}:
         raise APIError("PROVIDER_INVALID", "仅允许已配置的 mock 或 colab Provider")
+    if policy["provider"] == "colab" and not user_policy["allow_real_gpu"]:
+        raise APIError("REAL_GPU_FORBIDDEN", "管理员未开放真实算力", 403)
     if policy["provider"] == "colab" and (not cfg.real_enabled or os.getenv("STUDIO_OFFLINE_TEST") == "1"):
         raise APIError("REAL_GPU_DISABLED", "真实 GPU 默认关闭：请先配置 OAuth、费率预算并完成模型审查")
-    policy = _validate_allocation(repo, user, policy)
-    if policy["provider"] == "colab" and policy["lifecycle"] in {"smart", "retain"}:
-        if os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1" and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1":
-            raise APIError("REAL_LIFECYCLE_UNVERIFIED", "真实 GPU 的智能/保留生命周期尚未完成真机验证", 503)
     catalog_owner = catalog_owner_for_user(repo, user["id"])
     workflow = registry.get_workflow(catalog_owner, body["workflow_key"], body["workflow_version"])
     if workflow is None:
@@ -305,6 +364,15 @@ def admit_job(st, user, body, key, *, validate_only=False):
     model = next((m for m in registry.models(catalog_owner) if m["model_id"] == body["model_id"]), None)
     if not model or not model.get("enabled"):
         raise APIError("MODEL_UNAVAILABLE", "模型尚未通过许可、权重与硬件验证")
+    shared = {}
+    profile = model.get("resource_profile") or {}
+    policy = _validate_allocation(repo, user, policy, shared=shared, job={
+        "workflow_key": workflow["workflow_key"],
+        "snapshot": {"manifest": workflow["manifest"], "resource_profile": profile},
+    })
+    if not shared and policy["provider"] == "colab" and policy["lifecycle"] in {"smart", "retain"}:
+        if os.getenv("GPU_REAL_RETENTION_VERIFIED") != "1" and os.getenv("GPU_REAL_RETENTION_TEST_ENABLED") != "1":
+            raise APIError("REAL_LIFECYCLE_UNVERIFIED", "真实 GPU 的智能/保留生命周期尚未完成真机验证", 503)
     if bool(model.get("is_mock")) != (policy["provider"] == "mock"):
         raise APIError("EXECUTOR_MISMATCH", "模拟模板只能使用 Mock，真实模型不能伪装模拟成功")
     validate_manifest(workflow["manifest"], workflow["api_graph"], workflow["object_info"])
@@ -324,6 +392,7 @@ def admit_job(st, user, body, key, *, validate_only=False):
             raise APIError("ASSET_PROJECT_MISMATCH", "参考素材不属于当前项目")
     snapshot = {
         "manifest": workflow["manifest"],
+        "resource_profile": profile,
         "api_graph": workflow["api_graph"],
         "object_info": workflow["object_info"],
         "resolved_params": params,
@@ -340,11 +409,11 @@ def admit_job(st, user, body, key, *, validate_only=False):
         snapshot["manifest"] = {**snapshot["manifest"], "state": "published", "reviewed": True}
         if cfg.unit_rate is None:
             raise APIError("RATE_UNKNOWN", "未设置可信的估算费率，拒绝开机")
-        if policy.get("account_id"):
+        if not shared and policy.get("account_id"):
             status = _google_status(repo, user["id"], policy.get("account_id"))
             if not status["colab"]["connected"]:
                 raise APIError("GOOGLE_NOT_CONNECTED", "请先授权对应 Google Colab 账户")
-        else:
+        elif not shared:
             usable_connected = [
                 a
                 for a in accessible_accounts(repo, user["id"])
@@ -357,7 +426,8 @@ def admit_job(st, user, body, key, *, validate_only=False):
         # a failed sample must never block admission.
         from .gpu import ccu
 
-        baseline = ccu.maybe_sample_balance(repo, user["id"], policy.get("account_id"))
+        if not shared:
+            baseline = ccu.maybe_sample_balance(repo, user["id"], policy.get("account_id"))
     baseline_fields: dict = {}
     if policy["provider"] == "colab" and baseline:
         baseline_fields = {
@@ -369,6 +439,13 @@ def admit_job(st, user, body, key, *, validate_only=False):
     if body.get("loras"):
         _apply_loras(repo, user, workflow, body["loras"], snapshot, policy["provider"], account_id=policy.get("account_id"))
     estimate_fields = _job_estimate(repo, user["id"], workflow, policy, cfg, params, max_runtime_cap=max_runtime_cap)
+    if shared and policy["provider"] == "colab":
+        from .gpu.scheduler import Scheduler
+
+        estimate_fields.update(shared)
+        allowed, _, _ = Scheduler(repo, config=cfg)._reserve_budget(dict(estimate_fields, owner_id=user["id"], provider="colab"), None)
+        if not allowed:
+            raise APIError("GPU_BUDGET_EXCEEDED", "共享机任务超过算力配额", 409)
     if policy["provider"] == "colab" and user_policy.get("is_registered"):
         budget_needed = float(estimate_fields.get("budget_units") or estimate_fields.get("estimated_units") or 0)
         if budget_needed > float(user_policy["max_job_units"]):
@@ -378,6 +455,7 @@ def admit_job(st, user, body, key, *, validate_only=False):
                 "requested_account_id": policy.get("account_id"),
                 "requested_instance_id": policy.get("instance_id"),
                 **({"drive_account_id": _resolve_drive_account_id(repo, user["id"], policy.get("account_id"))} if policy.get("account_id") else {}),
+                **shared,
                 "snapshot": snapshot, "params": params,
                 "resolved_seed": params.get("seed"),
                 "max_runtime_minutes": min(policy["max_runtime_minutes"], max_runtime_cap),
@@ -392,6 +470,7 @@ def admit_job(st, user, body, key, *, validate_only=False):
             "requested_instance_id": policy.get("instance_id"),
             **(baseline_fields),
             **({"drive_account_id": _resolve_drive_account_id(repo, user["id"], policy.get("account_id"))} if policy.get("account_id") else {}),
+            **shared,
             "snapshot": snapshot,
             "params": params,
             "resolved_seed": params.get("seed"),
@@ -424,12 +503,14 @@ def _apply_loras(repo, user, workflow, picks, snapshot, provider, *, account_id:
             own_files = {}
             if provider != "mock":
                 with _drive(repo, user, account_id=account_id) as drive:
+                    lora_account = drive.account_id
                     own_files = {f["id"]: f for f in drive.list_loras()}
         found = own_files.get(ref)
-        if not found or not lora_registry.is_lora_file(found["name"], found["size"]):
+        if (not found or "/" in found["name"] or "\\" in found["name"]
+                or not lora_registry.is_lora_file(found["name"], found["size"])):
             raise APIError("LORA_NOT_FOUND", "LoRA 文件不在 Drive 的 loras/h3 文件夹里，或不是 1.5GB 以内的 .safetensors")
         name = f"user/{found['id']}_{found['name']}"
-        user_files.append({"id": found["id"], "name": found["name"], "size": found["size"], "md5Checksum": found["md5"], "target": name})
+        user_files.append({"lora_drive_account_id": lora_account, "id": found["id"], "name": found["name"], "size": found["size"], "md5Checksum": found["md5"], "target": name})
         chain.append((name, float(strength)))
     snapshot["bound_graph"] = lora_registry.insert_loras(snapshot["bound_graph"], chain)
     manifest = copy.deepcopy(snapshot["manifest"])

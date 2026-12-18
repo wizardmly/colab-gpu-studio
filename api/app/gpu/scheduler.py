@@ -28,11 +28,13 @@ from .compute import (
 )
 from .google import GoogleError
 from .inline_outputs import MAX_INLINE_OUTPUT_BYTES, inline_content
-from .instances import InstanceServiceError
+from .instances import InstanceConflict, InstanceServiceError
 from .mcp import MCPError, MCPGPUExecutor, MCPRateLimited, MCPTransient
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
 from .runtime_logs import public_runtime_logs, runtime_log_text
+from .shared_scheduler import SharedScheduler
+from .sharing import evaluate_shared_access, shared_candidates
 
 ACTIVE_STATES = {
     "queued",
@@ -92,7 +94,7 @@ class SchedulerError(RuntimeError):
     pass
 
 
-class Scheduler:
+class Scheduler(SharedScheduler):
     """Advance one persisted phase per tick; never hold the lock over adapter I/O."""
 
     def __init__(
@@ -193,7 +195,7 @@ class Scheduler:
         if instance.get("state") is not None:
             patch["instance_state"] = instance["state"]
         hard_deadline = self._instance_epoch(instance.get("hard_deadline_at"))
-        if hard_deadline is not None:
+        if hard_deadline is not None and not instance.get("is_shared"):
             patch["deadline_epoch"] = hard_deadline
         return patch
 
@@ -337,7 +339,24 @@ class Scheduler:
             owner_instances = list_fn(owner_id)
         else:
             owner_instances = instances
+        idle, waiting = shared_candidates(self.store, job, self.clock(), self.config)
+        if idle:
+            return None
+        owner_instances = [i for i in owner_instances if not i.get("is_shared")]
+        if waiting:
+            target = waiting[0]
+            own_hot = any(
+                i.get("state") in {"ready", "retained_idle"} and not i.get("current_job_id")
+                and i.get("provider") == provider_name and policy.get("account_id") in {None, i.get("account_id")}
+                and self._spec_can_run_job(self._instance_spec_dict(i), job, provider_name)
+                for i in owner_instances
+            )
+            if job.get("requested_instance_id") or not own_hot:
+                return dict(queue_state="waiting_shared_instance", queue_gpu=self._job_gpu_label(job),
+                            preferred_instance_id=None if job.get("requested_instance_id") else target["id"],
+                            queue_message=f"等待共享热机，排队 {target['queue_depth']} 个任务")
         owner_leases = self._leases_for(owner_id) if leases is None else leases
+        owner_leases = [lease for lease in owner_leases if not lease.get("shared_keepalive")]
         leases_by_id = {row["id"]: row for row in owner_leases if row.get("id")}
         gpu_label = self._job_gpu_label(job)
 
@@ -482,7 +501,7 @@ class Scheduler:
         instance_id = job.get("instance_id")
         if not instance_id or self.instance_service is None:
             return None
-        return self.instance_service.get(job.get("owner_id"), instance_id)
+        return self.instance_service.get("owner" if job.get("shared_instance") else job.get("owner_id"), instance_id)
 
     def _lifecycle(self, job: dict) -> str:
         policy = job.get("execution_policy") or {}
@@ -545,10 +564,17 @@ class Scheduler:
                                     eligible.add(account_id)
                     kwargs["verified_account_ids"] = eligible
             instance = self._instance_call("allocate", self._instance_job(job), **kwargs)
+        except InstanceConflict as exc:
+            if str(exc) == "shared operation pending" or self._capacity_wait_info(job):
+                return job
+            return self._begin_failure(job, "gpu_instance_allocation_failed", self._safe_error(exc))
         except Exception as exc:
             return self._begin_failure(job, "gpu_instance_allocation_failed", self._safe_error(exc))
         if instance is None:
             return job
+        if instance.get("is_shared"):
+            job = self._get("jobs", job["id"], job["owner_id"])
+            return self._merge_instance(job, instance)
         # Retarget a legacy idle lease before merging the instance metadata so
         # the lease handoff and job mirror cannot briefly disagree.
         job = self._reuse_instance_lease(job, instance)
@@ -569,7 +595,7 @@ class Scheduler:
         if not isinstance(lease_id, str) or not lease_id:
             return job
         lease = self._get("leases", lease_id, job.get("owner_id"))
-        if not lease or lease.get("state") != "idle":
+        if not lease or lease.get("shared_keepalive") or lease.get("state") != "idle":
             return job
         deadline = lease.get("deadline_epoch")
         idle_deadline = lease.get("idle_deadline_at")
@@ -609,7 +635,7 @@ class Scheduler:
         patch = {"instance_id": job["instance_id"], "instance_bound": True}
         if job.get("account_id"):
             patch["account_id"] = job["account_id"]
-        lease = self._update("leases", lease["id"], patch, job.get("owner_id"))
+        lease = self._update("leases", lease["id"], patch, lease.get("owner_id"))
         if instance:
             job = self._merge_instance(job, instance)
         return job, lease
@@ -753,9 +779,13 @@ class Scheduler:
         return factory(job)
 
     def _provider(self, job: dict):
+        if job.get("shared_instance") and job.get("lease_id"):
+            job = dict(job, owner_id="owner")
         return self._factory(self.provider_factory, job)
 
     def _executor(self, job: dict):
+        if job.get("shared_instance") and job.get("lease_id"):
+            job = dict(job, owner_id="owner")
         return self._factory(self.executor_factory, job)
 
     def _trusted_plugin_cleanup(self, job: dict, lease: dict | None) -> dict:
@@ -843,6 +873,10 @@ class Scheduler:
             return True
         if not limits["allow_real_gpu"]:
             return False
+        if job.get("shared_instance") and job.get("lease_id"):
+            return self._lease(job) is not None
+        if not account_id and any(shared_candidates(self.store, job, self.clock(), self.config)):
+            return True
         account_id = account_id or _job_account_id(job)
         if account_id:
             account = resolve_account_for_user(self.store, owner, account_id)
@@ -940,7 +974,7 @@ class Scheduler:
                     self._is_v020_job(job) and not _job_account_id(job)
                     and is_registered_user(self.store, job["owner_id"])
                 )
-                if self._provider_name(job) != "mock" and job.get("requested_spec") and not choose_account_first:
+                if self._provider_name(job) != "mock" and job.get("requested_spec") and not choose_account_first and not job.get("shared_instance"):
                     try:
                         self._select_spec(job, provider)
                     except ProviderUnavailable as exc:
@@ -982,6 +1016,8 @@ class Scheduler:
 
         One failed or cancelled prep stops the waiting (the job then runs uncached); it is never retried here.
         """
+        if job.get("shared_instance") or (self._provider_name(job) == "colab" and any(shared_candidates(self.store, job, self.clock(), self.config))):
+            return False
         snapshot = job.get("snapshot") or {}
         sha = snapshot.get("workflow_sha256")
         if (
@@ -1051,6 +1087,13 @@ class Scheduler:
 
     def _lease(self, job: dict) -> dict | None:
         if job.get("lease_id"):
+            if job.get("shared_instance"):
+                lease = self._get("leases", job["lease_id"], "owner")
+                if (lease and lease.get("shared_keepalive") is True and lease.get("owner_job_id") == job["id"]
+                        and lease.get("active_job_owner_id") == job["owner_id"]
+                        and lease.get("instance_id") == job.get("instance_id")):
+                    return lease
+                return None
             lease=self._get("leases", job["lease_id"], job.get("owner_id"))
             return lease if lease and lease.get('owner_job_id')==job['id'] else None
         return next(
@@ -1307,6 +1350,8 @@ class Scheduler:
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
                 return job
+            if job.get("shared_instance") and not self._lease(job):
+                return self._begin_failure(job, "gpu_lease_missing", "共享租约已失效")
             lease = self._ensure_lease(job)
         if job.get("lease_id") != lease["id"]:
             job = self._update("jobs", job["id"], {"lease_id": lease["id"]}, job.get("owner_id"))
@@ -1537,7 +1582,7 @@ class Scheduler:
         signature = job.get("compatibility_signature")
         skipped = "warm_reuse" in timings
         if signature and lease.get("restored_signature") != signature:
-            self._update("leases", lease["id"], {"restored_signature": signature}, job.get("owner_id"))
+            self._update("leases", lease["id"], {"restored_signature": signature}, lease["owner_id"])
         return self._update("jobs", job["id"], {"restore_skipped": skipped}, job.get("owner_id"))
 
     def _model_cache(self, job: dict) -> dict | None:
@@ -1630,6 +1675,8 @@ class Scheduler:
             )
         if result.get('execution_id') not in {None,job.get('execution_id')}:
             return self._begin_failure(job,'gpu_execution_id_mismatch','poll execution identity mismatch')
+        if result.get("deleted"):
+            return self._begin_failure(job, "gpu_runtime_missing", "GPU runtime disappeared")
         runtime_logs = public_runtime_logs(result.get("runtime_logs"))
         if runtime_logs:
             job = self._update("jobs", job["id"], {"runtime_logs": runtime_logs}, job.get("owner_id"))
@@ -2118,6 +2165,8 @@ class Scheduler:
         return patch
 
     def _try_queue_handoff(self, job: dict, lease: dict) -> dict | None:
+        if lease and lease.get("shared_keepalive"):
+            return self._shared_handoff(job, lease)
         if not lease or job.get("cleanup_final_state") != "completed":
             return None
         snapshot = job.get("snapshot") or {}
@@ -2280,6 +2329,8 @@ class Scheduler:
             return self._get("jobs", job["id"], job.get("owner_id")) or job
         job = live
         lease = self._lease(job)
+        if job.get("shared_instance") and job.get("instance_id"):
+            return self._cleanup_shared(job, lease)
         job = self._trusted_plugin_cleanup(job, lease)
         live = self._cleanup_still_current(job, attempt_id)
         if live is None:
@@ -2469,6 +2520,19 @@ class Scheduler:
 
     def _advance(self, job: dict) -> dict:
         state = job.get("state")
+        if state in {"queued", "validating", "waiting_for_capacity"} and not job.get("lease_id") and not job.get("cancel_requested"):
+            locked = job.get("requested_instance_id")
+            target = locked or job.get("preferred_instance_id")
+            if target:
+                inst = self._get("instances", target, "owner")
+                if inst and inst.get("is_shared"):
+                    allowed = evaluate_shared_access(self.store, job["owner_id"], inst).can_use
+                    if not allowed or inst["state"] not in {"ready", "busy", "warming", "retained_idle"}:
+                        if locked:
+                            code = "SHARED_INSTANCE_DRAINING" if allowed else "SHARED_INSTANCE_ACCESS_REVOKED"
+                            return self._begin_failure(job, code, "指定共享实例已不可用")
+                        job = self._update("jobs", job["id"], dict(preferred_instance_id=None, shared_instance=False,
+                                           drive_account_id=None, shared_instance_owner_id=None), job["owner_id"])
         if state in {"waiting_for_capacity", "allocating"} and not self._compute_allowed(job):
             return self._begin_failure(job, "gpu_account_unavailable", "当前用户的真实算力权限或账号分配已变更")
         if state in TERMINAL_STATES:
@@ -2522,7 +2586,7 @@ class Scheduler:
                 job = self._update("jobs", job["id"], {"awaiting_prep": False}, job.get("owner_id"))
             wait_info = self._capacity_wait_info(job)
             if wait_info is not None:
-                if any(job.get(k) != wait_info.get(k) for k in ("queue_state", "queue_gpu", "queue_message")):
+                if any(job.get(k) != wait_info.get(k) for k in ("queue_state", "queue_gpu", "queue_message", "preferred_instance_id")):
                     job = self._update("jobs", job["id"], wait_info, job.get("owner_id"))
                     self._event(job, "waiting_for_capacity", wait_info["queue_message"])
                 return job
@@ -2569,7 +2633,7 @@ class Scheduler:
         now = self.clock()
         jobs = self.store.list(
             "jobs", states=ACTIVE_STATES, include_snapshot=False,
-            snapshot_fields=("prep", "system_smoke", "manifest.compute_spec"),
+            snapshot_fields=("prep", "system_smoke", "manifest.compute_spec", "resource_profile"),
         )
         owners = {x.get("owner_id") for x in jobs if x.get("state") == "waiting_for_capacity" and x.get("owner_id")}
         list_fn = getattr(self.instance_service, "list", None) if self.instance_service is not None else None
@@ -2653,6 +2717,7 @@ class Scheduler:
     def tick(self) -> dict:
         if not self.config.enabled:
             return {"acquired": True, "advanced": False, "reason": "disabled"}
+        self._tick_shared_instances()
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
                 return {"acquired": False, "advanced": False, "reason": "busy"}
@@ -2924,6 +2989,8 @@ class Scheduler:
         if service_instances is None:
             service_instances = self._service_instances()
         for instance in service_instances:
+            if instance.get("is_shared"):
+                continue
             idle = instance.get("state") == "retained_idle" and not instance.get("current_job_id")
             if not idle and instance.get("state") not in {"releasing", "cleanup_pending"}:
                 continue
@@ -2981,6 +3048,7 @@ class Scheduler:
 
     def watchdog(self) -> dict:
         """Independent process entrypoint for timeout, orphan, and cleanup compensation."""
+        self._tick_shared_instances(boot=False)
         claimed_jobs: list[tuple[dict, str]] = []
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
@@ -3017,7 +3085,7 @@ class Scheduler:
             leases = [
                 x
                 for x in all_leases
-                if x.get("state") != "deleted"
+                if x.get("state") != "deleted" and not x.get("shared_keepalive")
                 and (
                     x.get("owner_job_id") not in job_by_id
                     or (
@@ -3071,9 +3139,10 @@ class Scheduler:
         if self.instance_service is None:
             return {"checked": 0, "kept_alive": 0, "reclaimed": 0}
         now = self.clock()
-        checked = kept_alive = reclaimed = 0
+        shared = self._tick_shared_instances(boot=False, interval=interval_seconds)
+        checked, kept_alive, reclaimed = shared["checked"], shared["kept_alive"], shared["reclaimed"]
         for instance in self._service_instances():
-            if instance.get("state") != "retained_idle" or instance.get("provider") != "colab":
+            if instance.get("is_shared") or instance.get("state") != "retained_idle" or instance.get("provider") != "colab":
                 continue
             if instance.get("manual_stop_requested") or instance.get("runtime_deleted"):
                 continue
@@ -3187,7 +3256,7 @@ class Scheduler:
         stopping = 0
         if self.instance_service is not None:
             for instance in self.instance_service.list(owner_id):
-                if instance.get("state") in {"ready", "retained_idle"} and not instance.get("current_job_id"):
+                if not instance.get("is_shared") and instance.get("state") in {"ready", "retained_idle"} and not instance.get("current_job_id"):
                     instance_id = self._instance_id(instance)
                     self.instance_service.stop(owner_id, instance_id, f"stop-compute:{instance.get('version', 0)}")
                     stopping += 1

@@ -471,6 +471,16 @@ class Repository:
                     return results
             return [self._row(row) for row in session.scalars(stmt)]
 
+    @staticmethod
+    def _job_resource(row, owner_id, job_id):
+        data = row.data or {}
+        if data.get("shared_keepalive") or data.get("is_shared"):
+            return (row.owner_id == "owner" and data.get("active_job_owner_id") == owner_id
+                    and data.get("current_job_id") == job_id
+                    and (not isinstance(row, GpuLeaseRow) or
+                         (data.get("shared_keepalive") is True and data.get("owner_job_id") == job_id)))
+        return row.owner_id == owner_id
+
     def record_gpu_diagnostics(self, job, diagnostics):
         """Save worker-measured devices on the running job, its lease and instance."""
         from .diagnostics import gpu_diagnostics
@@ -487,7 +497,7 @@ class Repository:
             rows = [row]
             for model, key in ((GpuLeaseRow, "lease_id"), (GpuInstanceRow, "instance_id")):
                 related = session.get(model, job.get(key)) if job.get(key) else None
-                if related is not None and related.owner_id == owner_id and related.state != "deleted":
+                if related is not None and self._job_resource(related, owner_id, job["id"]) and related.state != "deleted":
                     rows.append(related)
             for item in rows:
                 item.data = {**(item.data or {}), **copy.deepcopy(patch)}
@@ -709,6 +719,8 @@ class Repository:
             lease=session.get(GpuLeaseRow,lease_id)
             if not job or not lease or job.owner_id!=owner_id or lease.owner_id!=owner_id:
                 return False
+            if lease.data.get("shared_keepalive"):
+                return False
             if (lease.state!='idle' or job.state!='waiting_for_capacity' or job.data.get('cancel_requested')
                     or not job.data.get('compatibility_signature')
                     or job.data['compatibility_signature']!=lease.data.get('compatibility_signature')
@@ -792,6 +804,30 @@ class Repository:
                     ok, value = association(instance, key)
                     valid = valid and ok
                     associations[f"instance_{key}"] = value
+            if lease and lease.data.get("shared_keepalive"):
+                from .instances import InstanceService
+
+                if (not valid or not instance or not instance.data.get("is_shared") or instance.state != "busy"
+                        or not job or job.owner_id != owner_id or job.state != "cleaning_up"
+                        or not self._job_resource(lease, owner_id, job_id)
+                        or not self._job_resource(instance, owner_id, job_id)
+                        or lease.id != instance.data.get("lease_id") or lease.state != "active"
+                        or not job.data.get("purged_execution_id")
+                        or job.data["purged_execution_id"] != job.data.get("execution_id")
+                        or not following or following.state not in {"queued", "validating", "waiting_for_capacity"}
+                        or following.data.get("cancel_requested") or following.data.get("lease_id")
+                        or following.data.get("instance_id") or following.data.get("execution_id")
+                        or float(following.data.get("claim_until") or 0) > now
+                        or float(following.data.get("alloc_retry_at") or 0) > now or not budget_config):
+                    return False
+                service = InstanceService(self, clock=lambda: now, config=budget_config)
+                service._complete_shared(session, instance, self._row(job), clean=True)
+                candidate = self._row(following)
+                candidate.update(validate_patch or {})
+                service._claim_shared(session, instance, candidate)
+                service._set(following, dict(following.data, state="allocating", validated_epoch=now),
+                             state="allocating", session=session)
+                return True
             if not valid or not all(row is not None and row.owner_id==owner_id for row in (job,following,lease)):
                 raise ValueError('lease handoff association conflict')
             if instance_id and (instance is None or instance.owner_id != owner_id):
@@ -1069,7 +1105,7 @@ class Repository:
                         or lease_account_json != instance_account_json):
                     return None
                 current_job = instance_data.get('current_job_id') or instance.current_job_id
-                if current_job or instance.state in {'allocating', 'ready', 'busy', 'retained_idle', 'deleted', 'unknown'}:
+                if current_job or instance.state in {'allocating', 'warming', 'draining', 'ready', 'busy', 'retained_idle', 'deleted', 'unknown'}:
                     return None
                 if instance_data.get('cleanup_claim_token') not in {None, token} and self._claim_is_live(instance_data, now):
                     return None
@@ -1691,6 +1727,7 @@ class Repository:
         "runtime_deleted", "actual_units", "prep_report", "progress", "awaiting_prep",
         "instance_completion_recorded", "instance_id", "instance_state", "instance_bound", "instance_label",
         "requested_instance_id", "account_alias_snapshot", "selection_reason", "allocation_key",
+        "shared_instance", "preferred_instance_id", "shared_instance_owner_id", "billing_kind", "purged_execution_id",
         "hard_deadline_at", "idle_deadline_at", "retained_until", "retention_mode",
         "attempt_id", "runtime_id", "request_id", "stage", "worker_timings", "output_bytes",
         "started_at", "finished_at", "poll_retry_count", "poll_retry_at", "gpu_reported", "gpu_diagnostics",
@@ -1760,7 +1797,9 @@ class Repository:
     def _has_retry_lease(session, job_id, owner_id):
         return session.scalar(
             select(GpuLeaseRow.id).where(
-                GpuLeaseRow.owner_id == owner_id,
+                ((GpuLeaseRow.owner_id == owner_id) & ~GpuLeaseRow.data["shared_keepalive"].as_boolean().is_(True))
+                | ((GpuLeaseRow.owner_id == "owner") & GpuLeaseRow.data["shared_keepalive"].as_boolean().is_(True)
+                   & (GpuLeaseRow.data["active_job_owner_id"].as_string() == owner_id)),
                 GpuLeaseRow.data["owner_job_id"].as_string() == job_id,
                 GpuLeaseRow.state.is_distinct_from("deleted"),
             ).limit(1)
@@ -1830,7 +1869,8 @@ class Repository:
                     data["drive_account_id"] = policy_update["drive_account_id"]
                 if policy_update.get("max_runtime_minutes") is not None:
                     data["max_runtime_minutes"] = int(policy_update["max_runtime_minutes"])
-                for field in ("estimated_units", "unit_rate", "budget_units"):
+                for field in ("estimated_units", "unit_rate", "budget_units", "preferred_instance_id",
+                              "shared_instance", "shared_instance_owner_id", "billing_kind"):
                     if field in policy_update:
                         data[field] = policy_update[field]
             else:
@@ -2069,7 +2109,7 @@ class Repository:
         with self.store.db_lock(), self.store.Session.begin() as session:
             job=session.scalar(select(GpuJobRow).where(GpuJobRow.id==job_id,GpuJobRow.owner_id==owner_id).with_for_update())
             lease=session.get(GpuLeaseRow,lease_id)
-            if not job or not lease or lease.owner_id!=owner_id:
+            if not job or not lease or not self._job_resource(lease, owner_id, job_id):
                 raise KeyError(job_id)
             if job.state!='loading':
                 raise ValueError('job is not ready to start')

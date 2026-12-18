@@ -48,6 +48,8 @@ _ACTIVE_INSTANCE_STATES = frozenset(
         "ready",
         "busy",
         "retained_idle",
+        "warming",
+        "draining",
         "releasing",
         "unknown",
         "cleanup_pending",

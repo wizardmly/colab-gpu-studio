@@ -50,7 +50,7 @@ class AccountService:
     )
     MUTABLE_FIELDS = frozenset({"alias", "enabled", "allow_allocation", "drive_account_id", "projects", "workflows", "budget", "strategy"})
     ACTIVE_INSTANCE_STATES = frozenset(
-        {"requested", "allocating", "ready", "busy", "retained_idle", "releasing", "unknown", "cleanup_pending", "quarantined"}
+        {"requested", "allocating", "warming", "draining", "ready", "busy", "retained_idle", "releasing", "unknown", "cleanup_pending", "quarantined"}
     )
 
     def __init__(self, repo, owner_id: str):

@@ -35,6 +35,9 @@ class GpuConfig:
     enabled: bool = True
     real_enabled: bool = False
     max_runtime_minutes: int = 30
+    max_shared_instances: int = 2
+    shared_max_queue_depth: int = 8
+    shared_min_ccu_balance: float = 0.5
     daily_units: float = 10.0
     monthly_units: float = 100.0
     unit_rate: float | None = None
@@ -88,6 +91,9 @@ class GpuConfig:
             enabled=cls._bool("GPU_ENABLED", True),
             real_enabled=False if os.getenv("STUDIO_OFFLINE_TEST") == "1" else cls._bool("GPU_REAL_ENABLED", False),
             max_runtime_minutes=max_runtime,
+            max_shared_instances=max(0, int(cls._number("GPU_MAX_SHARED_INSTANCES", 2))),
+            shared_max_queue_depth=max(0, int(cls._number("GPU_SHARED_MAX_QUEUE_DEPTH", 8))),
+            shared_min_ccu_balance=max(0, cls._number("GPU_SHARED_MIN_CCU_BALANCE", 0.5)),
             daily_units=cls._number("GPU_DAILY_UNITS", 10),
             monthly_units=cls._number("GPU_MONTHLY_UNITS", 100),
             unit_rate=None if not rate_text else float(rate_text),
@@ -278,6 +284,30 @@ class MockGPUExecutor:
         self.max_concurrent = 0
         self._active = 0
 
+    _warmups = {}
+
+    def start_warmup(self, handle, payload, execution_id):
+        items = [dict(workflow_key=t["workflow_key"], state="ready" if t["state"] == "pending" else t["state"])
+                 for t in payload["targets"]]
+        self._warmups[execution_id] = dict(state="completed", warmup=dict(items=items, progress=1,
+            warmed_workflows=[i["workflow_key"] for i in items if i["state"] == "ready"]))
+        return {"execution_id": execution_id}
+
+    def poll_warmup(self, handle, execution_id):
+        return self._warmups.get(execution_id, {"state": "failed"})
+
+    def cancel_and_purge(self, handle, execution_id):
+        from .mock_sessions import MockWorkerSessions
+
+        self._warmups.pop(execution_id, None)
+        state = self._executions.get(execution_id)
+        if state:
+            if state["runtime"] != handle["runtime_name"]:
+                return False
+            MockWorkerSessions.finish(state["runtime"], state["owner_id"], execution_id)
+            self._executions.pop(execution_id, None)
+        return True
+
     def start(self, handle: dict, job: dict, execution_id: str) -> dict:
         self.start_calls += 1
         if execution_id in self._executions:
@@ -291,7 +321,8 @@ class MockGPUExecutor:
             raise ComputeError("mock executor start failure")
         from .mock_sessions import MockWorkerSessions
         session = MockWorkerSessions.start(handle.get('runtime_name'), job.get('owner_id'),
-                                           job.get('compatibility_signature'), execution_id)
+                                           job.get('compatibility_signature'), execution_id,
+                                           shared=bool(handle.get("shared_keepalive") and handle.get("owner_id") == "owner" and job.get("shared_instance")))
         self._executions[execution_id] = {
             "signature": job.get('compatibility_signature'),
             "worker_session_id": session['id'],

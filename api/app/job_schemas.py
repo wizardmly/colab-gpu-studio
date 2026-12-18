@@ -51,7 +51,7 @@ class Policy(BaseModel):
     max_runtime_minutes: int = Field(default=60, ge=1, le=1440)
     idle_grace_minutes: int = Field(default=0, ge=0, le=30)
 
-    allocation: Literal["auto", "existing"] = "auto"
+    allocation: Literal["auto", "existing", "reuse_instance", "new_instance"] = "auto"
     account_id: str | None = None
     instance_id: str | None = None
     lifecycle: Literal["save", "batch", "smart", "retain"] | None = None
@@ -101,6 +101,13 @@ class Policy(BaseModel):
 
     @model_validator(mode="after")
     def _validate_compatibility(self) -> "Policy":
+        if self.allocation == "reuse_instance":
+            self.allocation = "existing"
+        if self.allocation == "new_instance":
+            if self.instance_id:
+                raise ValueError("新开机器不能指定实例")
+            self.queue_mode = "new_instance"
+            self.allocation = "auto"
         if self.allocation == "existing" and self.instance_id is None:
             raise ValueError("allocation=existing必须提供instance_id")
         # Supplying an instance is an unambiguous request to reuse it.  This is

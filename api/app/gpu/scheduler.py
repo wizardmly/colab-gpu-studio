@@ -29,7 +29,7 @@ from .compute import (
 from .google import GoogleError
 from .inline_outputs import MAX_INLINE_OUTPUT_BYTES, inline_content
 from .instances import InstanceConflict, InstanceServiceError
-from .mcp import MCPError, MCPGPUExecutor, MCPRateLimited, MCPTransient
+from .mcp import MCPError, MCPGPUExecutor, MCPRateLimited, MCPTransient, MCPTruncated
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
 from .rates import rolling_usage_units
@@ -1584,6 +1584,8 @@ class Scheduler(SharedScheduler):
                 )
         except MCPRateLimited as exc:
             return self._defer_rate_limited_job(job, exc)
+        except MCPTruncated as exc:
+            return self._begin_failure(job, "gpu_transfer_truncated", "start: " + self._safe_error(exc))
         except Exception as exc:
             return self._begin_failure(job, "gpu_start_failed", self._safe_error(exc))
         if isinstance(result, dict) and result.get("execution_id") not in {None, execution_id}:
@@ -1678,6 +1680,8 @@ class Scheduler(SharedScheduler):
                 result = executor.poll(self._lease_handle(lease), executor_job)
         except MCPRateLimited as exc:
             return self._defer_rate_limited_job(job, exc)
+        except MCPTruncated as exc:
+            return self._begin_failure(job, "gpu_transfer_truncated", "poll: " + self._safe_error(exc))
         except Exception as exc:
             retries = int(job.get('poll_retry_count') or 0) + 1
             if isinstance(exc, MCPTransient) and retries <= 5:
@@ -2131,7 +2135,9 @@ class Scheduler(SharedScheduler):
         live = self._get("jobs", job["id"], job.get("owner_id"))
         if not live or live.get("state") not in self._CLEANUP_STATES:
             return None
-        if live.get("attempt_id") != attempt_id:
+        if live.get("attempt_id") != attempt_id or any(
+            job.get(k) != live.get(k) for k in ("claim_token", "execution_id", "lease_id")
+        ):
             return None
         return live
 
@@ -2343,6 +2349,21 @@ class Scheduler(SharedScheduler):
             self._event(next_job, "waiting_for_capacity", "前序任务已完成，直接接力运行")
         return self._get("jobs", job["id"], owner_id)
 
+    def _owns_cleanup_lease(self, job, lease):
+        live = self._cleanup_still_current(job, job.get("attempt_id"))
+        current = self._lease(live) if live else None
+        if (not current or current.get("shared_keepalive") or current.get("state") == "deleted"
+                or current.get("current_job_id") not in (None, job["id"])
+                or any(current.get(k) != lease.get(k) for k in (
+                    "id", "instance_id", "account_id", "request_id", "runtime_id", "owner_job_id",
+                ))):
+            return False
+        inst = self._service_instance_for_job(live)
+        return not inst or (
+            not inst.get("is_shared") and inst.get("current_job_id") in (None, job["id"])
+            and inst.get("lease_id") in (None, lease["id"])
+        )
+
     def _cleanup(self, job: dict) -> dict:
         attempt_id = job.get("attempt_id")
         live = self._cleanup_still_current(job, attempt_id)
@@ -2457,6 +2478,8 @@ class Scheduler(SharedScheduler):
         next_epoch = float(lease.get("cleanup_next_epoch") or 0)
         if self.clock() < next_epoch:
             return job
+        if not self._owns_cleanup_lease(job, lease):
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
         handle = self._lease_handle(lease) or self._intent_handle(job, lease)
         if handle is None:
             live = self._cleanup_still_current(job, attempt_id)
@@ -2478,6 +2501,8 @@ class Scheduler(SharedScheduler):
                 status = provider.inspect(handle)
                 confirmed = bool(status.get("deleted"))
                 if not confirmed:
+                    if not self._owns_cleanup_lease(job, lease):
+                        return self._get("jobs", job["id"], job.get("owner_id")) or job
                     response = provider.delete(handle)
                     # A truthy response is not enough: providers may return an
                     # accepted/pending response before the remote runtime is gone.
@@ -2487,6 +2512,8 @@ class Scheduler(SharedScheduler):
                 error = None
         except Exception as exc:
             confirmed, error = False, self._safe_error(exc)
+        if not self._owns_cleanup_lease(job, lease):
+            return self._get("jobs", job["id"], job.get("owner_id")) or job
         attempts = int(lease.get("delete_attempts") or 0) + 1
         if confirmed:
             try:
@@ -2656,6 +2683,25 @@ class Scheduler(SharedScheduler):
             return self._cleanup(job)
         return self._begin_failure(job, "gpu_invalid_state", f"unknown GPU state: {state}")
 
+    def _claim_live(self, job, now):
+        if not job.get("claim_token"):
+            return False
+        if float(job.get("claim_until") or 0) > now:
+            return True
+        # Long transfers can outlast a claim. This nonblocking, database-scoped
+        # lock survives the TTL and is released by the OS on process death.
+        with self.db_store.upload_lock("gpu-phase:" + job["id"]) as free:
+            return not free
+
+    def _advance_claimed(self, job, token):
+        with self.db_store.upload_lock("gpu-phase:" + job["id"]) as acquired:
+            if not acquired:
+                return job
+            live = self._get("jobs", job["id"], job["owner_id"])
+            if not live or live.get("claim_token") != token:
+                return job
+            return self._advance(live)
+
     def _claim_next_job(self) -> tuple[dict | None, str | None]:
         now = self.clock()
         jobs = self.store.list(
@@ -2700,11 +2746,15 @@ class Scheduler(SharedScheduler):
             return (bucket, self._job_sort_stamp(x), int(x.get("queue_order") or 0))
 
         jobs.sort(key=_priority)
+        # One capacity decision at a time: a second lane must see the first
+        # reservation before deciding whether another VM may be provisioned.
+        reserving = any(j["state"] == "waiting_for_capacity" and self._claim_live(j, now) for j in jobs)
         for job in jobs:
             if job.get("state") not in ACTIVE_STATES:
                 continue
-            until = float(job.get("claim_until") or 0)
-            if job.get("claim_token") and until > now:
+            if reserving and job["state"] == "waiting_for_capacity":
+                continue
+            if self._claim_live(job, now):
                 continue
             if (
                 job.get("state") == "cleanup_pending"
@@ -2737,14 +2787,20 @@ class Scheduler(SharedScheduler):
     def _release_claim(self, job_id: str, token: str | None, owner_id: str | None = None) -> None:
         if not token:
             return
-        current = self._get("jobs", job_id, owner_id)
-        if current and current.get("claim_token") == token:
-            self._update("jobs", job_id, {"claim_token": None, "claim_until": None}, owner_id)
+        # Recheck the token on every CAS retry, including a late watchdog release.
+        self.store.update("jobs", job_id, {"claim_token": None, "claim_until": None},
+                          owner_id, expected_claim=token)
 
     def tick(self) -> dict:
         if not self.config.enabled:
             return {"acquired": True, "advanced": False, "reason": "disabled"}
         self._tick_shared_instances()
+        return self.tick_jobs()
+
+    def tick_jobs(self) -> dict:
+        """Advance one job without duplicating the worker's maintenance work."""
+        if not self.config.enabled:
+            return {"acquired": True, "advanced": False, "reason": "disabled"}
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
                 return {"acquired": False, "advanced": False, "reason": "busy"}
@@ -2753,7 +2809,7 @@ class Scheduler(SharedScheduler):
             return {"acquired": True, "advanced": False}
         before = job.get("state")
         try:
-            after = self._advance(job)
+            after = self._advance_claimed(job, claim)
         finally:
             self._release_claim(job["id"], claim, job.get("owner_id"))
         return {
@@ -3087,7 +3143,7 @@ class Scheduler(SharedScheduler):
                 for x in all_jobs
                 if x.get("state") in ACTIVE_STATES
                 and (x.get("state") in {"cleanup_pending", "cleaning_up"} or self._expired(x))
-                and not (x.get("claim_token") and float(x.get("claim_until") or 0) > now)
+                and not self._claim_live(x, now)
             ]
             # Claim selected jobs before releasing dispatch_lock so worker.tick()
             # cannot concurrently run _cleanup() on the exact same job.
@@ -3126,7 +3182,7 @@ class Scheduler(SharedScheduler):
             for job, claim in claimed_jobs:
                 try:
                     before = job.get("state")
-                    self._advance(job)
+                    self._advance_claimed(job, claim)
                     current = self._get("jobs", job["id"], job.get("owner_id"))
                     if current and current.get("state") != before:
                         recovered += 1

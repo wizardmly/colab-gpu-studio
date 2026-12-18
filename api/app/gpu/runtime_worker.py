@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -678,7 +679,7 @@ ENV_POOL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
 MODEL_CACHE_MAX_BYTES = 70 * 1024 * 1024 * 1024
 MODEL_CACHE_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
 _ENV_POOL_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
-_WARM_LEFTOVERS = ("input", "output", "temp", "models/loras/user")
+_WARM_LEFTOVERS = ("input", "output", "temp", "user", "models/loras/user")
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
@@ -989,8 +990,7 @@ def _warm_take(
         shutil.rmtree(root / "ComfyUI", ignore_errors=True)
         tree.rename(root / "ComfyUI")
         # Per-job leftovers: reference images, previous outputs and the owner's own LoRAs.
-        for leftover in _WARM_LEFTOVERS:
-            shutil.rmtree(root / "ComfyUI" / leftover, ignore_errors=True)
+        _wipe_tenant_dirs(root)
         if slot.parent.name == ".warm-pool":
             shutil.rmtree(slot, ignore_errors=True)
         if meta_out is not None and isinstance(slot_env_key, str) and slot_env_key:
@@ -1009,8 +1009,7 @@ def _warm_put(root: Path, fingerprint: str, *, env_key: str | None = None) -> No
     tree = root / "ComfyUI"
     if not tree.is_dir():
         return
-    for leftover in _WARM_LEFTOVERS:
-        shutil.rmtree(tree / leftover, ignore_errors=True)
+    _wipe_tenant_dirs(root)
     warm = root.parent / ".warm"
     warm_pool = root.parent / ".warm-pool"
     try:
@@ -2428,6 +2427,11 @@ def _stop_prestarted(prestarted: dict[str, Any] | None) -> None:
             pass
 
 
+# The deployed worker is one process per execution. Its prestart and foreground
+# fallback must agree on the port, including on a reused VM.
+_COMFY_PORT = "8188"
+
+
 def _restore_comfy(
     root: Path, payload: dict, manifest: dict, commit: str, nodes: list[dict], timeout: float, stages: _Stages,
     *, prestart: bool = True,
@@ -2459,7 +2463,7 @@ def _restore_comfy(
                 log_handle = (root / "comfy.log").open("ab", buffering=0)
                 try:
                     proc = subprocess.Popen(
-                        [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188", *extra_flags],
+                        [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", _COMFY_PORT, *extra_flags],
                         cwd=comfy,
                         stdout=log_handle,
                         stderr=subprocess.STDOUT,
@@ -2501,10 +2505,12 @@ def _restore_comfy(
 
 def _wipe_tenant_dirs(root: Path):
     for name in _WARM_LEFTOVERS:
-        _remove(root / "ComfyUI" / name)
-    if root.parent == Path("/content/ai-studio"):
-        for path in Path("/tmp").glob("ai-studio-*"):
-            _remove(path)
+        path = root / "ComfyUI" / name
+        if path.parent.resolve() != path.parent.absolute():
+            raise WorkerError("unsafe ComfyUI tenant path")
+        _remove(path)
+        if os.path.lexists(path):
+            raise WorkerError("ComfyUI tenant cleanup incomplete")
 
 
 def _run_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stages: _Stages) -> list[dict]:
@@ -2521,7 +2527,7 @@ def _prestart_comfy(root, diagnostics):
         return
     with (root / "prestart.log").open("ab") as log:
         proc = subprocess.Popen(
-            [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188",
+            [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", _COMFY_PORT,
              *_detect_comfy_flags(comfy, diagnostics)], cwd=comfy, stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -2529,7 +2535,7 @@ def _prestart_comfy(root, diagnostics):
                 if proc.poll() is not None:
                     return
                 try:
-                    _http_json("http://127.0.0.1:8188/system_stats", timeout=2)
+                    _http_json(f"http://127.0.0.1:{_COMFY_PORT}/system_stats", timeout=2)
                     return
                 except WorkerError:
                     time.sleep(1)
@@ -2676,7 +2682,7 @@ def _execute_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stage
 
         def _spawn_comfy(flags: list[str], log_handle) -> subprocess.Popen:
             return subprocess.Popen(
-                [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", "8188", *flags],
+                [sys.executable, "-u", "main.py", "--listen", "127.0.0.1", "--port", _COMFY_PORT, *flags],
                 cwd=comfy,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
@@ -2700,7 +2706,7 @@ def _execute_comfy(root: Path, payload: dict, manifest: dict, graph: dict, stage
             if process is None:
                 process = _spawn_comfy(extra_flags, log)
             deadline = time.time() + min(float(payload.get("max_runtime_minutes", 10)) * 60, 600 * 60)
-            api = "http://127.0.0.1:8188"
+            api = f"http://127.0.0.1:{_COMFY_PORT}"
             while time.time() < deadline:
                 try:
                     _http_json(api + "/system_stats", timeout=5)
@@ -2945,7 +2951,21 @@ def main(argv: list[str] | None = None) -> int:
         _atomic_json(payload_path, {"execution_id": payload.get("execution_id")})
         payload_path.chmod(0o600)
         artifacts = _MCPManifestStore(root) if payload.get('output_transport') == 'mcp-chunks-v1' else None
-        run_job(payload, root, artifact_store=artifacts)
+        if os.environ.get("AI_STUDIO_EXECUTION"):
+            import fcntl
+
+            if root.name != os.environ["AI_STUDIO_EXECUTION"] or root.name != payload["execution_id"]:
+                raise WorkerError("execution directory mismatch")
+            # Mutable Python site packages and parked trees are VM-wide.
+            with (root.parent / ".runtime.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                global _COMFY_PORT
+                with socket.socket() as port:
+                    port.bind(("127.0.0.1", 0))
+                    _COMFY_PORT = str(port.getsockname()[1])
+                run_job(payload, root, artifact_store=artifacts)
+        else:
+            run_job(payload, root, artifact_store=artifacts)
         return 0
     except Exception as exc:  # noqa: BLE001 - CLI boundary is fail-closed
         try:

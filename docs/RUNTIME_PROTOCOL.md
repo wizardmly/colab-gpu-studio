@@ -53,12 +53,21 @@ responses. It never logs the bearer token or upstream response body.
 
 ## Recovery poll
 
-`poll` creates a fresh MCP session and uses a fresh UUID4 **probe** execution
-ID. The probe code is read-only: it reads `status.json`, `meta.json`, and
-worker output files under the fixed execution directory. It does not write a
-marker, launch a process, or regenerate a job. Output transfer is base64 and
-bounded to 100 MiB total. Missing status is reported as running/unknown; it is
-never treated as permission to restart.
+Each read uses a fresh UUID4 probe ID within the job's session. The tunnel
+adapter runs the same probes over Jupyter. Missing status means running or
+unknown. A read never starts inference.
+
+On an explicit `outputTruncated` response the executor retries status once
+without logs. If that response is also truncated it retrieves the canonical
+JSON in windows and verifies its execution ID, total length and SHA-256.
+Each artifact starts at the durable local offset. Windows start at most
+1 MiB and halve on truncation down to 1 KiB at the same offset. Smaller
+windows persist for the rest of the transfer. Only exact length, valid
+base64 and matching identities may advance an offset. The final file hash
+must match the manifest. Legacy inline outputs retain a 16 MiB decoded
+limit. Exhausted truncation fails as `gpu_transfer_truncated` without
+automatically requeuing inference. Backend diagnostics include stage,
+offset and requested size without the response body.
 
 Worker states are mapped as follows:
 
@@ -68,6 +77,35 @@ Worker states are mapped as follows:
 
 The scheduler must persist outputs to backend storage and verify them before
 allowing runtime cleanup and the terminal `completed` state.
+
+## Independent runtimes and shared cleanup
+
+The persistent worker defaults to `GPU_WORKER_CONCURRENCY=2` (range 1–4).
+Set it in the worker environment and restart the worker to change it. One
+lane handles maintenance as well as jobs. The other lanes advance jobs only.
+`--once` and the watchdog stay single-threaded. A database-scoped per-job
+lock fences long operations past the claim TTL. Capacity decisions remain
+serialized. Existing account, quota, lock and billing rules still apply.
+
+For predictable parallel operation, select two compatible idle instances
+and submit **two separate requests**, each locked to a different instance.
+A batch shares one allocation policy. Unlocked children can use different
+eligible idle instances. Children locked to the same instance queue there.
+The explicit new-instance option can incur charges. Worker concurrency
+alone never selects that option.
+
+Each VM has one active job, including G4. Warm trees and Python site packages
+are mutable VM-wide resources. The remote worker holds an exclusive runtime
+lock, uses execution-local scratch, logs, input and output, and scrubs tenant
+data before parking a tree. Shared cleanup checks the job, execution, instance
+and lease binding before remote control. It retires the execution ID, signals
+only tagged processes via Linux pidfds and removes only that execution tree.
+Transient or unconfirmed cleanup has at most three scheduler attempts.
+Confirmed cleanup permits handoff or idle retention under the existing
+policy. Unconfirmed cleanup quarantines the VM for fenced release.
+
+Run `python -m pytest -q tests/gpu/test_transfer_isolation.py` to exercise
+the fake transport, generated probes, two workers and tenant ledgers offline.
 
 ## Trusted worker behavior
 
@@ -83,7 +121,7 @@ The worker accepts only the immutable `job.snapshot`:
   revision, 64-hex SHA-256, and a target confined below `ComfyUI/models`;
 - downloads are hash-verified before and after placement;
 - the bound graph is checked against the manifest node allowlist;
-- Comfy is started only on `127.0.0.1:8188`, queued through `/prompt`, and
+- The deployed worker starts Comfy on a fresh loopback port, queued through `/prompt`, and
   polled through `/history`; output bytes are bounded and copied to the
   execution directory;
 - missing reviewed model weights, unsafe paths, failed hash checks, startup
@@ -125,7 +163,7 @@ next poll observes that durable state.
 
 Lease 可承载多个串行 Execution；Mock 批次复用与120秒智能空闲由本地测试覆盖。真实 Comfy 热模型仍未验收，不代表已支持真实批次运行。
 
-状态探针优先读取 meta.json 的 artifacts 数组，只传 metadata，不读取媒体字节。无 artifacts 的旧记录保留100MiB Base64兼容路径。清单需包含 execution_id、artifact_id、filename、mime、size_bytes、sha256、storage.provider/object_key。MCP 最多100项、1MiB metadata；禁止将令牌或签名URL写入长期清单。
+状态探针优先读取 meta.json 的 artifacts 数组，只传 metadata，不读取媒体字节。无 artifacts 的旧记录保留解码后最多 16 MiB 的 Base64 兼容路径。清单需包含 execution_id、artifact_id、filename、mime、size_bytes、sha256、storage.provider/object_key。MCP 最多100项、1MiB metadata；禁止将令牌或签名URL写入长期清单。
 
 本地 Mock Worker 使用 LocalArtifactStore.begin/append/offset/verify；默认块上限8MiB、对象上限2GiB，上传偏移来自磁盘，跨进程文件锁协调追加/校验。owner、execution与文件名绑定opaque key，防路径穿越和符号链接。verify_manifest忽略调用者的成功声明，重新读取并校验实际文件；调度器只有校验通过才进入上传，commit_output检查媒体头/图片类型并以确定性artifact ID提交一次私有图库资产。下载仍经既有鉴权路径。
 

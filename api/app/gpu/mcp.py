@@ -37,10 +37,18 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 _NETWORK_ATTEMPTS = 3
+_CHUNK = 1024**2
+_MIN_CHUNK = 1024
+# Legacy inline outputs are base64, plus a bounded allowance for metadata.
+_MAX_PROBE = 4 * ((MAX_INLINE_OUTPUT_BYTES + 2) // 3) + 2 * _CHUNK
 
 
 class MCPError(RuntimeError):
     """Safe Colab MCP adapter failure; upstream bodies are never exposed."""
+
+
+class MCPTruncated(MCPError):
+    """Only explicit truncation permits shrinking a read. Never replay inference."""
 
 
 class MCPTransient(MCPError):
@@ -126,6 +134,8 @@ import sys as _sys
 _execution_id = {execution_literal}
 _root = _Path("/content/ai-studio")
 _dir = _root / _execution_id
+if _dir.resolve() != _dir.absolute() or (_root / (".retired-" + _execution_id)).exists():
+    raise ValueError("unsafe or retired execution")
 _dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 _lock = _dir / ".worker.lock"
 _marker = _dir / "marker.json"
@@ -149,10 +159,12 @@ else:
         _payload.touch(mode=0o600, exist_ok=False)
         _payload.write_bytes(_base64.b64decode({payload_b64!r}))
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "reserved"}}, sort_keys=True), encoding="utf-8")
+        _tmp = _dir / "tmp"
+        _tmp.mkdir(mode=0o700)
         _log_handle = _log.open("ab")
         _proc = _subprocess.Popen([_sys.executable, "-u", str(_worker), str(_payload)], cwd=str(_dir),
                                   stdin=_subprocess.DEVNULL, stdout=_log_handle, stderr=_subprocess.STDOUT,
-                                  env=dict(_os.environ, AI_STUDIO_EXECUTION=_execution_id),
+                                  env=dict(_os.environ, AI_STUDIO_EXECUTION=_execution_id, TMPDIR=str(_tmp)),
                                   shell=False, start_new_session=True)
         _log_handle.close()
         _marker.write_text(_json.dumps({{"execution_id": _execution_id, "state": "launched", "pid": _proc.pid}}, sort_keys=True), encoding="utf-8")
@@ -161,86 +173,78 @@ print(_json.dumps(_result, separators=(",", ":")))
 """
 
 
-def build_cancel_code(execution_id: str) -> str:
-    """Terminate only the worker's group and descendants tagged at launch."""
+def _cleanup_scope(execution_id: str) -> str:
     eid = _uuid4(execution_id)
-    return f"""import json, os, signal, time, urllib.request
-from pathlib import Path
-_eid = {eid!r}
-_marker = Path('/content/ai-studio') / _eid / 'marker.json'
-_record = json.loads(_marker.read_text()) if _marker.is_file() else {{}}
-if _record and _record.get('execution_id') != _eid:
-    raise ValueError('wrong execution')
-_tag = ('AI_STUDIO_EXECUTION=' + _eid).encode()
-def _members():
-    result = []
-    for p in Path('/proc').glob('[0-9]*'):
-        try:
-            if _tag in (p / 'environ').read_bytes().split(bytes([0])):
-                result.append(int(p.name))
-        except (ProcessLookupError, FileNotFoundError, PermissionError):
-            continue
-    return result
-if _members():
-    for _url, _data in [('interrupt', b'{{}}'), ('queue', b'{{"clear": true}}')]:
-        try:
-            with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8188/'+_url, data=_data,
-                    headers={{'Content-Type':'application/json'}}), timeout=2):
-                pass
-        except OSError:
-            pass
-    for _sig in (signal.SIGTERM, signal.SIGKILL):
-        for _pid in _members():
-            try:
-                if _pid == _record.get('pid') and os.getpgid(_pid) == _pid:
-                    os.killpg(_pid, _sig)
-                else:
-                    os.kill(_pid, _sig)
-            except ProcessLookupError:
-                pass
-        for _ in range(30):
-            if not _members():
-                break
-            time.sleep(.1)
-print(json.dumps({{'cancelled': not _members()}}))
-"""
-
-
-def build_purge_code(execution_id: str) -> str:
-    eid = _uuid4(execution_id)
-    return f"""import json, shutil, os
+    return f"""import json, os, signal, time, shutil
 from pathlib import Path
 _eid = {eid!r}
 _base = Path('/content/ai-studio')
 _dir = _base / _eid
+if _dir.resolve() != _dir.absolute():
+    raise ValueError('unsafe execution path')
+_marker = _dir / 'marker.json'
+if _marker.is_symlink() or (_marker.exists() and json.loads(_marker.read_text()).get('execution_id') != _eid):
+    raise ValueError('wrong execution')
+# Fence delayed bootstrap replays even after removing the execution directory.
+_base.mkdir(mode=0o700, parents=True, exist_ok=True)
+_retired = _base / ('.retired-' + _eid)
+if _retired.is_symlink():
+    raise ValueError('unsafe retirement marker')
+_retired.touch(mode=0o600)
 _tag = ('AI_STUDIO_EXECUTION=' + _eid).encode()
-for _p in Path('/proc').glob('[0-9]*'):
+def _owned(p):
     try:
-        if _tag in (_p / 'environ').read_bytes().split(bytes([0])):
-            raise RuntimeError('execution still active')
-    except (ProcessLookupError, FileNotFoundError, PermissionError):
-        continue
-_paths = [_dir, *Path('/tmp').glob('ai-studio-*')]
-for _tree in [Path('/content/ComfyUI'), _base / '.warm/ComfyUI', *(_base / '.warm-pool').glob('*/ComfyUI')]:
-    for _name in ('input', 'output', 'temp', 'models/loras/user'):
-        _path = _tree / _name
-        if _path.resolve() != _path.absolute():
-            raise ValueError('unsafe tenant path')
-        _paths.append(_path)
-for _path in _paths:
-    if _path.is_symlink() or _path.is_file():
-        _path.unlink()
-    elif _path.exists():
-        shutil.rmtree(_path)
-print(json.dumps({{'purged': not any(os.path.lexists(p) for p in _paths) and not any(Path('/tmp').glob('ai-studio-*'))}}))
+        return _tag in (p / 'environ').read_bytes().split(bytes([0]))
+    except (ProcessLookupError, FileNotFoundError):
+        return False
+    except PermissionError:
+        if p.exists() and p.stat().st_uid == os.getuid():
+            raise
+        return False
+def _members():
+    return [p for p in Path('/proc').glob('[0-9]*') if _owned(p)]
 """
 
 
-def build_poll_code(execution_id: str) -> str:
+def build_cancel_code(execution_id: str) -> str:
+    """Signal tagged descendants only. Never interrupt a shared HTTP endpoint."""
+    return _cleanup_scope(execution_id) + """
+for _sig in (signal.SIGTERM, signal.SIGKILL):
+    for _p in _members():
+        try:
+            _fd = os.pidfd_open(int(_p.name))
+            try:
+                if _owned(_p):
+                    signal.pidfd_send_signal(_fd, _sig)
+            finally:
+                os.close(_fd)
+        except ProcessLookupError:
+            pass
+    for _ in range(30):
+        if not _members():
+            break
+        time.sleep(.1)
+print(json.dumps({'execution_id': _eid, 'cancelled': not _members()}))
+"""
+
+
+def build_purge_code(execution_id: str) -> str:
+    return _cleanup_scope(execution_id) + """
+_ok = not _members()
+if _ok and _dir.exists():
+    try:
+        shutil.rmtree(_dir)
+    except OSError:
+        _ok = False
+print(json.dumps({'execution_id': _eid, 'purged': _ok and not os.path.lexists(_dir) and not _members()}))
+"""
+
+
+def build_poll_code(execution_id: str, *, logs: bool = True, window: tuple[int, int] | None = None) -> str:
     """Return a read-only status reader with a separate bound for legacy inline outputs."""
     execution_id = _uuid4(execution_id)
     encoded = base64.b64encode(execution_id.encode()).decode("ascii")
-    return f"""# Colab GPU Studio fixed read-only recovery probe.
+    code = f"""# Colab GPU Studio fixed read-only recovery probe.
 import base64 as _base64
 import json as _json
 import time as _time
@@ -250,6 +254,9 @@ _execution_id = _base64.b64decode({encoded!r}).decode("ascii")
 _dir = _Path(r"/content/ai-studio") / _execution_id
 _status_path = _dir / "status.json"
 _meta_path = _dir / "meta.json"
+if _dir.resolve() != _dir.absolute() or any(p.is_symlink() for p in (
+        _status_path, _meta_path, _dir / "marker.json", _dir / "result.json")):
+    raise ValueError("unsafe status path")
 _limit = {MAX_INLINE_OUTPUT_BYTES}
 _result = {{"execution_id": _execution_id, "state": "running", "outputs": []}}
 _status = _json.loads(_status_path.read_text(encoding="utf-8")) if _status_path.exists() else {{}}
@@ -295,6 +302,8 @@ if _status:
     _result.update({{key: _status.get(key) for key in ("state", "error_code", "error_message", "stage", "timings", "stage_started", "gpu_diagnostics", "warmup") if key in _status}})
 if _result.get("state") == "completed" and _meta_path.exists():
     _meta = _json.loads(_meta_path.read_text(encoding="utf-8"))
+    if not isinstance(_meta, dict) or _meta.get("execution_id", _execution_id) != _execution_id:
+        raise ValueError("metadata identity mismatch")
     _artifacts = _meta.get("artifacts") if isinstance(_meta, dict) else None
     if isinstance(_artifacts, list):
         if len(_artifacts) > 100 or len(_json.dumps(_artifacts)) > 1048576:
@@ -320,7 +329,9 @@ if _result.get("state") == "completed" and _meta_path.exists():
             raise ValueError("inline output size changed")
         _total += len(_content)
         _result.setdefault("outputs", []).append({{**_item, "content": _base64.b64encode(_content).decode("ascii"), "content_encoding": "base64"}})
-_logs = {{"collected_at": _time.time()}}
+"""
+    if logs and window is None:
+        code += f"""_logs = {{"collected_at": _time.time()}}
 for _name, _filename in (("worker", "worker.log"), ("comfyui", "comfy.log")):
     _log_path = _dir / _filename
     try:
@@ -336,13 +347,26 @@ for _name, _filename in (("worker", "worker.log"), ("comfyui", "comfy.log")):
     except OSError:
         pass
 _result["runtime_logs"] = _logs
-print(_json.dumps(_result, separators=(",", ":")))
+"""
+    if window is None:
+        return code + 'print(_json.dumps(_result, separators=(",", ":")))'
+    offset, size = window
+    if type(offset) is not int or not 0 <= offset < _MAX_PROBE or type(size) is not int or not 0 < size <= _CHUNK:
+        raise MCPError("invalid status window")
+    return code + f"""import hashlib as _hashlib
+_raw = _json.dumps(_result, sort_keys=True, separators=(",", ":")).encode()
+if len(_raw) > {_MAX_PROBE}:
+    raise ValueError("status exceeds limit")
+print(_json.dumps(dict(execution_id=_execution_id, offset={offset}, total=len(_raw),
+    sha256=_hashlib.sha256(_raw).hexdigest(),
+    content=_base64.b64encode(_raw[{offset}:{offset+size}]).decode())))
 """
 
 
-def build_chunk_code(execution_id: str, index: int, offset: int) -> str:
+def build_chunk_code(execution_id: str, index: int, offset: int, size: int = _CHUNK) -> str:
     execution_id = _uuid4(execution_id)
-    if type(index) is not int or not 0 <= index < 100 or type(offset) is not int or not 0 <= offset <= 2*1024**3:
+    if (type(index) is not int or not 0 <= index < 100 or type(offset) is not int
+            or not 0 <= offset <= 2*1024**3 or type(size) is not int or not 0 < size <= _CHUNK):
         raise MCPError('invalid chunk request')
     return f"""# Trusted bounded artifact reader; no caller paths.
 import base64 as _b
@@ -350,18 +374,54 @@ import json as _j
 from pathlib import Path as _P
 _e = {execution_id!r}
 _root = _P('/content/ai-studio') / _e
+if _root.resolve() != _root.absolute() or (_root / 'meta.json').is_symlink():
+    raise ValueError('unsafe manifest path')
 _meta = _j.loads((_root / 'meta.json').read_text())
 if _meta.get('execution_id') != _e:
     raise ValueError('execution mismatch')
 _item = _meta['artifacts'][{index}]
 _path = (_root / _item['path']).resolve()
-if _root.resolve() not in _path.parents or not _path.is_file():
+if _root not in _path.parents or not _path.is_file():
     raise ValueError('artifact path escaped')
+if 'size_bytes' in _item and _path.stat().st_size != _item['size_bytes']:
+    raise ValueError('artifact length changed')
 with _path.open('rb') as _f:
     _f.seek({offset})
-    _chunk = _f.read(1024*1024)
+    _chunk = _f.read({size})
 print(_j.dumps({{'execution_id': _e, 'offset': {offset}, 'content': _b.b64encode(_chunk).decode()}}))
 """
+
+
+def _read_window(read, stage, eid, offset, size, total=None):
+    while True:
+        try:
+            reply = read(size)
+            break
+        except MCPTruncated:
+            log.warning("Colab truncated stage=%s offset=%d bytes=%d", stage, offset, size)
+            if total is not None:
+                size = min(size, total - offset)
+            if size <= _MIN_CHUNK:
+                raise MCPTruncated(f"Colab {stage} truncated at minimum window") from None
+            size = max(_MIN_CHUNK, size // 2)
+    if (not isinstance(reply, dict) or reply.get("execution_id") != eid
+            or type(reply.get("offset")) is not int or reply["offset"] != offset):
+        raise MCPError(f"{stage} chunk identity mismatch")
+    if total is None:
+        total = reply.get("total")
+        if type(total) is not int or not 0 < total <= _MAX_PROBE:
+            raise MCPError("invalid status size")
+    length = min(size, total - offset)
+    content = reply.get("content")
+    if length <= 0 or not isinstance(content, str) or len(content) != 4 * ((length + 2) // 3):
+        raise MCPError(f"{stage} chunk size invalid")
+    try:
+        chunk = base64.b64decode(content, validate=True)
+    except ValueError as exc:
+        raise MCPError(f"{stage} chunk encoding invalid") from exc
+    if len(chunk) != length:
+        raise MCPError(f"{stage} chunk size invalid")
+    return chunk, size, reply
 
 
 def _walk(value: Any):
@@ -496,31 +556,37 @@ class MCPGPUExecutor(_GoogleAdapter):
     def _tool_value(result: Any) -> Any:
         if not isinstance(result, dict):
             raise MCPError("Colab MCP工具返回无效结构")
+        nested = result.get("structuredContent")
+        if isinstance(nested, dict) and (nested.get("executionError") or nested.get("isError")):
+            return MCPGPUExecutor._tool_value(nested)
         if result.get("isError") or result.get("executionError"):
             detail = _error_detail(result)
             if result.get("isError") and not result.get("executionError") and _SESSION_MISSING.search(detail):
                 raise MCPSessionMissing("Colab MCP 会话不可用")
-            log.warning("Colab executor error: %s", detail)  # restricted backend log only
-            name = (result.get("executionError") or {}).get("name") if isinstance(result.get("executionError"), dict) else None
             error = MCPTransient if _TRANSIENT.search(detail) else MCPError
-            raise error(f"Colab固定执行程序报错（{name or '工具错误'}），详见后台日志")
-        if result.get("outputTruncated"):
-            raise MCPError("Colab文本传输被截断，结果未保存；请使用受控文件传输或降低产物大小")
+            log.warning("Colab tool failure category=%s", error.__name__)
+            raise error("Colab fixed execution failed")
+        flag = result.get("outputTruncated", False)
+        if isinstance(flag, str):
+            flag = flag.strip().lower()
+        if type(flag) not in (str, bool, int) or flag not in (False, True, "false", "true", "0", "1"):
+            raise MCPError("invalid Colab truncation flag")
+        if flag in (True, "true", "1"):
+            raise MCPTruncated("Colab text transfer truncated")
         if isinstance(result.get("structuredContent"), dict):
             return MCPGPUExecutor._tool_value(result["structuredContent"])
         if "stdout" in result:
             text = result.get("stdout", "")
             if not isinstance(text, str):
                 raise MCPError("Colab stdout结构无效")
-            for line in reversed(text.splitlines()):
-                try:
-                    value = json.loads(line)
-                    if isinstance(value, dict):
-                        return value
-                except json.JSONDecodeError:
-                    continue
+            try:
+                value = json.loads(text.rstrip().rsplit("\n", 1)[-1])
+            except json.JSONDecodeError as exc:
+                raise MCPError("固定执行程序没有返回完整JSON状态") from exc
+            if isinstance(value, dict):
+                return value
             raise MCPError("固定执行程序没有返回完整JSON状态")
-        if "content" in result:
+        if isinstance(result.get("content"), list):
             for item in result.get("content", []):
                 if (
                     isinstance(item, dict)
@@ -564,7 +630,16 @@ class MCPGPUExecutor(_GoogleAdapter):
                 continue
             if self.account_id is not None and lease.get("account_id") not in (None, self.account_id):
                 continue
+            if lease.get("state") == "deleted":
+                continue
+            if lease.get("shared_keepalive") and (
+                lease.get("handle") != handle or lease.get("account_id") != self.account_id
+                or handle.get("runtime_name") != "runtimes/" + runtime_id
+            ):
+                raise MCPError("Colab shared lease mismatch")
             return lease
+        if req_id and job_id:
+            raise MCPError("Colab lease no longer bound")
         return None
 
     @staticmethod
@@ -896,19 +971,81 @@ print(json.dumps(dict(gpu_name=_gpu[0], vram_total_mb=int(_gpu[1]),
                        execution_dir="/content/ai-studio/"+_uuid4(execution_id))
         return self._control(handle, build_bootstrap_code(execution_id, payload))
 
+    def _probe(self, handle, session, eid):
+        def read(**kwargs):
+            return self._exec_code_on_handle(handle, session, str(uuid.uuid4()), build_poll_code(eid, **kwargs))
+
+        try:
+            return read()
+        except MCPTruncated:
+            log.warning("Colab truncated stage=status retry=without_logs")
+        try:
+            return read(logs=False)
+        except MCPTruncated:
+            log.warning("Colab truncated stage=metadata retry=windowed")
+        raw = bytearray()
+        size, total, digest = _CHUNK, None, None
+        while total is None or len(raw) < total:
+            chunk, size, reply = _read_window(
+                lambda n: read(window=(len(raw), n)), "metadata", eid, len(raw), size,
+            )
+            if total is None:
+                total, digest = reply["total"], reply.get("sha256")
+            if total != reply["total"] or digest != reply.get("sha256"):
+                raise MCPError("status changed during transfer")
+            raw.extend(chunk)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise MCPError("status checksum mismatch")
+        try:
+            result = json.loads(raw)
+        except ValueError as exc:
+            raise MCPError("invalid reconstructed status") from exc
+        if not isinstance(result, dict) or result.get("execution_id") != eid:
+            raise MCPError("status identity mismatch")
+        return result
+
     def poll_warmup(self, handle, execution_id):
-        result = self._control(handle, build_poll_code(execution_id))
+        result = self._probe(handle, self._session(handle, handle["owner_job_id"]), execution_id)
         if not isinstance(result, dict) or result.get("execution_id") != execution_id:
             raise MCPError("invalid warmup response")
         return result
 
+    def _cleanup_control(self, handle, eid, action, code):
+        lease = self._runtime_lease(handle)
+        if (not lease or not handle.get("request_id") or not handle.get("owner_job_id")
+                or handle.get("runtime_name") != "runtimes/" + lease["runtime_id"]
+                or lease.get("handle") != handle or lease.get("state") == "deleted"):
+            raise MCPError("cleanup lease mismatch")
+        if not lease.get("shared_keepalive"):
+            job = self.store.get("jobs", handle["owner_job_id"], self.owner_id)
+            if not job or job.get("execution_id") != eid or job.get("lease_id") != lease["id"]:
+                raise MCPError("cleanup binding mismatch")
+        else:
+            inst = self.store.get("instances", lease["instance_id"], self.owner_id)
+            if not inst or inst.get("lease_id") != lease["id"] or inst.get("account_id") != lease.get("account_id"):
+                raise MCPError("cleanup instance mismatch")
+            owner = lease.get("active_job_owner_id")
+            jid = handle["owner_job_id"]
+            if owner:
+                job = self.store.get("jobs", jid, owner)
+                if (not job or job.get("execution_id") != eid or job.get("lease_id") != lease["id"]
+                        or job.get("state") not in {"cleaning_up", "cleanup_pending"}
+                        or inst.get("current_job_id") != jid or inst.get("active_job_owner_id") != owner
+                        or lease.get("current_job_id") != jid):
+                    raise MCPError("cleanup binding mismatch")
+            elif (inst["id"] != jid or inst.get("current_job_id") or inst["state"] != "warming"
+                  or inst["warmup"].get("execution_id") != eid):
+                raise MCPError("cleanup warmup mismatch")
+        result = self._control(handle, code)
+        if not isinstance(result, dict) or result.get("execution_id") != eid:
+            raise MCPError("cleanup execution mismatch")
+        return result.get(action) is True
+
     def purge_execution(self, handle, execution_id):
-        result = self._control(handle, build_purge_code(execution_id))
-        return isinstance(result, dict) and result.get("purged") is True
+        return self._cleanup_control(handle, execution_id, "purged", build_purge_code(execution_id))
 
     def cancel_and_purge(self, handle, execution_id):
-        result = self._control(handle, build_cancel_code(execution_id))
-        if not isinstance(result, dict) or result.get("cancelled") is not True:
+        if not self._cleanup_control(handle, execution_id, "cancelled", build_cancel_code(execution_id)):
             return False
         return self.purge_execution(handle, execution_id)
 
@@ -938,9 +1075,7 @@ print(json.dumps(dict(gpu_name=_gpu[0], vram_total_mb=int(_gpu[1]),
             raise MCPError("job无效")
         execution_id = _uuid4(job.get("execution_id"))
         session = self._session(handle, job["id"])
-        probe_id = str(uuid.uuid4())
-        code = build_poll_code(execution_id)
-        result = self._exec_code_on_handle(handle, session, probe_id, code)
+        result = self._probe(handle, session, execution_id)
         if not isinstance(result, dict):
             raise MCPError("Colab状态响应无效")
         if result.get("execution_id") not in {None, execution_id}:
@@ -987,26 +1122,19 @@ print(json.dumps(dict(gpu_name=_gpu[0], vram_total_mb=int(_gpu[1]),
                 objects = self.artifact_store or LocalArtifactStore(settings.data_dir / 'assets' / 'artifacts')
                 artifact_owner_id = job.get("owner_id") or self.owner_id
                 local = []
+                size = _CHUNK
                 for index, item in enumerate(artifacts):
                     value = objects.begin(artifact_owner_id, execution_id, item['filename'], item['mime'],
                         item['size_bytes'], item['sha256'])
                     key = value['artifact_id']
                     offset = objects.offset(key, artifact_owner_id, execution_id)
                     while offset < item['size_bytes']:
-                        reply = self._exec_code_on_handle(
-                            handle,
-                            session,
-                            str(uuid.uuid4()),
-                            build_chunk_code(execution_id, index, offset),
+                        chunk, size, _ = _read_window(
+                            lambda n: self._exec_code_on_handle(
+                                handle, session, str(uuid.uuid4()), build_chunk_code(execution_id, index, offset, n)
+                            ),
+                            "artifact", execution_id, offset, size, item["size_bytes"],
                         )
-                        if not isinstance(reply, dict) or reply.get('execution_id') != execution_id or reply.get('offset') != offset:
-                            raise MCPError('artifact chunk identity mismatch')
-                        try:
-                            chunk = base64.b64decode(reply['content'], validate=True)
-                        except (KeyError, ValueError, TypeError) as exc:
-                            raise MCPError('artifact chunk encoding invalid') from exc
-                        if not chunk or len(chunk) > 1024**2:
-                            raise MCPError('artifact chunk size invalid')
                         offset = objects.append(key, artifact_owner_id, execution_id, offset, chunk)
                     verified = objects.verify(key, artifact_owner_id, execution_id)
                     if verified["mime"].startswith("audio/"):

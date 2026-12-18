@@ -507,7 +507,7 @@ class Repository:
             session.flush()
             return self._row(row)
 
-    def update(self, kind, id, patch, owner_id=None):
+    def update(self, kind, id, patch, owner_id=None, *, expected_claim=None):
         model = self._model(kind)
         changes = copy.deepcopy(dict(patch))
 
@@ -525,6 +525,8 @@ class Repository:
                         raise KeyError(id)
                     if kind == "workflows" and row.state == "published" and set(changes) - {"active"}:
                         raise ValueError("已发布workflow版本不可覆写")
+                    if expected_claim is not None and row.data.get("claim_token") != expected_claim:
+                        return self._row(row)
                     expected_version = row.version
                     merged_data = {**(row.data or {}), **changes}
                     if model is GpuJobRow and changes.get("state") in TERMINAL_STATES:
@@ -805,6 +807,10 @@ class Repository:
                     ok, value = association(instance, key)
                     valid = valid and ok
                     associations[f"instance_{key}"] = value
+            # A scheduler lane can be validating or reserving this candidate
+            # outside the dispatch lock. Never change its binding mid-phase.
+            if following and following.data.get("claim_token"):
+                return False
             if lease and lease.data.get("shared_keepalive"):
                 from .instances import InstanceService
 

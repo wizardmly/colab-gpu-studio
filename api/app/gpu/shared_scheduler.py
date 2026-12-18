@@ -1,6 +1,7 @@
 """Provision and supervise administrator leases independently of job lifecycles."""
 
 import logging
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -18,7 +19,7 @@ from .instances import (
     InstanceConflict,
     InstanceServiceError,
 )
-from .mcp import MCPRateLimited, MCPTransient
+from .mcp import MCPRateLimited, MCPTransient, MCPTruncated
 from .rates import minute_rate, rolling_usage_units
 from .sharing import (
     actual_spec,
@@ -605,6 +606,11 @@ class SharedScheduler:
                     # bootstrap is idempotent per execution, including retries.
                     eid = eid or str(uuid.uuid4())
                     warm.update(execution_id=eid, launch_pending=True)
+                    # Persist the identity before the first remote side effect.
+                    with self._shared_tx(inst, token=token, finish=False) as (_, _, data, current):
+                        if data["state"] != "warming" or not self._same_intent(data, current, lease):
+                            raise InstanceConflict("warmup binding changed")
+                        data["warmup"] = dict(warm)
                     cache = self._model_cache(dict(inst, snapshot=dict(manifest={"weight_files": True})))
                     executor.start_warmup(
                         handle,
@@ -1085,6 +1091,56 @@ class SharedScheduler:
             cleanup_next_epoch=0,
         )
 
+    def _cleanup_binding(self, job, lease):
+        live = self._cleanup_still_current(job, job.get("attempt_id"))
+        if not live or any(live.get(k) != job.get(k) for k in (
+            "claim_token", "execution_id", "lease_id", "instance_id", "account_id",
+        )):
+            return None
+        current = self._lease(live)
+        inst = self._get("instances", job["instance_id"], "owner")
+        if (not current or not inst or current["state"] != "active" or not inst.get("is_shared")
+                or inst.get("lease_id") != lease["id"] or inst.get("active_job_owner_id") != job["owner_id"]
+                or inst.get("current_job_id") != job["id"] or current.get("current_job_id") != job["id"]
+                or inst.get("account_id") != lease.get("account_id")
+                or any(current.get(k) != lease.get(k) for k in (
+                    "id", "request_id", "runtime_id", "account_id", "handle",
+                ))):
+            return None
+        return live
+
+    def _purge_bound_execution(self, job, lease):
+        eid = job["execution_id"]
+        execution = self._get("executions", eid, job["owner_id"])
+        handle = lease.get("handle")
+        if (not execution or execution.get("job_id") != job["id"]
+                or any(execution.get(k) != job.get(k) for k in ("lease_id", "instance_id", "account_id"))
+                or not isinstance(handle, dict) or handle.get("owner_job_id") != job["id"]
+                or handle.get("job_id") != job["id"] or handle.get("owner_id") != "owner"
+                or any(not lease.get(k) or handle.get(k) != lease[k] for k in ("runtime_id", "request_id"))):
+            logging.getLogger(__name__).warning("shared cleanup stage=ownership refused")
+            return False
+        for attempt in range(3):
+            if not self._cleanup_binding(job, lease):
+                return False
+            try:
+                with managed(self._executor(job)) as executor:
+                    if executor.cancel_and_purge(handle, eid) is True:
+                        return True
+                reason = "unconfirmed"
+            except MCPRateLimited as exc:
+                self.store.extend_mcp_cooldown("owner", lease["account_id"], self.clock() + max(30, exc.retry_after))
+                return False
+            except (MCPTransient, MCPTruncated, TimeoutError, ConnectionError) as exc:
+                reason = type(exc).__name__
+            except Exception as exc:
+                logging.getLogger(__name__).warning("shared cleanup stage=purge failed=%s", type(exc).__name__)
+                return False
+            logging.getLogger(__name__).warning("shared cleanup stage=purge attempt=%d reason=%s", attempt + 1, reason)
+            if attempt < 2:
+                time.sleep(0.25 * (attempt + 1))
+        return False
+
     def _cleanup_shared(self, job, lease):
         if not lease:
             # The transaction releasing the binding committed before a restart.
@@ -1096,22 +1152,27 @@ class SharedScheduler:
         clean = True
         eid = job.get("execution_id")
         if eid and not remote:
-            try:
-                with managed(self._executor(job)) as executor:
-                    clean = executor.cancel_and_purge(self._lease_handle(lease), eid) is True
-            except Exception:
+            if job.get("purge_failed_execution_id") == eid:
                 clean = False
-        live = self._cleanup_still_current(job, job.get("attempt_id"))
-        if not live or live.get("claim_token") != job.get("claim_token"):
+            elif job.get("purged_execution_id") != eid:
+                clean = self._purge_bound_execution(job, lease)
+        live = self._cleanup_binding(job, lease)
+        if not live:
             return self._get("jobs", job["id"], job["owner_id"])
         job = live
+        if eid and not remote:
+            # Dispatch contention must not restart an exhausted cleanup budget.
+            field = "purged_execution_id" if clean else "purge_failed_execution_id"
+            if job.get(field) != eid:
+                job = self._update("jobs", job["id"], {field: eid}, job["owner_id"])
         if clean and eid and not remote:
-            job = self._update("jobs", job["id"], {"purged_execution_id": eid}, job["owner_id"])
             handed = self._try_queue_handoff(job, lease)
             if handed:
                 return handed
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
                 return job
+            if not self._cleanup_binding(job, lease):
+                return self._get("jobs", job["id"], job["owner_id"])
             inst = self._instance_call("complete", job, purged=clean, remote=remote)
             return self._finish_shared_job(job, inst["state"])

@@ -4,7 +4,9 @@ import argparse
 import logging
 import os
 import signal
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from .config import settings
 from .db import Store
@@ -20,6 +22,17 @@ def stop(*_):
     running = False
 
 
+def _job_loop(store, interval, done):
+    while not done.is_set():
+        try:
+            result = Scheduler(store).tick_jobs()
+            if result.get("advanced"):
+                log.info("job=%s state=%s", result.get("job_id"), result.get("state"))
+        except Exception as exc:
+            log.error("job tick failed: %s", type(exc).__name__)
+        done.wait(max(0.1, interval))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["worker", "watchdog"], default="worker", nargs="?")
@@ -30,6 +43,20 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     store = Store(settings.database_url)
+    lanes = 1 if args.once or args.mode != "worker" else int(os.getenv("GPU_WORKER_CONCURRENCY", "2"))
+    if not 1 <= lanes <= 4:
+        parser.error("GPU_WORKER_CONCURRENCY must be between 1 and 4")
+    done = threading.Event()
+    with ThreadPoolExecutor(max_workers=lanes, thread_name_prefix="gpu-job") as pool:
+        for _ in range(lanes - 1):
+            pool.submit(_job_loop, store, args.interval, done)
+        try:
+            _main_loop(store, args)
+        finally:
+            done.set()
+
+
+def _main_loop(store, args):
     last_ccu_tick = 0.0
     next_cache_check = 0.0
     while running:

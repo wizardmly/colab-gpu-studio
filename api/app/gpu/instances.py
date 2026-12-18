@@ -1060,7 +1060,11 @@ class InstanceService:
     def _complete_shared(self, session, instance, job, *, clean, remote=False):
         data = self._data(instance)
         lease = self._find(session, "leases", data["lease_id"], "owner")
+        bound = self._find(session, "jobs", job["id"], job["owner_id"])
         if (not lease or lease.data.get("shared_keepalive") is not True or lease.instance_id != instance.id
+                or not bound or bound.data.get("lease_id") != lease.id or job.get("lease_id") not in (None, lease.id)
+                or bound.data.get("execution_id") != job.get("execution_id")
+                or lease.data.get("current_job_id") != job["id"]
                 or lease.data.get("owner_job_id") != job["id"] or lease.data.get("active_job_owner_id") != job["owner_id"]
                 or instance.current_job_id != job["id"] or data.get("active_job_owner_id") != job["owner_id"]):
             raise InstanceConflict("共享租约绑定冲突")

@@ -170,7 +170,7 @@ def test_t04_purge_before_handoff(rig, monkeypatch, failure):
 
     monkeypatch.setattr(rig.executor, "cancel_and_purge", purge)
     rig.run(first, "completed")
-    assert checks == [first]
+    assert checks == [first] * (3 if failure else 1)
     if failure:
         assert rig.inst()["state"] == "quarantined" and rig.inst()["dirty_state"]
         rig.s.watchdog()

@@ -890,7 +890,13 @@ class SharedScheduler:
             data.update(current_job_id=None, active_job_owner_id=None, budget_reserved=0,
                         state="releasing", dirty_state=True, release_reason="lost_job")
             service._shared_usage(session, row, data, now)
-            service._set(job, dict(job.data, lease_id=None, budget_reserved=0), session=session)
+            released = dict(job.data, lease_id=None, budget_reserved=0)
+            if owner != row.owner_id and job.state == "cancelled" and job.data.get("execution_id") is None:
+                # A legacy cancellation before execution has no member usage
+                # segment to prove this cross-owner link after recovery. Detach
+                # both copies with the lease, retaining the original bind event.
+                released.update(instance_id=None, instance_state=None, instance_bound=False)
+            service._set(job, released, session=session)
             service._set(lease, dict(
                 binding, current_job_id=None, active_job_owner_id=None, owner_job_id=row.id,
                 handle=dict(handle, job_id=row.id, owner_job_id=row.id),

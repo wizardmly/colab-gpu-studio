@@ -8,6 +8,7 @@ from app.main import app
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from starlette.datastructures import State
+from test_shared_allocation_races import ready_machine
 from test_shared_keepalive import Rig
 
 
@@ -58,6 +59,39 @@ def restart(rig, monkeypatch):
             assert snapshot(reopened) == before
         finally:
             reopened.engine.dispose()
+
+
+def test_recovered_legacy_cancel_restart(monkeypatch, tmp_path):
+    rig = Rig(monkeypatch, tmp_path, database_url=f"sqlite:///{tmp_path / 'cancel.db'}")
+    with ready_machine(rig) as calls:
+        jid = rig.job(lock=True)
+        job = rig.run(jid, "allocating")
+        assert not job.get("execution_id")
+        rig.repo.update("jobs", jid, dict(state="cancelled", cancel_requested=True), "a")
+        for state in ("busy", "releasing", "deleted"):
+            assert rig.inst()["state"] == state
+            restart(rig, monkeypatch)
+            rig.now += 60
+            rig.s._tick_shared_instances()
+        restart(rig, monkeypatch)
+        assert calls.count("DELETE") == 1
+        assert not rig.repo.list("executions")
+        assert not rig.service.usage("a") and not rig.repo.list("usage", "a")
+        for ledger in ("instance_usage_segments", "usage"):
+            rows = rig.repo.list(ledger, "owner")
+            assert sum(row["total_duration_seconds"] for row in rows) == pytest.approx(120)
+        cancelled = rig.repo.get("jobs", jid, "a")
+        assert cancelled["state"] == "cancelled" and cancelled["account_id"] == job["account_id"]
+        assert not cancelled["lease_id"] and not cancelled["instance_id"]
+        assert any(
+            event.get("job_id") == jid and event.get("instance_id") == rig.id and event["state"] == "busy"
+            for event in rig.repo.list("events", "owner")
+        )
+        # Neither lost_job nor a historical bind event authorizes restoring a
+        # cross-owner link without an execution or a member usage segment.
+        assert rig.inst()["release_reason"] == "lost_job"
+        rig.repo.update("jobs", jid, {"instance_id": rig.id}, "a")
+        rejects_restart(rig)
 
 
 @pytest.mark.parametrize("stage", ["busy", "draining", "releasing", "retained_idle", "deleted", "reused"])

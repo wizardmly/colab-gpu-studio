@@ -3,7 +3,7 @@
 import logging
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from sqlalchemy import select
 
@@ -41,19 +41,50 @@ RELEASE = {"quarantined", "releasing"}
 WAITING = {"queued", "validating", "waiting_for_capacity"}
 WARM_POLL_SECONDS = 10
 MAX_TRANSIENT_FAILURES = 5
+SHARED_IO_SECONDS = 180
+
+
+class _SharedCommitPending(InstanceConflict):
+    """The local writer did not get admission before losing its I/O claim."""
 
 
 class SharedScheduler:
+    @contextmanager
+    def _shared_admission(self, inst, token):
+        if not token:
+            with self.instance_service._admission():
+                yield
+            return
+        # A short admission timeout after remote I/O must not lose the
+        # result. Retry only lock acquisition, within the original I/O TTL.
+        until = time.monotonic() + SHARED_IO_SECONDS
+        timeout = float(self.instance_service._cfg("admission_timeout_seconds", 1.0))
+        for _ in range(2):
+            with self.db_store.admission_lock(timeout=timeout) as acquired:
+                if acquired:
+                    yield
+                    return
+            current = self._get("instances", inst["id"], "owner")
+            if not current or current.get("io_token") != token:
+                raise _SharedCommitPending("shared I/O claim changed")
+            timeout = min(until - time.monotonic(), (current.get("io_until") or 0) - self.clock())
+            if timeout <= 0:
+                break
+        raise _SharedCommitPending("shared I/O claim expired")
+
     @contextmanager
     def _shared_tx(self, inst, *, token=None, finish=True):
         # A stop or policy update may win during provider I/O. Re-read and
         # merge into that row only if we still own this particular operation.
         service = self.instance_service
         service.clock = self.clock
-        with self.db_store.dispatch_lock() as acquired:
+        # New operations coordinate with the scheduler scan. Once claimed,
+        # only the admission lock, the operation token and row CAS govern the
+        # commit. A concurrent queue scan cannot invalidate a remote result.
+        with (self.db_store.dispatch_lock() if not token else nullcontext(True)) as acquired:
             if not acquired:
                 raise InstanceConflict("dispatch busy")
-            with service._admission(), service._tx() as session:
+            with self._shared_admission(inst, token), service._tx() as session:
                 row = service._find(session, "instances", inst["id"], "owner")
                 if (
                     not row
@@ -90,7 +121,7 @@ class SharedScheduler:
         token = uuid.uuid4().hex
         service = self.instance_service
         with self._shared_tx(inst) as (session, row, data, lease):
-            data.update(io_token=token, io_until=now + 180)
+            data.update(io_token=token, io_until=now + SHARED_IO_SECONDS)
             snapshot = service._dict(lease) if lease else None
             if data["state"] in RELEASE and snapshot and not self._same_intent(data, lease, snapshot):
                 raise InstanceConflict("shared lease still bound")
@@ -947,6 +978,10 @@ class SharedScheduler:
                     result = self._ping_shared(inst, lease, token)
                     if result != "checked":
                         counts[result] += 1
+            except _SharedCommitPending:
+                # A changed/expired owner is handled by normal reconciliation.
+                # Never purge or mark a healthy VM failed on a local timeout.
+                logging.getLogger(__name__).warning("shared operation commit deferred: local contention")
             except Exception as exc:
                 if not isinstance(exc, InstanceConflict):
                     logging.getLogger(__name__).warning("shared operation failed: %s", type(exc).__name__)

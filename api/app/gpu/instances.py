@@ -66,6 +66,10 @@ class InstanceConflict(InstanceServiceError):
     """The resource changed state or is owned by another active operation."""
 
 
+class RetainedLeasePending(InstanceConflict):
+    """The previous job published an idle instance but still owns its active lease."""
+
+
 class BudgetError(InstanceServiceError):
     """Allocation or retention has no safe, configured budget."""
 
@@ -569,14 +573,6 @@ class InstanceService:
             return False
         if data.get("idle_deadline_at") is not None and now >= float(data["idle_deadline_at"]):
             return False
-        if data.get("lease_id"):
-            lease = self._find(session, "leases", data["lease_id"], instance.owner_id)
-            if lease is None or lease.state != "idle":
-                return False
-            lease_data = self._data(lease)
-            for field in ("idle_deadline_at", "deadline_epoch"):
-                if lease_data.get(field) is not None and now >= float(lease_data[field]):
-                    return False
         policy = self._job_policy(job)
         requested = (
             job.get("requested_spec") or policy.get("requested_spec")
@@ -598,7 +594,22 @@ class InstanceService:
             elif requested_key != actual_key:
                 return False
         signature = job.get("compatibility_signature")
-        return not signature or data.get("compatibility_signature") == signature
+        if signature and data.get("compatibility_signature") != signature:
+            return False
+        if data.get("lease_id"):
+            lease = self._find(session, "leases", data["lease_id"], instance.owner_id)
+            if (instance.state == "retained_idle" and lease is not None
+                    and lease.state in {"active", "busy"} and lease.instance_id == instance.id):
+                # Completion publishes the idle lease after the instance. A
+                # queue request must wait, not fall through to a paid create.
+                raise RetainedLeasePending("retained lease pending")
+            if lease is None or lease.state != "idle":
+                return False
+            lease_data = self._data(lease)
+            for field in ("idle_deadline_at", "deadline_epoch"):
+                if lease_data.get(field) is not None and now >= float(lease_data[field]):
+                    return False
+        return True
 
     # Shared instances always belong to the administrator. The lease's idle
     # owner_job_id is the provisioning identity required by the Colab adapter.
@@ -1274,20 +1285,20 @@ class InstanceService:
                 if queue_mode == "new_instance"
                 else [r for r in self._rows(session, "instances", owner_id) if not r.data.get("is_shared") and r.id != stable_id and r.state not in {"unknown", "cleanup_pending"}]
             )
-            if requested_account:
-                account = accounts[0]
-                candidates = [r for r in idle if self._compatible(r, job, self._account_id(account), session)]
-            else:
-                candidates = [r for r in idle if any(self._compatible(r, job, self._account_id(a), session) for a in accounts)]
-                account = None
-                if candidates:
-                    selected = sorted(candidates, key=lambda r: r.updated_at or r.created_at, reverse=True)[0]
-                    account = next(a for a in accounts if self._account_id(a) == self._data(selected).get("account_id"))
-                    candidates = [selected]
+            candidates, pending = [], False
+            for row in idle:
+                try:
+                    if any(self._compatible(row, job, self._account_id(a), session) for a in accounts):
+                        candidates.append(row)
+                except RetainedLeasePending:
+                    pending = True
             if candidates:
-                instance = candidates[0]
+                instance = candidates[0] if requested_account else max(candidates, key=lambda r: r.updated_at or r.created_at)
+                account = next(a for a in accounts if self._account_id(a) == self._data(instance).get("account_id"))
                 units = self._reserve_budget(session, job, account, provider)
                 return self._claim_existing(session, instance, job, account, key, stable_id, "reuse_idle", units)
+            if pending:
+                raise RetainedLeasePending("retained lease pending")
 
             user_policy = self._user_policy(session, owner_id)
             max_conc = user_policy.get("max_concurrent_instances")

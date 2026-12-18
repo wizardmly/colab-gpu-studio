@@ -15,6 +15,8 @@ import math
 import re
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -45,6 +47,46 @@ _MAX_PROBE = 4 * ((MAX_INLINE_OUTPUT_BYTES + 2) // 3) + 2 * _CHUNK
 
 class MCPError(RuntimeError):
     """Safe Colab MCP adapter failure; upstream bodies are never exposed."""
+
+
+class MCPPollStopped(MCPError):
+    """The current read has lost its claim, binding or time budget."""
+
+
+# Retries occur below the poll API (including session recovery and tunnel
+# transport). Scope the check to this call, never to a reusable executor.
+_poll_guard = ContextVar("mcp_poll_guard", default=None)
+
+
+@contextmanager
+def guard_poll(check):
+    token = _poll_guard.set(check)
+    try:
+        check()
+        yield
+        check()
+    finally:
+        _poll_guard.reset(token)
+
+
+def _check_poll(limit=None):
+    """Revalidate the binding and cap a blocking wait to the remaining budget."""
+    check = _poll_guard.get()
+    remaining = check() if check is not None else None
+    if remaining is None:
+        return limit
+    return min(limit, remaining) if limit is not None else remaining
+
+
+def _poll_http_options(timeout):
+    if _poll_guard.get() is None:
+        return {}
+    return {"timeout": _check_poll(timeout)}
+
+
+def _retry_wait(seconds):
+    time.sleep(_check_poll(seconds))
+    _check_poll()
 
 
 class MCPTruncated(MCPError):
@@ -487,12 +529,14 @@ class MCPGPUExecutor(_GoogleAdapter):
         # timed-out connection is retried a few times instead of killing a running job.
         for attempt in range(_NETWORK_ATTEMPTS):
             try:
-                response = self.client.post(self.endpoint, json=body, headers=headers)
+                response = self.client.post(
+                    self.endpoint, json=body, headers=headers, **_poll_http_options(self.timeout)
+                )
                 break
             except httpx.TransportError as exc:
                 if attempt == _NETWORK_ATTEMPTS - 1:
                     raise MCPTransient(f"Colab MCP网络请求失败（{type(exc).__name__}，已重试{attempt}次）") from exc
-                time.sleep(2 * (attempt + 1))
+                _retry_wait(2 * (attempt + 1))
             except httpx.HTTPError as exc:
                 raise MCPError(f"Colab MCP网络请求失败（{type(exc).__name__}）") from exc
         tool = params.get("name")
@@ -609,7 +653,7 @@ class MCPGPUExecutor(_GoogleAdapter):
             except MCPTransient:
                 if attempt == _NETWORK_ATTEMPTS - 1:
                     raise
-                time.sleep(3 * (attempt + 1))
+                _retry_wait(3 * (attempt + 1))
 
     def _runtime_lease(self, handle: dict) -> dict | None:
         if not isinstance(handle, dict) or handle.get("owner_id") != self.owner_id:
@@ -722,7 +766,10 @@ class MCPGPUExecutor(_GoogleAdapter):
         kernel_id = lease.get("kernel_id")
         try:
             if kernel_id:
-                r = self.client.get(f"{proxy_url}/api/kernels/{kernel_id}", headers=headers, params=auth_params)
+                r = self.client.get(
+                    f"{proxy_url}/api/kernels/{kernel_id}", headers=headers, params=auth_params,
+                    **_poll_http_options(self.timeout),
+                )
                 if r.status_code == 404:
                     kernel_id = None
                 elif r.status_code >= 400:
@@ -732,7 +779,10 @@ class MCPGPUExecutor(_GoogleAdapter):
                         self.store.update("leases", lease["id"], {"proxy_token_expires_at": 1}, self.owner_id)
                     raise MCPTransient(f"Colab kernel inspect HTTP {r.status_code}")
             if not kernel_id:
-                rk = self.client.get(f"{proxy_url}/api/kernels", headers=headers, params=auth_params)
+                rk = self.client.get(
+                    f"{proxy_url}/api/kernels", headers=headers, params=auth_params,
+                    **_poll_http_options(self.timeout),
+                )
                 if rk.status_code >= 400:
                     if rk.status_code == 429:
                         raise MCPRateLimited("Colab Kernel 列表查询限流（HTTP 429）", rk.headers)
@@ -744,7 +794,8 @@ class MCPGPUExecutor(_GoogleAdapter):
                     kernel_id = existing[0].get("id")
                 else:
                     rc = self.client.post(
-                        f"{proxy_url}/api/kernels", json={"name": "python3"}, headers=headers, params=auth_params
+                        f"{proxy_url}/api/kernels", json={"name": "python3"}, headers=headers, params=auth_params,
+                        **_poll_http_options(self.timeout),
                     )
                     if rc.status_code >= 400:
                         if rc.status_code == 429:
@@ -755,6 +806,7 @@ class MCPGPUExecutor(_GoogleAdapter):
                     kernel_id = rc.json().get("id")
                 if not isinstance(kernel_id, str) or not kernel_id:
                     raise MCPError("Colab 隧道未能创建 Jupyter Kernel")
+                _check_poll()
                 self.store.update("leases", lease["id"], {"kernel_id": kernel_id}, self.owner_id)
         except httpx.HTTPError as exc:
             raise MCPTransient(f"Colab kernel HTTP error ({type(exc).__name__})") from exc
@@ -789,7 +841,7 @@ class MCPGPUExecutor(_GoogleAdapter):
         error_info: dict | None = None
         reply_seen = False
         idle_seen = False
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + _check_poll(self.timeout)
         try:
             with ws_connect(
                 ws_url,
@@ -797,10 +849,11 @@ class MCPGPUExecutor(_GoogleAdapter):
                     "X-Colab-Client-Agent": "colab-cli",
                     "X-Colab-Runtime-Proxy-Token": proxy_token,
                 },
-                open_timeout=min(15.0, self.timeout),
+                open_timeout=_check_poll(min(15.0, self.timeout)),
                 close_timeout=5.0,
                 max_size=32 * 1024 * 1024,
             ) as ws:
+                _check_poll()
                 ws.send(self._ws_pack_default(req_msg))
                 while time.monotonic() < deadline:
                     remaining = max(0.5, deadline - time.monotonic())
@@ -890,6 +943,7 @@ class MCPGPUExecutor(_GoogleAdapter):
         if not session or not re.fullmatch(session_pattern, session):
             raise MCPError("Colab MCP create_session未返回合法完整session资源名")
         if lease and lease.get("owner_job_id") == job_id:
+            _check_poll()
             self.store.update("leases", lease["id"], {"mcp_session": session, "mcp_session_job_id": job_id}, self.owner_id)
         return session
 
@@ -933,7 +987,7 @@ class MCPGPUExecutor(_GoogleAdapter):
                 except MCPTransient:
                     if attempt == _NETWORK_ATTEMPTS - 1:
                         raise
-                    time.sleep(2 * (attempt + 1))
+                    _retry_wait(2 * (attempt + 1))
         job_id = handle.get("owner_job_id") or handle.get("job_id")
         if lease and job_id:
             # An earlier chunk in this poll may have refreshed the session.
@@ -945,6 +999,7 @@ class MCPGPUExecutor(_GoogleAdapter):
             if not lease or not job_id or lease.get("owner_job_id") != job_id:
                 raise
             # Discard the stale session even if recreation has to wait due to a 429.
+            _check_poll()
             self.store.update("leases", lease["id"], {"mcp_session": None}, self.owner_id)
             arguments["session"] = self._session(handle, job_id)
             return self._tool("execute_code", arguments)
@@ -971,9 +1026,18 @@ print(json.dumps(dict(gpu_name=_gpu[0], vram_total_mb=int(_gpu[1]),
                        execution_dir="/content/ai-studio/"+_uuid4(execution_id))
         return self._control(handle, build_bootstrap_code(execution_id, payload))
 
+    def _poll_read(self, handle, session, code):
+        _check_poll()
+        try:
+            return self._exec_code_on_handle(handle, session, str(uuid.uuid4()), code)
+        finally:
+            # Include truncated responses and the last successful chunk. Never
+            # append bytes from an execution that changed while I/O was pending.
+            _check_poll()
+
     def _probe(self, handle, session, eid):
         def read(**kwargs):
-            return self._exec_code_on_handle(handle, session, str(uuid.uuid4()), build_poll_code(eid, **kwargs))
+            return self._poll_read(handle, session, build_poll_code(eid, **kwargs))
 
         try:
             return read()
@@ -1130,8 +1194,8 @@ print(json.dumps(dict(gpu_name=_gpu[0], vram_total_mb=int(_gpu[1]),
                     offset = objects.offset(key, artifact_owner_id, execution_id)
                     while offset < item['size_bytes']:
                         chunk, size, _ = _read_window(
-                            lambda n: self._exec_code_on_handle(
-                                handle, session, str(uuid.uuid4()), build_chunk_code(execution_id, index, offset, n)
+                            lambda n: self._poll_read(
+                                handle, session, build_chunk_code(execution_id, index, offset, n)
                             ),
                             "artifact", execution_id, offset, size, item["size_bytes"],
                         )

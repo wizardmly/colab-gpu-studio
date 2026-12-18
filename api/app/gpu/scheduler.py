@@ -28,8 +28,16 @@ from .compute import (
 )
 from .google import GoogleError
 from .inline_outputs import MAX_INLINE_OUTPUT_BYTES, inline_content
-from .instances import InstanceConflict, InstanceServiceError
-from .mcp import MCPError, MCPGPUExecutor, MCPRateLimited, MCPTransient, MCPTruncated
+from .instances import InstanceConflict, InstanceServiceError, RetainedLeasePending
+from .mcp import (
+    MCPError,
+    MCPGPUExecutor,
+    MCPPollStopped,
+    MCPRateLimited,
+    MCPTransient,
+    MCPTruncated,
+    guard_poll,
+)
 from .newgpu.executor_plugins import TrustedExecutorAdapter
 from .prep import PREP_SPEC_KEY, cache_key, create_prep_job, prep_idempotency_key, prep_jobs_for
 from .rates import rolling_usage_units
@@ -573,6 +581,8 @@ class Scheduler(SharedScheduler):
                                     eligible.add(account_id)
                     kwargs["verified_account_ids"] = eligible
             instance = self._instance_call("allocate", self._instance_job(job), **kwargs)
+        except RetainedLeasePending:
+            return job
         except InstanceConflict as exc:
             if str(exc) == "shared operation pending" or self._capacity_wait_info(job):
                 return job
@@ -1660,6 +1670,31 @@ class Scheduler(SharedScheduler):
             poll_retry_at=retry_at, poll_last_error=reason, mcp_rate_limited=True, mcp_poll_interval=interval,
         )
 
+    def _check_transfer(self, job, lease, handle):
+        # Project only control fields. Snapshots can contain large inputs.
+        binding = ("attempt_id", "claim_token", "execution_id", "lease_id", "instance_id", "account_id")
+        rows = self.store.list("jobs", job["owner_id"], job_ids=[job["id"]],
+                               job_fields=(*binding, "cancel_requested", "deadline_epoch"))
+        if (not rows or rows[0]["state"] != "running"
+                or any(rows[0].get(k) != job.get(k) for k in binding)):
+            raise MCPPollStopped("stale")
+        current = self._lease(job)
+        if (not current or current["state"] not in {"active", "busy"} or current.get("handle") != handle
+                or any(current.get(k) != lease.get(k) for k in (
+                    "id", "account_id", "instance_id", "owner_job_id", "current_job_id",
+                    "active_job_owner_id", "request_id", "runtime_id", "tunnel_endpoint",
+                ))):
+            raise MCPPollStopped("unbound")
+        if rows[0].get("cancel_requested"):
+            raise MCPPollStopped("cancelled")
+        deadlines = (job.get("deadline_epoch"), rows[0].get("deadline_epoch"), current.get("deadline_epoch"))
+        deadline = min((float(d) for d in deadlines if d is not None), default=None)
+        if deadline is not None:
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise MCPPollStopped("timeout")
+            return remaining
+
     def _run(self, job: dict) -> dict:
         if max(float(job.get("poll_retry_at") or 0), float(job.get("poll_next_at") or 0)) > self.clock():
             return job
@@ -1677,7 +1712,27 @@ class Scheduler(SharedScheduler):
                     if job.get("deadline_epoch") is not None
                     else lease.get("deadline_epoch"),
                 }
-                result = executor.poll(self._lease_handle(lease), executor_job)
+                handle = self._lease_handle(lease)
+                if isinstance(executor, MCPGPUExecutor):
+                    with guard_poll(lambda: self._check_transfer(job, lease, handle)):
+                        result = executor.poll(handle, executor_job)
+                else:
+                    result = executor.poll(handle, executor_job)
+        except MCPPollStopped as exc:
+            live = self._get("jobs", job["id"], job["owner_id"])
+            if (not live or live["state"] != "running"
+                    or any(job.get(k) != live.get(k) for k in (
+                        "claim_token", "attempt_id", "execution_id", "lease_id", "instance_id", "account_id",
+                    ))):
+                return live or job
+            if str(exc) == "cancelled":
+                return self._set_state(live, "cleaning_up", "GPU cancellation requested",
+                                       requested_outcome="cancelled", cleanup_final_state="cancelled")
+            if str(exc) == "timeout":
+                return self._begin_failure(live, "gpu_timeout", "GPU 产物传输已到运行截止时间，正在清理运行时")
+            if str(exc) == "unbound" and not self._lease(live):
+                return self._begin_failure(live, "gpu_lease_missing", "GPU lease is missing")
+            return live
         except MCPRateLimited as exc:
             return self._defer_rate_limited_job(job, exc)
         except MCPTruncated as exc:
@@ -2191,6 +2246,27 @@ class Scheduler(SharedScheduler):
             patch["alloc_retry_at"] = None
         return patch
 
+    def _handoff_in_progress(self, candidate, lease):
+        """Under dispatch_lock, distinguish a busy successor from an incompatible one."""
+        current = self._get("jobs", candidate["id"], candidate["owner_id"])
+        if (not current or not current.get("claim_token") or current.get("cancel_requested")
+                or current["state"] not in {"queued", "validating", "waiting_for_capacity"}
+                or current.get("lease_id") or current.get("instance_id")):
+            return False
+        now = self.clock()
+        if now >= float(lease.get("deadline_epoch") or 0):
+            return False
+        # Wait one tick at a time, bounded by the lease deadline. For an
+        # expired claim hold the phase lock through CAS so a delayed worker
+        # cannot begin its phase between checking and revoking its claim.
+        if float(current.get("claim_until") or 0) > now:
+            return True
+        with self.db_store.upload_lock("gpu-phase:" + current["id"]) as free:
+            if not free:
+                return True
+            self._release_claim(current["id"], current["claim_token"], current["owner_id"])
+        return False
+
     def _try_queue_handoff(self, job: dict, lease: dict) -> dict | None:
         if lease and lease.get("shared_keepalive"):
             return self._shared_handoff(job, lease)
@@ -2222,6 +2298,8 @@ class Scheduler(SharedScheduler):
             if validate_patch is not None:
                 with self.db_store.dispatch_lock() as acquired:
                     if not acquired:
+                        return job
+                    if self._handoff_in_progress(next_job, lease):
                         return job
                     transferred = self.store.handoff_lease(
                         owner_id, job["id"], next_job["id"], lease["id"], self.clock(),
@@ -2325,6 +2403,8 @@ class Scheduler(SharedScheduler):
         next_deadline = self.clock() + self._effective_runtime(next_job) * 60
         with self.db_store.dispatch_lock() as acquired:
             if not acquired:
+                return job
+            if self._handoff_in_progress(next_job, lease):
                 return job
             transferred = self.store.handoff_lease(
                 owner_id,

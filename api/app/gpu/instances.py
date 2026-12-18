@@ -39,7 +39,8 @@ from .sharing import (
     warm_compatible,
 )
 
-MAX_BOOT_RETRIES = 5
+MAX_BOOT_RETRIES = 1000  # As in failure_retry_max, -1 means unlimited.
+BOOT_TIMEOUT_SECONDS = 45 * 60
 TRANSIENT_CAPACITY = {"NO_RUNTIMES", "CAPACITY_UNAVAILABLE"}
 ALLOCATION_REASONS = TRANSIENT_CAPACITY | {
     "ACCELERATOR_UNAVAILABLE", "QUOTA_DENIED", "QUOTA_DENIED_REQUESTED_VARIANTS",
@@ -641,7 +642,7 @@ class InstanceService:
         start = old.get("started_at")
         return dict(old, mode=mode, max_minutes=minutes, started_at=start,
                     deadline_at=start + minutes*60 if start is not None and minutes else None,
-                    boot_hard_deadline_at=old.get("boot_hard_deadline_at", self.clock()+2700),
+                    boot_hard_deadline_at=old.get("boot_hard_deadline_at", self.clock() + BOOT_TIMEOUT_SECONDS),
                     ping_failures=old.get("ping_failures", 0))
 
     def _shared_accounts(self, session, provider, requested):
@@ -721,8 +722,8 @@ class InstanceService:
             raise AllocationError("仅管理员可创建共享机，须提供幂等键")
         provider = body.get("provider", "colab")
         retries = body.get("boot_retries", 0)
-        if type(retries) is not int or not 0 <= retries <= MAX_BOOT_RETRIES:
-            raise AllocationError(f"开机额外重试次数须为 0–{MAX_BOOT_RETRIES} 的整数")
+        if type(retries) is not int or not -1 <= retries <= MAX_BOOT_RETRIES:
+            raise AllocationError(f"开机额外重试次数须为 0–{MAX_BOOT_RETRIES} 的整数或 -1（无限重试）")
         # Keep the digest of requests issued before these optional fields existed.
         if not retries:
             body.pop("boot_retries", None)
@@ -805,7 +806,7 @@ class InstanceService:
                 if state not in self._IDLE_STATES or row.current_job_id or data.get("io_token"):
                     raise InstanceConflict("实例忙碌中")
                 data["warmup"] = self._warmup(session, body, data["warmup"])
-                data["keepalive_policy"]["boot_hard_deadline_at"] = self.clock()+2700
+                data["keepalive_policy"]["boot_hard_deadline_at"] = self.clock() + BOOT_TIMEOUT_SECONDS
                 state = "warming"
             else:
                 data["keepalive_policy"] = self._keepalive(body, data["keepalive_policy"])

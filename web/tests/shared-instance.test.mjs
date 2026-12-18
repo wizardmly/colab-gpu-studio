@@ -231,8 +231,25 @@ test('admin create validates bounds, selected workflows and members, and support
   assert.deepEqual(writes[0].body, {
     provider: 'colab', account_id: null, gpu_selection: 'specific', requested_spec: spec('L4'),
     warmup_mode: 'selected', warmup_workflows: ['draw'], sharing_scope: 'selected_users',
-    shared_user_ids: ['member'], keepalive_mode: 'unlimited',
+    shared_user_ids: ['member'], keepalive_mode: 'unlimited', boot_retries: -1,
   });
+});
+
+test('custom boot retries validate before submission and allow explicit zero', async t => {
+  const writes = await admin(t);
+  for (const count of [37, 0]) {
+    await click('申请共享保活机器');
+    const select = query('option[value="custom"]').parentElement;
+    assert.equal(select.value, '-1');
+    await change(select, 'custom');
+    const input = query('input[name=boot_retries]');
+    for (const value of ['', '-1', '1.5', '1001', '1000', String(count)]) {
+      await change(input, value);
+      assert.equal(button('确认申请').disabled, !['1000', String(count)].includes(value));
+    }
+    await click('确认申请');
+    assert.equal(writes.at(-1).body.boot_retries, count);
+  }
 });
 
 test('admin polling preserves failed boot, separates history and confirms a prefilled manual retry', async t => {
@@ -246,7 +263,7 @@ test('admin polling preserves failed boot, separates history and confirms a pref
   const root = await mount(t, InstanceCenter, props);
   await click('申请共享保活机器');
   const retries = () => [...document.querySelectorAll('label')].find(l => l.textContent.includes('额外重试次数')).querySelector('select');
-  assert.equal(retries().value, '0');
+  assert.equal(retries().value, '-1');
   await change(retries(), '2');
   await change(query('option[value=pool]').parentElement, 'pool');
   await change(query('option[value="G4:SHAPE_STANDARD"]').parentElement, 'G4:SHAPE_STANDARD');
@@ -260,6 +277,10 @@ test('admin polling preserves failed boot, separates history and confirms a pref
   const poll = row => act(async () => root.render(createElement(InstanceCenter, { ...props, instances: [row] })));
   await poll(waiting);
   assert.match(query('article').textContent, /等待重试.*额外重试 0\/2.*第 1 次重试/);
+  const unlimited = { ...waiting, boot: { ...waiting.boot, max_retries: -1, attempts: 8, retries_used: 7 } };
+  await poll(unlimited);
+  assert.match(query('article').textContent, /额外重试 7\/无限.*第 8 次重试/);
+  assert.match(markup(ColabRuntimeBar, { ...props, instances: [unlimited] }).textContent, /额外重试 7\/无限/);
   await poll({ ...waiting, state: 'releasing', error_code: 'allocation_unknown' });
   assert.match(query('article').textContent, /待确认释放.*禁止自动重试/);
   assert.doesNotMatch(document.body.textContent, /重新申请/);

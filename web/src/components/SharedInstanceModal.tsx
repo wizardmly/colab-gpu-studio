@@ -58,7 +58,10 @@ export function SharedInstanceModal({
   const [account, setAccount] = useState(retry?.provision_spec?.requested_account_id || '');
   const [gpu, setGpu] = useState(gpuSpecKeyId(retry?.provision_spec?.requested_spec));
   const [label, setLabel] = useState(retry?.instance_label || '');
-  const [retries, setRetries] = useState(retry?.boot?.max_retries || 0);
+  const initialRetries = retry ? retry.boot?.max_retries ?? 0 : -1;
+  const [retryMode, setRetryMode] = useState(initialRetries > 5 ? 'custom' : String(initialRetries));
+  const [customRetries, setCustomRetries] = useState(String(initialRetries < 0 ? 10 : initialRetries));
+  const retries = retryMode === 'custom' ? Number(customRetries) : Number(retryMode);
   const [scope, setScope] = useState<SharingScope>(instance?.sharing_scope || 'all_enabled');
   const [ids, setIds] = useState(instance?.shared_user_ids || []);
   const [search, setSearch] = useState('');
@@ -87,6 +90,8 @@ export function SharedInstanceModal({
   const usable = accounts.filter(a => a.provider !== 'mock' && isColabAccountUsable(a));
   const missingAccount = account && !usable.some(a => a.account_id === account);
   const validation = missingAccount ? '原账号不可用，请重新选择账号。'
+    : creating && retryMode === 'custom' && (!customRetries || !Number.isInteger(retries) || retries < 0 || retries > 1000)
+    ? '自定义重试次数须为 0–1000 的整数。'
     : creating && gpu && !DEFAULT_COLAB_GPU_SPECS.some(s => gpuSpecKeyId(s) === gpu) ? '原规格不可用，请重新选卡。'
     : creating && warmup === 'selected' && keys.some(key => !published.has(key)) ? '原工作流已失效，请切换预热范围后重新选择。'
     : (creating || action === 'keepalive') && !unlimited && !extend
@@ -119,7 +124,7 @@ export function SharedInstanceModal({
       if (creating) {
         const body = {
           ...sharing, ...duration, provider, account_id: account || null,
-          ...(retries ? { boot_retries: retries } : {}),
+          boot_retries: retries,
           ...(retry ? { retry_of: id } : {}),
           gpu_selection: spec ? 'specific' as const : 'auto' as const, requested_spec: spec,
           warmup_mode: warmup, warmup_workflows: warmup === 'selected' ? keys : [],
@@ -176,10 +181,16 @@ export function SharedInstanceModal({
             <option value="">自动选卡</option>
             {DEFAULT_COLAB_GPU_SPECS.map(s => <option key={gpuSpecKeyId(s)} value={gpuSpecKeyId(s)}>{formatGpuSpecLabel(s)}</option>)}
           </select></label>
-          <label>开机额外重试次数<select value={retries} onChange={e => setRetries(Number(e.target.value))}>
-            {[0, 1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n ? `${n} 次` : '0 次（默认）'}</option>)}
+          <label>开机额外重试次数<select value={retryMode} onChange={e => setRetryMode(e.target.value)}>
+            <option value="-1">无限重试（默认，直到成功或手动停止）</option>
+            {[0, 1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n ? `${n} 次` : '0 次（不额外重试）'}</option>)}
+            <option value="custom">自定义次数（0–1000）</option>
           </select></label>
-          <p className={styles.muted}>自动选卡或账号仍会按顺序尝试候选项。仅明确容量不足时额外重试，间隔从 10 秒递增至 120 秒。结果不明时不会再次开机。</p>
+          {retryMode === 'custom' && <label>自定义重试次数（0–1000）
+            <input type="number" name="boot_retries" min={0} max={1000} step={1} required
+              value={customRetries} onChange={e => setCustomRetries(e.target.value)} />
+          </label>}
+          <p className={styles.muted}>按顺序尝试候选卡和账号后，仅明确容量不足时额外重试，间隔从 10 秒递增至 120 秒。等待期间占用名额，仍受预算和授权限制。结果不明时不会再次开机。</p>
         </>}
         {(creating || action === 'warmup') && <label>{creating ? '开机预热' : '预热范围'}
           <select value={warmup} onChange={e => { setKeys(keys.filter(key => published.has(key))); setWarmup(e.target.value as WarmupMode); }}>

@@ -5,7 +5,7 @@ import { ApiError, apiMessage, getGpuInstance, setInstanceRetention, stopInstanc
 import type { GpuInstance } from './AccountDirectory';
 import { SharedInstanceModal, type SharedAction, type SharedResources } from './SharedInstanceModal';
 import { canManageInstance, instanceQueueable, instanceReusable } from '../lib/instance-submission';
-import { bootFailed, keepaliveLabel, releaseConfirmed, sharedGpu, sharedHistory, sharedReason, sharedState, sharingLabels } from '../lib/shared-instance';
+import { bootFailed, bootSummary, keepaliveLabel, releaseConfirmed, sharedGpu, sharedHistory, sharedReason, sharedState, sharingLabels } from '../lib/shared-instance';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
@@ -220,7 +220,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     const boot = instance.boot;
     if (!boot || !isAdmin || !instance.can_manage) return null;
     return <p className={styles.muted}>
-      已尝试 {boot.attempts || 0} 次 · 额外重试 {boot.retries_used || 0}/{boot.max_retries || 0}
+      {bootSummary(boot)}
       {instance.state === 'requested' && boot.last_error && ` · ${sharedReason(instance)}`}
       {instance.state === 'requested' && boot.next_retry_at != null &&
         ` · 第 ${(boot.retries_used || 0) + 1} 次重试不早于 ${formatTime(boot.next_retry_at)}`}

@@ -80,7 +80,7 @@ class GpuSpec(BaseModel):
 
 
 class SharedCreateInput(SharingInput):
-    boot_retries: int = Field(0, strict=True, ge=0, le=MAX_BOOT_RETRIES)
+    boot_retries: int = Field(0, strict=True, ge=-1, le=MAX_BOOT_RETRIES)
     retry_of: str | None = Field(None, min_length=1, max_length=64)
     sharing_scope: Literal["all_enabled", "account_assigned", "selected_users"] = "all_enabled"
     provider: Literal["colab", "mock"] = "colab"

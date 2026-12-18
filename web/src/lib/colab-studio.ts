@@ -3,7 +3,7 @@ import type { RuntimeChoice } from '../pages/CreatePage';
 import { isColabAccountQueryable, isColabAccountUsable, resolveGpuCheckRequest } from './colab-check';
 import { parameterKey, parameterList } from './ui-helpers';
 import type { GalleryAsset, GpuJob, GpuSettings, GpuWorkflow, Provider } from './gpu-api';
-import { keepaliveLabel, sharedGpu, sharedState } from './shared-instance';
+import { bootSummary, keepaliveLabel, sharedGpu, sharedState } from './shared-instance';
 import { instanceIdentity, instanceReusable } from './instance-submission';
 
 export type ColabRuntimeTone = 'warm' | 'busy' | 'ready' | 'attention' | 'mock';
@@ -163,7 +163,7 @@ export function describeColabRuntime({
       tone: instanceReusable(inst) ? 'warm' : 'busy',
       pillLabel: `共享热机 · ${sharedGpu(inst)} · ${sharedState(inst)}${queue}`,
       pillSub: inst.can_manage && inst.boot && ['requested', 'allocating'].includes(inst.state || '')
-        ? `已尝试 ${inst.boot.attempts || 0} 次 · 额外重试 ${inst.boot.retries_used || 0}/${inst.boot.max_retries || 0}`
+        ? bootSummary(inst.boot)
         : `已预热 ${inst.warmup?.warmed_workflows?.length || 0} 项 · ${keepaliveLabel(inst)}`,
       liveInstances, reusableInstances, primaryInstance, activeAccount, usableAccounts, needsDriveAccount, needsAllocationAccount,
     };

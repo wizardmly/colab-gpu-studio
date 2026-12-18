@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 from app.gpu.colab import ColabAllocationError
-from app.gpu.instances import InstanceConflict
+from app.gpu.instances import AllocationError, InstanceConflict
+from app.gpu.scheduler import Scheduler
 from test_shared_keepalive import BASE, Rig, spec
 
 
@@ -54,17 +55,19 @@ def test_default_no_duplicate_and_visible_terminal_record(rig):
         assert rig.account not in str(item) and not item["can_manage"]
 
 
-@pytest.mark.parametrize("value", [-1, 6, True, 0.5, "1", None])
+@pytest.mark.parametrize("value", [-2, 1001, True, 0.5, "1", None])
 def test_retry_bounds(rig, value):
     assert request(rig, boot_retries=value).status_code == 422
+    with pytest.raises(AllocationError):
+        rig.service.create_shared("owner", "invalid", provider="mock", boot_retries=value)
     assert not rig.repo.list("instances")
 
 
 def test_backoff_until_exhaustion_and_single_manual_successor(rig):
     reject(rig, "CAPACITY_UNAVAILABLE")
-    rig.id = request(rig, boot_retries=5).json()["data"]["id"]
+    rig.id = request(rig, boot_retries=7).json()["data"]["id"]
     rig.s.tick()
-    for count, delay in enumerate([10, 20, 40, 80, 120], start=1):
+    for count, delay in enumerate([10, 20, 40, 80, 120, 120, 120], start=1):
         row = rig.inst()
         assert row["state"] == "requested" and row["retention_reserved"] > 0
         assert row["boot"]["next_retry_at"] == rig.now + delay
@@ -75,8 +78,11 @@ def test_backoff_until_exhaustion_and_single_manual_successor(rig):
         assert rig.provider.create_calls == count
         rig.now += 1
         rig.s.tick()
-    assert rig.inst()["state"] == "deleted" and rig.inst()["boot"]["attempts"] == 6
-    assert len({row["request_id"] for row in rig.repo.list("leases")}) == 6
+    rig.now += 3600
+    rig.s.tick()
+    assert rig.inst()["state"] == "deleted" and rig.inst()["boot"]["attempts"] == 8
+    assert rig.provider.create_calls == 8 and rig.inst()["boot"]["retries_used"] == 7
+    assert len({row["request_id"] for row in rig.repo.list("leases")}) == 8
     assert not rig.service.usage("owner")
     with ThreadPoolExecutor(2) as pool:
         responses = list(pool.map(lambda key: request(rig, key, retry_of=rig.id), ["one", "two"]))
@@ -89,6 +95,39 @@ def test_backoff_until_exhaustion_and_single_manual_successor(rig):
         request(rig, winner.request.headers["Idempotency-Key"], retry_of=rig.id).json()["data"]["id"]
         == successor
     )
+
+
+@pytest.mark.parametrize("limit,stop", [(-1, False), (-1, True), (1000, False)])
+def test_long_capacity_wait_survives_restart(rig, limit, stop):
+    reject(rig, times=8)
+    rig.id = request(rig, boot_retries=limit, keepalive_mode="timed", keepalive_minutes=30).json()["data"]["id"]
+    start = rig.now
+    for _ in range(8):
+        rig.s._tick_shared_instances()
+        rig.now = rig.inst()["boot"]["next_retry_at"]
+    rig.now += 3600
+    boot = rig.client.get(f"{BASE}/{rig.id}").json()["data"]["boot"]
+    assert boot["max_retries"] == limit and boot["retries_used"] == 7
+    restarted = Scheduler(rig.repo, config=rig.s.config, provider_factory=lambda _: rig.provider,
+                          executor_factory=lambda _: rig.executor, clock=lambda: rig.now)
+    if stop:
+        rig.service.stop("owner", rig.id, "stop")
+    restarted.tick()
+    row = rig.inst()
+    assert rig.now - start > 2700 and not row["boot"].get("next_retry_at")
+    if stop:
+        assert row["state"] == "deleted" and row["release_reason"] == "manual_stop"
+        assert rig.provider.create_calls == 8 and not row["retention_reserved"]
+    else:
+        assert row["state"] == "retained_idle" and row["keepalive_policy"]["deadline_at"] == rig.now + 1800
+        assert rig.provider.create_calls == 9 and row["boot"]["retries_used"] == 8
+
+
+def test_unlimited_backoff_stays_capped(rig):
+    data = dict(boot=dict(max_retries=-1, retries_used=10**9, failed_at=rig.now),
+                keepalive_policy=dict(boot_hard_deadline_at=rig.now + 1))
+    rig.s._end_or_retry(data, "NO_RUNTIMES")
+    assert data["boot"]["next_retry_at"] == rig.now + 120
 
 
 def test_retry_success_is_same_instance_and_one_reservation(rig):
@@ -123,7 +162,7 @@ def test_auto_candidates_before_one_extra_attempt(rig):
 )
 def test_permanent_or_untrusted_codes_never_repeat(rig, reason):
     reject(rig, reason)
-    rig.create("colab", account_id=rig.account, requested_spec=spec("G4"), boot_retries=5)
+    rig.create("colab", account_id=rig.account, requested_spec=spec("G4"), boot_retries=-1)
     rig.now += 500
     rig.s.tick()
     assert rig.provider.create_calls == 1 and rig.inst()["state"] == "deleted"
@@ -134,7 +173,7 @@ def test_permanent_or_untrusted_codes_never_repeat(rig, reason):
 @pytest.mark.parametrize("change", ["stop", "ccu", "budget", "revoked", "timeout"])
 def test_revalidate_before_retry(rig, change):
     reject(rig)
-    rig.create("colab", account_id=rig.account, requested_spec=spec("G4"), boot_retries=5)
+    rig.create("colab", account_id=rig.account, requested_spec=spec("G4"), boot_retries=-1)
     if change == "stop":
         rig.service.stop("owner", rig.id, "stop")
     elif change == "ccu":
@@ -144,6 +183,10 @@ def test_revalidate_before_retry(rig, change):
     elif change == "revoked":
         rig.repo.update("accounts", rig.account, {"allow_allocation": False}, "owner")
     else:
+        rig.repo.extend_mcp_cooldown("owner", rig.account, rig.now + 3600)
+        rig.now += 10
+        rig.s.tick()
+        assert rig.inst()["state"] == "allocating"
         rig.now += 2700
     rig.now += 10
     rig.s.tick()

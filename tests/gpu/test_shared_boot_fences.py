@@ -94,6 +94,10 @@ def test_final_admission_after_wait(rig, cli, retry, edit, reason):
         if retry:
             assert rig.inst()["boot"]["next_retry_at"] == rig.now + 10
             rig.now += 10
+            # The extra lease has its own 45-minute window. Delay its first I/O too.
+            rig.repo.extend_mcp_cooldown("owner", rig.account, rig.now + 2699)
+            rig.s._tick_shared_instances()
+            rig.now += 2699
             rig.s._tick_shared_instances()
         assert changed and len(posts) == int(retry)
         for _ in range(5):

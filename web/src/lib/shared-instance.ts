@@ -94,6 +94,11 @@ export function sharedReason(inst: GpuInstance) {
   return code && Object.prototype.hasOwnProperty.call(reasons, code) ? reasons[code] : '原因未记录';
 }
 
+export function bootSummary(boot: NonNullable<GpuInstance['boot']>) {
+  const limit = boot.max_retries === -1 ? '无限' : boot.max_retries ?? 0;
+  return `已尝试 ${boot.attempts || 0} 次 · 额外重试 ${boot.retries_used || 0}/${limit}`;
+}
+
 export function bootFailed(inst: GpuInstance) {
   return inst.state === 'deleted' && !inst.keepalive_policy?.started_at
     && !!(inst.error_code || inst.release_reason)

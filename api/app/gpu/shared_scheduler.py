@@ -11,6 +11,7 @@ from .colab import ColabAllocationError, GoogleColabProvider
 from .google import GoogleConfigurationError, GoogleOAuthError, GoogleService
 from .instances import (
     ALLOCATION_REASONS,
+    BOOT_TIMEOUT_SECONDS,
     TRANSIENT_CAPACITY,
     AllocationError,
     BudgetError,
@@ -223,6 +224,9 @@ class SharedScheduler:
         if (
             inst["state"] in BOOT and inst["keepalive_policy"]["started_at"] is None
             and self.clock() >= inst["keepalive_policy"]["boot_hard_deadline_at"]
+            # A confirmed rejection leaves no lease to time out during backoff.
+            and not (inst["state"] == "requested" and not inst.get("lease_id")
+                     and inst.get("boot", {}).get("next_retry_at") is not None)
         ):
             return "boot_timeout"
         if inst["provider"] == "mock":
@@ -282,10 +286,11 @@ class SharedScheduler:
         """Only called with no outstanding lease. Extra attempts repeat one pair."""
         progress = data.setdefault("boot", {})
         used = progress.get("retries_used", 0)
-        if reason in TRANSIENT_CAPACITY and used < progress.get("max_retries", 0):
-            due = progress["failed_at"] + min(120, 10 * 2**used)
-            if due < data["keepalive_policy"]["boot_hard_deadline_at"]:
-                progress["next_retry_at"] = due
+        limit = progress.get("max_retries", 0)
+        if reason in TRANSIENT_CAPACITY and (limit == -1 or used < limit):
+            if self.clock() < data["keepalive_policy"]["boot_hard_deadline_at"]:
+                delay = min(120, 10 * 2 ** min(used, 4))
+                progress["next_retry_at"] = progress["failed_at"] + delay
                 data["state"] = "requested"
                 return
             reason = "boot_timeout"
@@ -359,6 +364,8 @@ class SharedScheduler:
                     now = self.clock()
                     if retry:
                         progress.pop("next_retry_at")
+                        # Start one bounded allocation/probe/warmup window per extra lease.
+                        data["keepalive_policy"]["boot_hard_deadline_at"] = now + BOOT_TIMEOUT_SECONDS
                     lid = str(uuid.uuid4())
                     data.update(
                         state="allocating",

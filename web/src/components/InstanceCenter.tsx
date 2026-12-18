@@ -5,7 +5,7 @@ import { ApiError, apiMessage, getGpuInstance, setInstanceRetention, stopInstanc
 import type { GpuInstance } from './AccountDirectory';
 import { SharedInstanceModal, type SharedAction, type SharedResources } from './SharedInstanceModal';
 import { canManageInstance, instanceQueueable, instanceReusable } from '../lib/instance-submission';
-import { bootFailed, keepaliveLabel, sharedGpu, sharedHistory, sharedReason, sharedState, sharingLabels } from '../lib/shared-instance';
+import { bootFailed, keepaliveLabel, releaseConfirmed, sharedGpu, sharedHistory, sharedReason, sharedState, sharingLabels } from '../lib/shared-instance';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
@@ -239,7 +239,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       <div className={styles.cardActions}>
         <small>{formatTime(instance.deletion_confirmed_at || instance.created_at)} · {shortId(instanceId(instance))}</small>
         {instance.boot?.retried_by ? <span>已重新申请 {shortId(instance.boot.retried_by)}</span>
-          : failed && instance.can_retry !== true ? <span>缺少释放确认，暂不可重新申请</span>
+          : failed && !releaseConfirmed(instance) ? <span>缺少释放确认，暂不可重新申请</span>
           : failed && instance.can_retry === true && instance.provider === (resources.provider || 'colab') &&
             <button type="button" className={styles.buttonSecondary} onClick={() => setModal({ action: 'create', instance })}>重新申请</button>}
       </div>
@@ -323,7 +323,7 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       <strong>共享机器历史 · {history.length}</strong>
       {historyCard(recent)}
       {history.length > 1 && <details>
-        <summary>其他已释放的共享机器（{history.length - 1}）</summary>
+        <summary>其他共享机器历史（{history.length - 1}）</summary>
         {history.filter(item => item !== recent).map(historyCard)}
       </details>}
     </section>}

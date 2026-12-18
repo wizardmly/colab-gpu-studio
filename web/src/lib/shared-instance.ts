@@ -105,7 +105,15 @@ export function sharedHistory(instances: GpuInstance[]) {
     .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
 }
 
+export function releaseConfirmed(inst: GpuInstance) {
+  // Older servers only issue can_retry=true after checking release evidence.
+  return inst.release_confirmed ?? inst.can_retry === true;
+}
+
 export function sharedState(inst: GpuInstance) {
+  if (inst.state === 'deleted' && !releaseConfirmed(inst)) {
+    return bootFailed(inst) ? '开机失败 · 释放未确认' : '释放未确认';
+  }
   if (bootFailed(inst)) return '开机失败 · 已释放';
   if (inst.state === 'requested' && inst.boot?.next_retry_at) return '等待重试';
   if (inst.state === 'releasing' && inst.error_code) return '开机失败 · 待确认释放';

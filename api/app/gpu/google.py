@@ -215,9 +215,13 @@ class GoogleService:
         owner = self.owner_id if owner_id is None else owner_id
         if not owner:
             return None
+        return self.credential_from_rows(self._list("credentials", owner), purpose, account_id)
+
+    def credential_from_rows(self, rows, purpose, account_id):
+        """Apply the same selection rules to a transaction's owner-scoped rows."""
         rows = [
             r
-            for r in self._list("credentials", owner)
+            for r in rows
             if r.get("purpose") == purpose
             and r.get("provider", "google") == "google"
             and not r.get("revoked")

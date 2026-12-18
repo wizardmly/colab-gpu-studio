@@ -147,6 +147,7 @@ export interface StopOptions {
 }
 export interface SharedInstanceFields {
   can_retry?: boolean;
+  release_confirmed?: boolean;
   boot?: {
     max_retries?: number;
     retries_used?: number;

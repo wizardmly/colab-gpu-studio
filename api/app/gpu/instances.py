@@ -685,13 +685,20 @@ class InstanceService:
         raise AllocationError("无可用管理员算力账号")
 
     @staticmethod
-    def _can_retry_shared(state, data):
+    def _shared_release_confirmed(state, data):
         # Older schedulers wrote runtime_deleted even when a failed REST
         # operation had never been checked. Require affirmative new evidence.
         boot = data.get("boot") or {}
         return bool(
             state == "deleted" and data.get("runtime_deleted") and data.get("deletion_confirmed_at") is not None
             and boot.get("release_evidence") in {"no_outstanding_lease", "provider_delete", "keepalive_reclaimed"}
+        )
+
+    @classmethod
+    def _can_retry_shared(cls, state, data):
+        boot = data.get("boot") or {}
+        return bool(
+            cls._shared_release_confirmed(state, data)
             and not boot.get("retried_by") and data.get("release_reason") not in {"manual_stop", "keepalive_expired"}
             and (data.get("keepalive_policy") or {}).get("started_at") is None
         )
@@ -859,6 +866,7 @@ class InstanceService:
         left = remaining(instance, self.clock())
         row["keepalive_policy"]["remaining_seconds"] = int(left) if math.isfinite(left) else None
         if access.can_manage:
+            row["release_confirmed"] = self._shared_release_confirmed(row["state"], row)
             row["can_retry"] = self._can_retry_shared(row["state"], row)
             return row
 
@@ -905,6 +913,10 @@ class InstanceService:
                 or lease.instance_id != instance.id or lease.account_id != instance.account_id
                 or lease.data.get("active_job_owner_id") or not lease.data.get("handle")):
             raise InstanceConflict("共享租约已失效")
+        if lease.data.get("tunnel_endpoint") and self.repo.tunnel_conflict(
+            session, lease.id, lease.account_id, lease.data["tunnel_endpoint"]
+        ):
+            raise InstanceConflict("共享隧道归属待核实")
         account = self._account_row(session, data["account_id"], "owner")
         if not account or not healthy_account(self._dict(account)):
             raise AllocationError("管理员账号已停用")
@@ -1023,6 +1035,8 @@ class InstanceService:
         if remote:
             state = "deleted"
             data.update(release_reason="remote_reclaimed", runtime_deleted=True, deletion_confirmed_at=now)
+            if "release_evidence" in data.get("boot", {}):
+                data["boot"]["release_evidence"] = "keepalive_reclaimed"
         elif not clean:
             state = "quarantined"
             data["release_reason"] = "purge_failed"

@@ -599,14 +599,23 @@ class MCPGPUExecutor(_GoogleAdapter):
         return json.loads(raw[offsets[0] : json_stop].decode("utf-8"))
 
     def _refresh_tunnel_proxy(self, lease: dict) -> tuple[str, str]:
+        from .colab import GoogleColabProvider
+
+        if lease.get("shared_keepalive"):
+            # A valid cached token says nothing about the current tenant.
+            # Revalidate the binding before any kernel or WebSocket request.
+            with GoogleColabProvider(
+                self.store, self.owner_id, account_id=self.account_id or lease.get("account_id"),
+                client=self.client, google=self.google,
+            ) as provider:
+                info = provider.connection_info(lease["handle"])
+            return info["url"], info["token"]
         lease = self.store.get("leases", lease["id"], self.owner_id) or lease
         url = lease.get("proxy_url")
         enc_tok = lease.get("encrypted_proxy_token")
         exp = float(lease.get("proxy_token_expires_at") or 0)
         if url and enc_tok and (exp == 0 or exp > time.time() + 120):
             return str(url).rstrip("/"), decrypt_secret(enc_tok)
-        from .colab import GoogleColabProvider
-
         with GoogleColabProvider(
             self.store,
             self.owner_id,

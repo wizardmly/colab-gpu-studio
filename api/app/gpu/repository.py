@@ -1057,17 +1057,51 @@ class Repository:
         except (TypeError, ValueError):
             return True
 
-    def tunnel_in_use_elsewhere(self, lease_id, account_id, endpoint):
+    @staticmethod
+    def tunnel_conflict(session, lease_id, account_id, endpoint):
         """Pool users may own leases under other IDs. Never return their credentials."""
-        with self.store.db_lock(), self.store.Session() as session:
-            query = select(GpuLeaseRow.id).where(
-                GpuLeaseRow.id != lease_id,
-                GpuLeaseRow.state != "deleted",
-                (GpuLeaseRow.account_id == account_id)
-                | (GpuLeaseRow.data["account_id"].as_string() == account_id),
-                GpuLeaseRow.data["tunnel_endpoint"].as_string() == endpoint,
-            )
-            return session.scalar(query.limit(1)) is not None
+        query = select(GpuLeaseRow.id).where(
+            GpuLeaseRow.id != lease_id,
+            GpuLeaseRow.state != "deleted",
+            (GpuLeaseRow.account_id == account_id)
+            | (GpuLeaseRow.data["account_id"].as_string() == account_id),
+            GpuLeaseRow.data["tunnel_endpoint"].as_string() == endpoint,
+        )
+        return session.scalar(query.limit(1)) is not None
+
+    def bind_tunnel(self, lease, endpoint, patch):
+        """Serialize adoption and refresh across pool users, including cache reads."""
+        with self.store.admission_lock() as acquired:
+            if not acquired:
+                return None
+            with self.store.db_lock(), self.store.Session.begin() as session:
+                row = session.get(GpuLeaseRow, lease["id"])
+                current = self._row(row)
+                if (not current or row.state == "deleted"
+                        or any(current.get(k) != lease.get(k) for k in (
+                            "owner_id", "account_id", "instance_id", "runtime_id", "request_id",
+                            "owner_job_id", "current_job_id", "shared_keepalive",
+                        ))
+                        or current.get("tunnel_endpoint") not in (None, endpoint)
+                        or current.get("tunnel_nbh") not in (None, patch.get("tunnel_nbh", lease.get("tunnel_nbh")))
+                        or self.tunnel_conflict(session, row.id, current.get("account_id"), endpoint)):
+                    return None
+                if current.get("shared_keepalive"):
+                    instance = session.get(GpuInstanceRow, row.instance_id)
+                    if (not instance or instance.state == "deleted" or not instance.data.get("is_shared")
+                            or ("tunnel_endpoint" not in patch and current.get("tunnel_endpoint") != endpoint)
+                            or ("tunnel_nbh" not in patch and current.get("tunnel_nbh") != lease.get("tunnel_nbh"))
+                            or instance.owner_id != row.owner_id or instance.data.get("lease_id") != row.id
+                            or instance.account_id != row.account_id
+                            or instance.current_job_id != current.get("current_job_id")):
+                        return None
+                if patch:
+                    result = session.execute(update(GpuLeaseRow).where(
+                        GpuLeaseRow.id == row.id, GpuLeaseRow.version == row.version,
+                    ).values(data={**row.data, **patch}, version=row.version + 1, updated_at=utcnow()))
+                    if result.rowcount != 1:
+                        return None
+                return self._row(row)
 
     def claim_orphan_lease(self, owner_id, lease_id, instance_id, token, now):
         """Atomically fence an orphan lease and its instance before provider I/O.

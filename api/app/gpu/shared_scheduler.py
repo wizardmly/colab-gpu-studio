@@ -4,9 +4,11 @@ import logging
 import uuid
 from contextlib import contextmanager
 
+from sqlalchemy import select
+
 from . import TERMINAL_STATES, managed
 from .colab import ColabAllocationError, GoogleColabProvider
-from .google import GoogleConfigurationError, GoogleOAuthError
+from .google import GoogleConfigurationError, GoogleOAuthError, GoogleService
 from .instances import (
     ALLOCATION_REASONS,
     TRANSIENT_CAPACITY,
@@ -85,11 +87,12 @@ class SharedScheduler:
             raise InstanceConflict("shared operation pending")
         token = uuid.uuid4().hex
         service = self.instance_service
-        with self._shared_tx(inst) as (session, _, data, lease):
+        with self._shared_tx(inst) as (session, row, data, lease):
             data.update(io_token=token, io_until=now + 180)
             snapshot = service._dict(lease) if lease else None
             if data["state"] == "allocating" and snapshot and not snapshot.get("handle"):
                 if not snapshot.get("create_attempts"):
+                    self._check_unclaimed(session, row, lease)
                     # The reservation can predate an MCP cooldown or a budget edit.
                     # Re-evaluate it inside the admission lock, before counting a try.
                     reason = self._dispatch_rejection(session, data)
@@ -121,35 +124,106 @@ class SharedScheduler:
         return token, snapshot
 
     def _dispatch_rejection(self, session, data):
+        from . import ccu
+
+        if self.clock() >= data["keepalive_policy"]["boot_hard_deadline_at"]:
+            return "boot_timeout"
         if data["provider"] == "mock":
             return None
+        if not self.config.real_enabled or not self.config.unit_rate or self.config.unit_rate <= 0:
+            return "real_disabled"
         service = self.instance_service
-        account = service._account_row(session, data["account_id"], "owner")
-        if not account or not healthy_account(service._dict(account)):
+        aid = data["account_id"]
+        try:
+            accounts = service._shared_accounts(session, data["provider"], aid)
+        except AllocationError:
             return "account_revoked"
+        if not accounts or service._account_id(accounts[0]) != aid:
+            return "account_revoked"
+        account = accounts[0]
+        with GoogleService(self.store, "owner", account_id=aid) as google:
+            model = service._model("credentials")
+            rows = session.scalars(select(model).where(model.owner_id == "owner").order_by(model.created_at.desc()))
+            credential = google.credential_from_rows(
+                (service._dict(row) for row in rows), "colab", aid
+            )
+            if (not credential or not credential.get("encrypted_refresh_token")
+                    or not google._scope_sufficient("colab", credential.get("scope"))):
+                return "account_revoked"
+        if ccu_depleted(actual_spec(data), ccu.read_state().get("snapshots", {}).get(aid),
+                        self.config.shared_min_ccu_balance):
+            return "ccu_depleted"
         reserved = data["retention_reserved"]
         try:
             # Both totals already include this instance's entire reservation.
             service._check_budget(session, account, reserved, reserved_slice=reserved, global_slice=reserved)
         except BudgetError:
             return "budget_exhausted"
+        if self.clock() >= data["keepalive_policy"]["boot_hard_deadline_at"]:
+            return "boot_timeout"
         return None
+
+    @staticmethod
+    def _same_intent(data, current, lease):
+        return (
+            current and current.id == lease["id"] and current.account_id == data["account_id"]
+            and not current.data.get("current_job_id") and not data.get("current_job_id")
+            and all(current.data.get(k) == lease.get(k) for k in (
+                "account_id", "instance_id", "owner_job_id", "request_id", "runtime_id", "selected_spec",
+            ))
+        )
+
+    def _prepare_shared_submit(self, inst, lease, token):
+        # Only a NEW Google intent with a fenced callback can prove non-submission.
+        # A missing marker on older versions is never negative evidence.
+        with self._shared_tx(inst, token=token, finish=False) as (session, _, data, current):
+            if (not self._same_intent(data, current, lease) or current.state != "creating"
+                    or current.data.get("create_attempts") != 1 or "submit_pending" in current.data
+                    or current.data.get("handle") or current.data.get("operation_name")
+                    or current.data.get("tunnel_endpoint") or current.data.get("runtime_observed")):
+                raise InstanceConflict("invalid shared intent")
+            self.instance_service._set(
+                current, dict(current.data, submit_pending=False, unsubmitted_request_id=lease["request_id"]),
+                session=session,
+            )
 
     def _before_shared_submit(self, inst, lease, token):
         # Called after OAuth/XSRF I/O and immediately before a billable POST.
         # Reconciliation may take over an expired token while the POST is in flight.
-        with self._shared_tx(inst, token=token, finish=False) as (session, _, data, current):
+        with self._shared_tx(inst, token=token, finish=False) as (session, row, data, current):
             if (
                 data["state"] != "allocating"
                 or self.clock() >= data["io_until"]
-                or not current
-                or current.id != lease["id"]
-                or current.state != "creating"
-                or current.data["request_id"] != lease["request_id"]
-                or current.data.get("submit_pending")
+                or not self._same_intent(data, current, lease)
+                or not self._never_submitted(self.instance_service._dict(current))
             ):
                 raise InstanceConflict("shared submission no longer owned")
-            self.instance_service._set(current, dict(current.data, submit_pending=True), session=session)
+            self._check_history(session, row, current)
+            reason = self._dispatch_rejection(session, data)
+            if self.clock() >= data["io_until"]:
+                raise InstanceConflict("shared admission expired")
+            if reason:
+                data.update(state="releasing", release_reason=reason, error_code=reason)
+            else:
+                self.instance_service._set(
+                    current, dict(current.data, submit_pending=True, unsubmitted_request_id=None), session=session
+                )
+        if reason:
+            raise InstanceConflict("shared admission revoked")
+
+    def _before_shared_delete(self, inst, lease, token):
+        with self._shared_tx(inst, token=token, finish=False) as (session, _, data, current):
+            if (data["state"] not in RELEASE | {"allocating"} or self.clock() >= data["io_until"]
+                    or not self._same_intent(data, current, lease) or current.state == "deleted"):
+                raise InstanceConflict("shared cleanup no longer owned")
+            endpoint = current.data.get("tunnel_endpoint")
+            if endpoint and self.store.tunnel_conflict(session, current.id, current.account_id, endpoint):
+                raise InstanceConflict("shared endpoint changed")
+
+    def _provider_delete(self, provider, handle, inst, lease, token):
+        if isinstance(provider, GoogleColabProvider):
+            return provider.delete(handle, before_delete=lambda: self._before_shared_delete(inst, lease, token))
+        return provider.delete(handle)
 
     def _shared_limit(self, inst, balances):
         if remaining(inst, self.clock()) <= 0:
@@ -349,6 +423,7 @@ class SharedScheduler:
                         return
                     opts = {}
                     if isinstance(provider, GoogleColabProvider):
+                        self._prepare_shared_submit(inst, lease, token)
                         opts["before_submit"] = lambda: self._before_shared_submit(inst, lease, token)
                     handle = provider.create(
                         lease["selected_spec"], lease["request_id"], inst["id"], lease["runtime_id"], **opts
@@ -365,6 +440,9 @@ class SharedScheduler:
                         shared_keepalive=True,
                     )
                     with self._shared_tx(inst, token=token, finish=False) as (session, _, data, current):
+                        if (data["state"] != "allocating" or not self._same_intent(data, current, lease)
+                                or self.clock() >= data["io_until"]):
+                            raise InstanceConflict("shared creation cancelled")
                         service._set(
                             current, dict(current.data, handle=handle), state="active", session=session
                         )
@@ -407,7 +485,7 @@ class SharedScheduler:
                             data.update(state="releasing", release_reason=reason)
                     return
                 with managed(self._provider(inst)) as provider:
-                    if not provider.delete(self._intent_handle(inst, latest)):
+                    if not self._provider_delete(provider, self._intent_handle(inst, latest), inst, latest, token):
                         raise InstanceConflict("allocation cleanup pending")
             with self._shared_tx(inst, token=token) as (session, row, data, current):
                 provision = data["provision_spec"]
@@ -490,6 +568,8 @@ class SharedScheduler:
         return sorted(targets, key=lambda t: t["estimated_bytes"])
 
     def _warm_shared(self, inst, lease, token):
+        if lease.get("tunnel_endpoint") and not self.store.bind_tunnel(lease, lease["tunnel_endpoint"], {}):
+            raise InstanceConflict("shared warmup tunnel changed")
         warm = inst["warmup"]
         eid = warm.get("execution_id")
         handle = lease["handle"]
@@ -551,25 +631,81 @@ class SharedScheduler:
             if (done or expired) and data["state"] == "warming":
                 self._shared_ready(session, current, data)
 
+    @staticmethod
+    def _never_submitted(lease):
+        return bool(
+            lease and lease.get("state") == "creating" and lease.get("create_attempts") == 1
+            and lease.get("request_id") and lease.get("unsubmitted_request_id") == lease["request_id"]
+            and lease.get("submit_pending") is False
+            and not any(lease.get(k) for k in (
+                "operation_name", "operation_done", "runtime_observed", "tunnel_endpoint", "handle",
+            ))
+        )
+
+    def _check_history(self, session, row, current):
+        # A new candidate's unsent intent does not settle an older, ambiguous POST.
+        model = self.instance_service._model("leases")
+        previous = session.scalars(select(model).where(
+            model.id != current.id, model.owner_id == row.owner_id,
+            (model.instance_id == row.id) | (model.data["instance_id"].as_string() == row.id),
+        ))
+        if any(
+            old.state != "deleted" or not old.data.get("remote_deleted") or old.data.get("submit_pending")
+            or old.data.get("remote_delete_source") not in {"allocation_rejected", "provider_delete", "not_submitted"}
+            for old in previous
+        ):
+            raise InstanceConflict("earlier shared intent unresolved")
+
+    def _check_unclaimed(self, session, row, current):
+        if current.state != "creating" or any(current.data.get(key) for key in (
+            "submit_pending", "operation_name", "operation_done", "handle", "tunnel_endpoint",
+            "tunnel_nbh", "runtime_observed",
+        )):
+            raise InstanceConflict("shared intent already in use")
+        self._check_history(session, row, current)
+
+    def _restore_allocation_error(self, data, lease):
+        reason = lease and lease.data.get("allocation_error")
+        if (isinstance(reason, str) and reason in ALLOCATION_REASONS | {"allocation_failed"}
+                and data.get("release_reason") != "manual_stop"):
+            data.update(error_code=reason, release_reason=reason)
+            progress = data.setdefault("boot", {})
+            progress["last_error"] = reason
+            progress.setdefault("failed_at", self.clock())
+
     def _delete_shared(self, inst, lease, token, *, reclaimed=False):
-        if lease and not reclaimed and (lease.get("handle") or lease.get("create_attempts")):
+        unsent = self._never_submitted(lease)
+        if lease and not reclaimed and not unsent and (lease.get("handle") or lease.get("create_attempts")):
             handle = lease.get("handle") or self._intent_handle(inst, lease)
             with managed(self._provider(inst)) as provider:
                 if hasattr(provider, "recover_handle"):
                     handle = provider.recover_handle(handle)
-                if not handle or not provider.delete(handle):
+                if not handle or not self._provider_delete(provider, handle, inst, lease, token):
                     raise InstanceConflict("delete pending")
         service = self.instance_service
         with self._shared_tx(inst, token=token) as (session, row, data, current):
             if row.current_job_id:
                 raise InstanceConflict("instance in use")
             now = self.clock()
-            if (
+            if current and not current.data.get("create_attempts") and not current.data.get("handle"):
+                self._check_unclaimed(session, row, current)
+            if unsent:
+                if (not self._same_intent(data, current, lease)
+                        or not self._never_submitted(service._dict(current))):
+                    raise InstanceConflict("shared submission changed")
+                self._check_history(session, row, current)
+                progress = data["boot"]
+                progress["attempts"] = max(0, progress.get("attempts", 0) - 1)
+                if current.data.get("boot_retry"):
+                    progress["retries_used"] = max(0, progress["retries_used"] - 1)
+                data["billing_cursor"] = {}
+            elif (
                 not current
                 or not current.data.get("confirmed_absent")
                 or current.data.get("runtime_observed")
             ):
                 service._shared_usage(session, row, data, now)
+            self._restore_allocation_error(data, current)
             data.update(
                 state="deleted",
                 runtime_deleted=True,
@@ -581,12 +717,15 @@ class SharedScheduler:
             if reclaimed:
                 data.update(release_reason="remote_reclaimed")
             source = "keepalive_reclaimed" if reclaimed else "provider_delete"
+            if unsent:
+                source = "not_submitted"
             if "release_evidence" in data.get("boot", {}):
-                data["boot"]["release_evidence"] = source if current else "no_outstanding_lease"
+                data["boot"]["release_evidence"] = source if current and not unsent else "no_outstanding_lease"
             if current:
                 service._set(
                     current,
-                    dict(current.data, remote_deleted=True, remote_delete_source=source, deleted_at=now),
+                    dict(current.data, remote_deleted=True, remote_delete_source=source, deleted_at=now,
+                         **({"create_attempts": 0, "confirmed_absent": True} if unsent else {})),
                     state="deleted",
                     session=session,
                 )
@@ -754,6 +893,7 @@ class SharedScheduler:
                     except Exception:
                         restore = False
         with self._shared_tx(inst, token=token) as (session, _, data, lease):
+            self._restore_allocation_error(data, lease)
             if data["state"] in IDLE:
                 policy = data["keepalive_policy"]
                 policy.update(ping_failures=policy["ping_failures"] + 1, next_ping_at=now + 30)

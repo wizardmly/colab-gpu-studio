@@ -15,9 +15,9 @@ def rig(monkeypatch, tmp_path):
     return Rig(monkeypatch, tmp_path)
 
 
-def transport(rig, handler, *, cli=True):
+def transport(rig, handler, *, cli=True, oauth=None):
     google = SimpleNamespace(
-        access_token=lambda _: "offline",
+        access_token=oauth or (lambda _: "offline"),
         _credential=lambda *a, **kw: {"client_id": "764086051850-fake" if cli else "rest"},
     )
     client = httpx.Client(transport=httpx.MockTransport(handler))

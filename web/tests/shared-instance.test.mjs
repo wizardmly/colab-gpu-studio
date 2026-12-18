@@ -269,7 +269,15 @@ test('admin polling preserves failed boot, separates history and confirms a pref
     await poll({ ...failed, can_retry });
     assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
     assert.match(document.body.textContent, /缺少释放确认/);
+    assert.doesNotMatch(query('article').textContent, /已释放/);
   }
+  await poll({ ...failed, can_retry: false, release_confirmed: true });
+  assert.match(query('article').textContent, /开机失败 · 已释放/);
+  assert.doesNotMatch(document.body.textContent, /缺少释放确认/);
+  assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
+  await poll({ ...failed, release_confirmed: false });
+  assert.match(query('article').textContent, /释放未确认/);
+  assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
   await poll(failed);
   assert.match(query('[role=status]').textContent, /开机失败.*已释放/);
   assert.match(query('[aria-label="共享机器历史"]').textContent, /暂无可分配.*已尝试 3 次.*2\/2/);

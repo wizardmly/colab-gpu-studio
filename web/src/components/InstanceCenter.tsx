@@ -5,7 +5,7 @@ import { ApiError, apiMessage, getGpuInstance, setInstanceRetention, stopInstanc
 import type { GpuInstance } from './AccountDirectory';
 import { SharedInstanceModal, type SharedAction, type SharedResources } from './SharedInstanceModal';
 import { canManageInstance, instanceQueueable, instanceReusable } from '../lib/instance-submission';
-import { keepaliveLabel, sharedGpu, sharedState, sharingLabels } from '../lib/shared-instance';
+import { bootFailed, keepaliveLabel, sharedGpu, sharedHistory, sharedReason, sharedState, sharingLabels } from '../lib/shared-instance';
 import { InstanceWorkbench } from './InstanceWorkbench';
 import { formatInstanceTime as formatTime } from '../lib/instance-time';
 import { gpuLabel } from '../lib/gpu-label';
@@ -94,6 +94,9 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
   const [highlight, setHighlight] = useState('');
   const shared = instances.filter(item => item.is_shared && !isHistory(item))
     .sort((a, b) => Number(instanceId(b) === highlight) - Number(instanceId(a) === highlight));
+  const history = isAdmin ? sharedHistory(instances) : [];
+  const recent = history.find(item => instanceId(item) === highlight) || history[0];
+  const highlighted = isAdmin && highlight ? instances.find(item => item.is_shared && instanceId(item) === highlight) : null;
   const targetId = modal?.instance && instanceId(modal.instance);
   const target = shared.find(item => instanceId(item) === targetId);
   const [filter, setFilter] = useState<Filter>('current');
@@ -213,6 +216,35 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
     setWorkbench(normalizedInstance(instance));
   }
 
+  function bootProgress(instance: GpuInstance) {
+    const boot = instance.boot;
+    if (!boot || !isAdmin || !instance.can_manage) return null;
+    return <p className={styles.muted}>
+      已尝试 {boot.attempts || 0} 次 · 额外重试 {boot.retries_used || 0}/{boot.max_retries || 0}
+      {instance.state === 'requested' && boot.last_error && ` · ${sharedReason(instance)}`}
+      {instance.state === 'requested' && boot.next_retry_at != null &&
+        ` · 第 ${(boot.retries_used || 0) + 1} 次重试不早于 ${formatTime(boot.next_retry_at)}`}
+    </p>;
+  }
+
+  function historyCard(instance: GpuInstance) {
+    const failed = bootFailed(instance);
+    return <article key={instanceId(instance)} className={styles.instanceCard}>
+      <div className={styles.cardTop}>
+        <strong>{sharedGpu(instance)} · {label(instance)}</strong>
+        <span className={failed ? styles.error : styles.badge}>{sharedState(instance)}</span>
+      </div>
+      <p>{sharedReason(instance)} · {instance.account_alias_snapshot || shortId(instance.account_id)}</p>
+      {bootProgress(instance)}
+      <div className={styles.cardActions}>
+        <small>{formatTime(instance.deletion_confirmed_at || instance.created_at)} · {shortId(instanceId(instance))}</small>
+        {instance.boot?.retried_by ? <span>已重新申请 {shortId(instance.boot.retried_by)}</span>
+          : failed && instance.runtime_deleted === true && instance.provider === (resources.provider || 'colab') &&
+            <button type="button" className={styles.buttonSecondary} onClick={() => setModal({ action: 'create', instance })}>重新申请</button>}
+      </div>
+    </article>;
+  }
+
   if (workbench && canManageInstance(currentWorkbench || workbench, isAdmin)) {
     return <div className={styles.center}>
       <InstanceWorkbench instance={currentWorkbench || workbench} onBack={() => setWorkbench(null)} onQueued={() => onRefresh?.()} />
@@ -225,7 +257,9 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
       {isAdmin && <button type="button" className={styles.button} onClick={() => setModal({ action: 'create' })}>申请共享保活机器</button>}
       <button type="button" className={styles.iconButton} aria-label="刷新实例" onClick={onRefresh}><RefreshCw size={18} aria-hidden /></button>
     </div>
-    {status && <p className={styles.status} role="status">{status}</p>}
+    {(status || (highlight && isAdmin)) && <p className={styles.status} role="status">
+      {status || (highlighted ? `${label(highlighted)} · ${sharedState(highlighted)}` : '正在同步共享机器状态…')}
+    </p>}
     {error && <p className={styles.error} role="alert">{error}</p>}
     {shared.length > 0 && <section className={styles.instanceMeta} aria-label="共享实例">
       <strong>{isAdmin ? '共享保活算力' : '团队共享保活热机（只读）'}</strong>
@@ -252,6 +286,11 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
             {hw?.vram_total_mb != null && <span>显存 {(hw.vram_total_mb / 1024).toFixed(1)} GB</span>}
             {hw?.ram_total_mb != null && <span>内存 {(hw.ram_total_mb / 1024).toFixed(1)} GB</span>}
           </div>
+          {manage && ['requested', 'allocating', 'warming', 'releasing'].includes(instance.state || '') && bootProgress(instance)}
+          {manage && instance.state === 'releasing' &&
+            <p className={styles.warmWarning}>{sharedReason(instance)} · 正在确认远端释放，请勿重复申请。</p>}
+          {manage && instanceReusable(instance) && ['failed', 'partial'].includes(warm?.state || '') &&
+            <p className={styles.warmWarning}>机器已就绪，预热{warm?.state === 'partial' ? '部分完成' : '失败'}，可使用增量预热。</p>}
           {instance.state === 'warming' && <div>
             <span>预热 {progress}% · {warm?.current_workflow_key || '准备环境'} {warm?.current_stage === 'env_setup' ? '配置环境' : warm?.current_stage}</span>
             <progress aria-label="预热进度" max={100} value={progress} />
@@ -279,12 +318,21 @@ export function InstanceCenter({ instances = [], onContinue, onOpenWorkbench, on
         </article>;
       })}
     </section>}
+    {recent && <section className={styles.instanceMeta} aria-label="共享机器历史">
+      <strong>共享机器历史 · {history.length}</strong>
+      {historyCard(recent)}
+      {history.length > 1 && <details>
+        <summary>其他已释放的共享机器（{history.length - 1}）</summary>
+        {history.filter(item => item !== recent).map(historyCard)}
+      </details>}
+    </section>}
     {isAdmin && modal && (modal.action === 'create' || (target && canManageInstance(target, isAdmin))) &&
       <SharedInstanceModal {...resources} action={modal.action} instance={target || modal.instance}
         key={modal.action === 'stop' ? target?.current_job_id || target?.state : modal.action}
         onClose={() => setModal(null)} onConflict={onRefresh}
-        onSaved={id => { setHighlight(id); setModal(null); setError(''); setStatus('共享机器操作已提交。'); onRefresh?.(); }} />}
+        onSaved={id => { setHighlight(id); setModal(null); setError(''); setStatus(''); onRefresh?.(); }} />}
     {(rows.length > 0 || !shared.length) && <>
+    {isAdmin && (recent || shared.length > 0) && <strong>个人实例</strong>}
     <div className={styles.toolbar}>
       <div className={styles.filterGroup} role="group" aria-label="实例筛选">
         {([

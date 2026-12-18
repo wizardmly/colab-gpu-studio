@@ -6,7 +6,15 @@ from contextlib import contextmanager
 
 from . import TERMINAL_STATES, managed
 from .colab import ColabAllocationError
-from .instances import BudgetError, InstanceConflict, InstanceServiceError
+from .google import GoogleConfigurationError, GoogleOAuthError
+from .instances import (
+    ALLOCATION_REASONS,
+    TRANSIENT_CAPACITY,
+    AllocationError,
+    BudgetError,
+    InstanceConflict,
+    InstanceServiceError,
+)
 from .mcp import MCPRateLimited, MCPTransient
 from .rates import minute_rate, rolling_usage_units
 from .sharing import (
@@ -33,7 +41,7 @@ MAX_TRANSIENT_FAILURES = 5
 
 class SharedScheduler:
     @contextmanager
-    def _shared_tx(self, inst, *, token=None):
+    def _shared_tx(self, inst, *, token=None, finish=True):
         # A stop or policy update may win during provider I/O. Re-read and
         # merge into that row only if we still own this particular operation.
         service = self.instance_service
@@ -56,9 +64,11 @@ class SharedScheduler:
                     if data.get("lease_id")
                     else None
                 )
-                if lease and (lease.instance_id != row.id or lease.data.get("shared_keepalive") is not True):
+                if data.get("lease_id") and (
+                    not lease or lease.instance_id != row.id or lease.data.get("shared_keepalive") is not True
+                ):
                     raise InstanceConflict("invalid shared lease")
-                if token:
+                if token and finish:
                     data.update(io_token=None, io_until=None)
                 data["state"] = row.state
                 yield session, row, data, lease
@@ -74,9 +84,25 @@ class SharedScheduler:
         if inst.get("io_token") and (inst.get("io_until") or 0) > now:
             raise InstanceConflict("shared operation pending")
         token = uuid.uuid4().hex
-        with self._shared_tx(inst) as (_, _, data, _):
+        service = self.instance_service
+        with self._shared_tx(inst) as (session, _, data, lease):
             data.update(io_token=token, io_until=now + 180)
-        return token
+            snapshot = service._dict(lease) if lease else None
+            if data["state"] == "allocating" and snapshot and not snapshot.get("handle"):
+                if not snapshot.get("create_attempts"):
+                    # Persist intent under the same CAS as the I/O claim. On crash
+                    # or expired claim a successor can only reconcile this lease.
+                    service._set(lease, dict(lease.data, create_attempts=1), session=session)
+                    progress = data.setdefault("boot", {})
+                    progress["attempts"] = progress.get("attempts", 0) + 1
+                    if snapshot.get("boot_retry"):
+                        progress["retries_used"] += 1
+                    # A cooldown can leave an unsubmitted intent waiting for
+                    # minutes. Keep its reservation but don't bill that wait.
+                    data["billing_cursor"] = dict(
+                        boot_started_at=now, billed_job_minutes=0, billed_overhead_minutes=0
+                    )
+        return token, snapshot
 
     def _shared_limit(self, inst, balances):
         if remaining(inst, self.clock()) <= 0:
@@ -88,6 +114,8 @@ class SharedScheduler:
             return "boot_timeout"
         if inst["provider"] == "mock":
             return None
+        if inst["state"] in BOOT and (not self.config.real_enabled or not self.config.unit_rate):
+            return "real_disabled"
         aid = inst["account_id"]
         account = self._get("accounts", aid, "owner")
         if not account or not healthy_account(account) or not colab_connected(self.store, aid):
@@ -137,6 +165,27 @@ class SharedScheduler:
                     return "budget_exhausted"
         return None
 
+    def _end_or_retry(self, data, reason):
+        """Only called with no outstanding lease. Extra attempts repeat one pair."""
+        progress = data.setdefault("boot", {})
+        used = progress.get("retries_used", 0)
+        if reason in TRANSIENT_CAPACITY and used < progress.get("max_retries", 0):
+            due = progress["failed_at"] + min(120, 10 * 2**used)
+            if due < data["keepalive_policy"]["boot_hard_deadline_at"]:
+                progress["next_retry_at"] = due
+                data["state"] = "requested"
+                return
+            reason = "boot_timeout"
+        progress.pop("next_retry_at", None)
+        data.update(
+            state="deleted",
+            error_code=reason,
+            release_reason=reason,
+            runtime_deleted=True,
+            deletion_confirmed_at=self.clock(),
+            retention_reserved=0,
+        )
+
     def _new_shared_lease(self, inst, balances):
         service = self.instance_service
         if inst["provider"] != "mock":
@@ -147,20 +196,33 @@ class SharedScheduler:
             }
         with self._shared_tx(inst) as (session, row, data, _):
             provision = data["provision_spec"]
-            accounts = service._shared_accounts(session, data["provider"], provision["requested_account_id"])
+            progress = data.setdefault("boot", {})
+            retry = progress.get("next_retry_at") is not None
+            try:
+                accounts = service._shared_accounts(
+                    session, data["provider"], provision["requested_account_id"]
+                )
+            except AllocationError:
+                return self._end_or_retry(data, "account_revoked")
             verified = provision.get("verified_accounts")
             if verified is not None:
                 accounts = [a for a in accounts if service._account_id(a) in verified]
             accounts.sort(key=lambda a: service._account_id(a) != data["account_id"])
+            blocked = None if accounts else "account_revoked"
             for spec in provision["fallback_specs"]:
                 for account in accounts:
                     aid = service._account_id(account)
-                    if [aid, spec_key(spec)] in provision["attempted_pairs"]:
+                    if retry:
+                        if aid != data["account_id"] or spec != data["runtime_spec_requested"]:
+                            continue
+                    elif [aid, spec_key(spec)] in provision["attempted_pairs"]:
                         continue
                     if data["provider"] != "mock":
-                        if aid not in connected or ccu_depleted(
-                            spec, balances.get(aid), self.config.shared_min_ccu_balance
-                        ):
+                        if aid not in connected:
+                            blocked = "account_revoked"
+                            continue
+                        if ccu_depleted(spec, balances.get(aid), self.config.shared_min_ccu_balance):
+                            blocked = "ccu_depleted"
                             continue
                         try:
                             reserve = minute_rate(spec) * min(
@@ -175,8 +237,11 @@ class SharedScheduler:
                                 global_slice=data["retention_reserved"],
                             )
                         except BudgetError:
+                            blocked = "budget_exhausted"
                             continue
                     now = self.clock()
+                    if retry:
+                        progress.pop("next_retry_at")
                     lid = str(uuid.uuid4())
                     data.update(
                         state="allocating",
@@ -185,9 +250,6 @@ class SharedScheduler:
                         runtime_spec_requested=spec,
                         allocation_requested_at=now,
                         lease_id=lid,
-                    )
-                    data["billing_cursor"] = dict(
-                        boot_started_at=now, billed_job_minutes=0, billed_overhead_minutes=0
                     )
                     service._reserve_slice(data)
                     intent = dict(
@@ -204,6 +266,7 @@ class SharedScheduler:
                         selected_spec=spec,
                         created_epoch=now,
                         create_attempts=0,
+                        boot_retry=retry,
                         **service.lease_policy(data),
                     )
                     session.add(
@@ -217,21 +280,22 @@ class SharedScheduler:
                         )
                     )
                     return
-            data.update(
-                state="deleted",
-                error_code="NO_RUNTIMES",
-                release_reason="NO_RUNTIMES",
-                runtime_deleted=True,
-                retention_reserved=0,
-            )
+            if retry:
+                return self._end_or_retry(data, blocked or "account_revoked")
+            self._end_or_retry(data, progress.get("last_error") or blocked or "allocation_failed")
 
     def _provision_shared(self, inst, lease, token):
         service = self.instance_service
         handle = lease.get("handle")
+        status = {}
         try:
             with managed(self._provider(inst)) as provider:
                 if not handle:
-                    self._update("leases", lease["id"], {"create_attempts": 1}, "owner")
+                    if lease.get("create_attempts"):
+                        with self._shared_tx(inst, token=token) as (_, _, data, _):
+                            if data["state"] == "allocating":
+                                data.update(state="releasing", release_reason="allocation_unknown")
+                        return
                     handle = provider.create(
                         lease["selected_spec"], lease["request_id"], inst["id"], lease["runtime_id"]
                     )
@@ -246,7 +310,10 @@ class SharedScheduler:
                         request_id=lease["request_id"],
                         shared_keepalive=True,
                     )
-                    self._update("leases", lease["id"], {"handle": handle, "state": "active"}, "owner")
+                    with self._shared_tx(inst, token=token, finish=False) as (session, _, data, current):
+                        service._set(
+                            current, dict(current.data, handle=handle), state="active", session=session
+                        )
                 status = provider.inspect(handle)
                 if status.get("allocation_failed") and status.get("deleted"):
                     raise ColabAllocationError(
@@ -254,7 +321,11 @@ class SharedScheduler:
                     )
                 if status.get("deleted") or status.get("allocation_failed"):
                     with self._shared_tx(inst, token=token) as (_, _, data, _):
-                        data.update(state="releasing", release_reason="remote_reclaimed")
+                        if data["state"] == "allocating":
+                            reason = (
+                                "allocation_failed" if status.get("allocation_failed") else "remote_reclaimed"
+                            )
+                            data.update(state="releasing", release_reason=reason)
                     return
                 hardware = status.get("hardware_profile") or {}
                 if status.get("ready") and not hardware and inst["provider"] == "colab":
@@ -262,32 +333,44 @@ class SharedScheduler:
                         if hasattr(executor, "probe_hardware"):
                             hardware = executor.probe_hardware(handle)
         except ColabAllocationError as exc:
+            # A failed REST Operation can still leave a runtime. Never move
+            # on to another intent until the original is confirmed absent.
+            if handle and not (status.get("allocation_failed") and status.get("deleted")):
+                raise
+            latest = self._get("leases", lease["id"], "owner")
+            if not handle and latest.get("operation_name"):
+                with managed(self._provider(inst)) as provider:
+                    if not provider.delete(self._intent_handle(inst, latest)):
+                        raise InstanceConflict("allocation cleanup pending")
+            reason = (
+                exc.reason
+                if isinstance(exc.reason, str) and exc.reason in ALLOCATION_REASONS
+                else "allocation_failed"
+            )
             with self._shared_tx(inst, token=token) as (session, _, data, current):
-                data["provision_spec"]["attempted_pairs"].append(
-                    [data["account_id"], spec_key(lease["selected_spec"])]
-                )
+                provision = data["provision_spec"]
+                pair = [data["account_id"], spec_key(lease["selected_spec"])]
+                if pair not in provision["attempted_pairs"]:
+                    provision["attempted_pairs"].append(pair)
                 data.update(lease_id=None, billing_cursor={})
                 service._set(
                     current,
-                    dict(current.data, remote_deleted=True, error_code=exc.reason),
+                    dict(current.data, remote_deleted=True, error_code=reason, deleted_at=self.clock()),
                     state="deleted",
                     session=session,
                 )
                 if data["state"] == "allocating":
-                    data["state"] = "requested"
-                    if exc.reason not in {"NO_RUNTIMES", "CAPACITY_UNAVAILABLE", "ACCELERATOR_UNAVAILABLE"}:
-                        if data["provision_spec"]["account_selection"] == "specific":
-                            data.update(
-                                state="deleted",
-                                error_code=exc.reason,
-                                release_reason=exc.reason,
-                                retention_reserved=0,
-                            )
-                        else:
-                            data["provision_spec"]["attempted_pairs"].extend(
-                                [data["account_id"], spec_key(s)]
-                                for s in data["provision_spec"]["fallback_specs"]
-                            )
+                    progress = data.setdefault("boot", {})
+                    progress.update(last_error=reason, failed_at=self.clock())
+                    pinned = provision["account_selection"] == provision["gpu_selection"] == "specific"
+                    if (
+                        pinned
+                        or progress.get("retries_used")
+                        or reason not in TRANSIENT_CAPACITY | {"ACCELERATOR_UNAVAILABLE"}
+                    ):
+                        self._end_or_retry(data, reason)
+                    else:
+                        data["state"] = "requested"  # existing account / GPU fallback
             return
         with self._shared_tx(inst, token=token) as (session, _, data, current):
             data["warmup"].update(transient_failures=0, next_poll=None)
@@ -513,6 +596,8 @@ class SharedScheduler:
                         )
                     continue
                 if state == "requested" and boot:
+                    if self.clock() < (inst.get("boot", {}).get("next_retry_at") or 0):
+                        continue
                     self._new_shared_lease(inst, balances)
                     inst = self._get("instances", inst["id"], "owner")
                     state = inst["state"]
@@ -535,8 +620,7 @@ class SharedScheduler:
                         continue
                 elif state not in RELEASE:
                     continue
-                token = self._claim_shared_io(inst)
-                lease = self._get("leases", inst["lease_id"], "owner") if inst.get("lease_id") else None
+                token, lease = self._claim_shared_io(inst)
                 if state in RELEASE:
                     self._delete_shared(inst, lease, token)
                 elif state == "allocating":
@@ -606,9 +690,15 @@ class SharedScheduler:
                     data["warmup"] = warm
                     self._shared_ready(session, lease, data)
                 else:
-                    data.update(
-                        state="releasing", release_reason="boot_failed", error_code=type(exc).__name__
-                    )
+                    if isinstance(exc, (GoogleOAuthError, GoogleConfigurationError)):
+                        reason = "credentials_invalid"
+                    elif data["state"] == "warming":
+                        reason = "warmup_failed"
+                    elif lease and lease.data.get("handle"):
+                        reason = "probe_failed"
+                    else:
+                        reason = "allocation_unknown"
+                    data.update(state="releasing", release_reason="boot_failed", error_code=reason)
 
     def _shared_handoff(self, job, lease):
         from . import ccu

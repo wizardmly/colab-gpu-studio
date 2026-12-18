@@ -39,6 +39,19 @@ from .sharing import (
     warm_compatible,
 )
 
+MAX_BOOT_RETRIES = 5
+TRANSIENT_CAPACITY = {"NO_RUNTIMES", "CAPACITY_UNAVAILABLE"}
+ALLOCATION_REASONS = TRANSIENT_CAPACITY | {
+    "ACCELERATOR_UNAVAILABLE", "QUOTA_DENIED", "QUOTA_DENIED_REQUESTED_VARIANTS",
+    "GCE_QUOTA_EXCEEDED", "QUOTA_EXCEEDED_USAGE_TIME", "DENYLISTED",
+}
+SHARED_REASONS = ALLOCATION_REASONS | {
+    "manual_stop", "boot_failed", "boot_timeout", "ccu_depleted", "budget_exhausted",
+    "account_revoked", "keepalive_expired", "remote_reclaimed", "heartbeat_failed",
+    "lost_job", "purge_failed", "allocation_failed", "allocation_unknown", "warmup_failed",
+    "probe_failed", "real_disabled", "credentials_invalid",
+}
+
 
 class InstanceServiceError(RuntimeError):
     """Base class for safe, domain-level allocation errors."""
@@ -70,7 +83,7 @@ class InstanceService:
     _PUBLIC = {
         "is_shared", "shared_mode", "sharing_scope", "shared_user_ids", "active_job_owner_id", "warmup",
         "keepalive_policy", "hardware_profile", "drain_reason", "release_reason", "dirty_state", "error_code",
-        "provision_spec", "billing_cursor", "drain_requested_at", "shared_created_by", "hard_deadline_source",
+        "provision_spec", "boot", "billing_cursor", "drain_requested_at", "shared_created_by", "hard_deadline_source",
         "id", "owner_id", "project_id", "state", "version", "account_id", "account_alias_snapshot", "provider",
         "instance_label", "runtime_spec_requested", "runtime_spec_reported", "gpu_reported", "current_job_id",
         "lease_id", "hard_deadline_at", "idle_deadline_at", "retention_mode", "manual_stop_requested",
@@ -675,12 +688,29 @@ class InstanceService:
         if owner != "owner" or not key:
             raise AllocationError("仅管理员可创建共享机，须提供幂等键")
         provider = body.get("provider", "colab")
+        retries = body.get("boot_retries", 0)
+        if type(retries) is not int or not 0 <= retries <= MAX_BOOT_RETRIES:
+            raise AllocationError(f"开机额外重试次数须为 0–{MAX_BOOT_RETRIES} 的整数")
+        # Keep the digest of requests issued before these optional fields existed.
+        if not retries:
+            body.pop("boot_retries", None)
+        if body.get("retry_of") is None:
+            body.pop("retry_of", None)
         if provider != "mock" and (not self._cfg("real_enabled") or not self._cfg("unit_rate")):
             raise AllocationError("未启用真实 GPU 或未设置算力费率")
         with self._admission(), self._tx() as session:
             op, result, done = self._operation(session, owner, None, "shared", key, body)
             if done:
                 return result
+            previous = None
+            if "retry_of" in body:
+                previous = self._find(session, "instances", body["retry_of"], owner)
+                if not previous or not previous.data.get("is_shared"):
+                    raise KeyError(body["retry_of"])
+                if (previous.state != "deleted" or not previous.data.get("runtime_deleted")
+                        or previous.data.get("provider") != provider
+                        or previous.data.get("boot", {}).get("retried_by")):
+                    raise InstanceConflict("原申请尚未确认释放或已重新申请，请刷新列表")
             live = [r for r in self._rows(session, "instances") if r.state != "deleted"]
             limit = self._cfg("max_concurrent_instances") or self._user_policy(session, owner)["max_concurrent_instances"]
             if (sum(bool(r.data.get("is_shared")) for r in live) >= self._cfg("max_shared_instances", 2)
@@ -705,6 +735,7 @@ class InstanceService:
                         account_id=self._account_id(account), account_alias_snapshot=account.data.get("alias"),
                         instance_label=body.get("instance_label") or "共享保活机器", active_job_owner_id=None,
                         current_job_id=None, keepalive_policy=policy, warmup=warm,
+                        boot=dict(max_retries=retries, retries_used=0, attempts=0),
                         provision_spec=dict(account_selection="specific" if aid else "auto",
                                             requested_account_id=aid, verified_accounts=verified_accounts, gpu_selection="specific" if requested else "auto",
                                             requested_spec=requested, fallback_specs=specs, attempted_pairs=[]),
@@ -715,6 +746,10 @@ class InstanceService:
                                            data=data, state="requested", version=1)
             session.add(row)
             session.flush()
+            if previous:
+                prior_data = self._data(previous)
+                prior_data.setdefault("boot", {})["retried_by"] = row.id
+                self._set(previous, prior_data, session=session)
             result = self._dict(row)
             self._emit(session, owner, None, row.id, None, row.state, "shared instance requested")
             self._finish_operation(op, result, session)
@@ -777,6 +812,7 @@ class InstanceService:
                 return self._dict(row)
             state = "draining" if row.current_job_id else "releasing"
             data = dict(row.data, drain_reason=reason, release_reason=reason, drain_requested_at=self.clock())
+            data.get("boot", {}).pop("next_retry_at", None)
             self._set(row, data, state=state, expected_version=expected_version, session=session)
             self._emit(session, owner, None, id, None, state, reason)
             return self._dict(row)
@@ -1501,6 +1537,7 @@ class InstanceService:
                         raise KeyError(id)
                     job_owner = data.get("active_job_owner_id") or owner
                     data.update(drain_requested_at=self.clock(), drain_reason="manual_stop", release_reason="manual_stop")
+                    data.get("boot", {}).pop("next_retry_at", None)
                     if current_job_id and stop_mode == "graceful":
                         self._set(instance, data, state="draining", session=session)
                         result = self._dict(instance)
@@ -1524,7 +1561,8 @@ class InstanceService:
                         self._set(current_job, job_data, state=current_job.state, session=session)
                 data.update(
                     manual_stop_requested=True, retention_mode="save", idle_deadline_at=None,
-                    retention_reserved=0.0, last_seen_at=self.clock(),
+                    retention_reserved=data.get("retention_reserved", 0) if data.get("is_shared") else 0.0,
+                    last_seen_at=self.clock(),
                 )
                 self._set(instance, data, state="releasing", session=session)
                 result = self._dict(instance)
@@ -1661,6 +1699,11 @@ class InstanceService:
 
     def public(self, instance):
         source = dict(instance) if isinstance(instance, Mapping) else self._dict(instance)
+        if source.get("is_shared"):
+            # Legacy rows can contain arbitrary provider ErrorInfo.reason values.
+            for key in ("release_reason", "error_code", "drain_reason"):
+                if source.get(key) and (not isinstance(source[key], str) or source[key] not in SHARED_REASONS):
+                    source[key] = "boot_failed"
         return {k: self._redact(copy.deepcopy(source[k])) for k in self._PUBLIC if k in source}
 
     def get(self, owner, id):
@@ -1676,7 +1719,14 @@ class InstanceService:
     def events(self, owner, id):
         with self._tx() as session:
             rows = self._rows(session, "events", owner)
-            return [self._redact(self._dict(row)) for row in rows if self._data(row).get("instance_id") == id]
+            events = [self._redact(self._dict(row)) for row in rows if self._data(row).get("instance_id") == id]
+            instance = self._find(session, "instances", id, owner)
+            if instance and instance.data.get("is_shared"):
+                # Older schedulers copied the provider's reason into the deletion event.
+                for event in events:
+                    if event["state"] == "deleted" and event.get("message") not in SHARED_REASONS:
+                        event["message"] = "deleted"
+            return events
 
     def usage(self, owner, id=None):
         with self._tx() as session:

@@ -54,14 +54,17 @@ export function SharedInstanceModal({
   onSaved: (id: string) => void;
   onConflict?: () => void;
 }) {
-  const [account, setAccount] = useState('');
-  const [gpu, setGpu] = useState('');
-  const [label, setLabel] = useState('');
+  const retry = action === 'create' ? instance : undefined;
+  const [account, setAccount] = useState(retry?.provision_spec?.requested_account_id || '');
+  const [gpu, setGpu] = useState(gpuSpecKeyId(retry?.provision_spec?.requested_spec));
+  const [label, setLabel] = useState(retry?.instance_label || '');
+  const [retries, setRetries] = useState(retry?.boot?.max_retries || 0);
   const [scope, setScope] = useState<SharingScope>(instance?.sharing_scope || 'all_enabled');
   const [ids, setIds] = useState(instance?.shared_user_ids || []);
   const [search, setSearch] = useState('');
-  const [warmup, setWarmup] = useState<WarmupMode>(action === 'warmup' ? 'selected' : 'all_published');
-  const [keys, setKeys] = useState<string[]>([]);
+  const [warmup, setWarmup] = useState<WarmupMode>(action === 'warmup' ? 'selected'
+    : retry?.warmup?.mode === 'selected' || retry?.warmup?.mode === 'none' ? retry.warmup.mode : 'all_published');
+  const [keys, setKeys] = useState<string[]>(retry?.warmup?.mode === 'selected' ? retry.warmup.requested_workflows || [] : []);
   const policy = instance?.keepalive_policy;
   const [unlimited, setUnlimited] = useState(policy?.mode === 'unlimited');
   const originalMinutes = policy?.max_minutes ?? 0;
@@ -81,7 +84,12 @@ export function SharedInstanceModal({
   const published = new Map(workflows.filter(w => w.state === 'published').map(w => [w.workflow_key, w]));
   const members = users.filter(u => u.id !== 'owner' && u.role !== 'admin'
     && [u.username, u.display_name].join(' ').toLowerCase().includes(search.trim().toLowerCase()));
-  const validation = (creating || action === 'keepalive') && !unlimited && !extend
+  const usable = accounts.filter(a => a.provider !== 'mock' && isColabAccountUsable(a));
+  const missingAccount = account && !usable.some(a => a.account_id === account);
+  const validation = missingAccount ? '原账号不可用，请重新选择账号。'
+    : creating && gpu && !DEFAULT_COLAB_GPU_SPECS.some(s => gpuSpecKeyId(s) === gpu) ? '原规格不可用，请重新选卡。'
+    : creating && warmup === 'selected' && keys.some(key => !published.has(key)) ? '原工作流已失效，请切换预热范围后重新选择。'
+    : (creating || action === 'keepalive') && !unlimited && !extend
     && (!Number.isInteger(Number(minutes)) || Number(minutes) < 30 || Number(minutes) > 720)
     ? '保活时长须为 30–720 分钟的整数。'
     : (creating || action === 'sharing') && scope === 'selected_users' && !ids.length ? '请至少选择一位子用户。'
@@ -111,6 +119,8 @@ export function SharedInstanceModal({
       if (creating) {
         const body = {
           ...sharing, ...duration, provider, account_id: account || null,
+          ...(retries ? { boot_retries: retries } : {}),
+          ...(retry ? { retry_of: id } : {}),
           gpu_selection: spec ? 'specific' as const : 'auto' as const, requested_spec: spec,
           warmup_mode: warmup, warmup_workflows: warmup === 'selected' ? keys : [],
           instance_label: label.trim() || undefined,
@@ -147,14 +157,16 @@ export function SharedInstanceModal({
         <h3>{titles[action]}</h3>
         <button type="button" className={styles.iconButton} onClick={onClose} disabled={saving} aria-label="关闭"><X size={16} /></button>
       </div>
-      {instance && <strong>{instance.instance_label || instanceIdentity(instance)}</strong>}
+      {retry ? <strong>重新申请将创建新实例，请核对配置后确认。</strong>
+        : instance && <strong>{instance.instance_label || instanceIdentity(instance)}</strong>}
       <fieldset disabled={saving}>
         {creating && <>
           <label>实例名称（可选）<input maxLength={64} placeholder="共享保活机器" value={label} onChange={e => setLabel(e.target.value)} /></label>
           {provider === 'mock' ? <p className={styles.muted}>离线模拟 · 不扣 CU</p> : <label>Google 账号
             <select value={account} onChange={e => setAccount(e.target.value)}>
               <option value="">自动选择健康账号</option>
-              {accounts.filter(a => a.provider !== 'mock' && isColabAccountUsable(a)).map(a => {
+              {missingAccount && <option disabled value={account}>原账号不可用</option>}
+              {usable.map(a => {
                 const balance = snapshots?.[a.account_id]?.balance;
                 return <option key={a.account_id} value={a.account_id}>{a.alias}{balance != null && ` · 余额 ${balance} CU`}</option>;
               })}
@@ -164,9 +176,13 @@ export function SharedInstanceModal({
             <option value="">自动选卡</option>
             {DEFAULT_COLAB_GPU_SPECS.map(s => <option key={gpuSpecKeyId(s)} value={gpuSpecKeyId(s)}>{formatGpuSpecLabel(s)}</option>)}
           </select></label>
+          <label>开机额外重试次数<select value={retries} onChange={e => setRetries(Number(e.target.value))}>
+            {[0, 1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n ? `${n} 次` : '0 次（默认）'}</option>)}
+          </select></label>
+          <p className={styles.muted}>自动选卡或账号仍会按顺序尝试候选项。仅明确容量不足时额外重试，间隔从 10 秒递增至 120 秒。结果不明时不会再次开机。</p>
         </>}
         {(creating || action === 'warmup') && <label>{creating ? '开机预热' : '预热范围'}
-          <select value={warmup} onChange={e => setWarmup(e.target.value as WarmupMode)}>
+          <select value={warmup} onChange={e => { setKeys(keys.filter(key => published.has(key))); setWarmup(e.target.value as WarmupMode); }}>
             <option value="all_published">预热全部已发布工作流</option>
             <option value="selected">指定工作流</option>
             {creating && <option value="none">不预热</option>}

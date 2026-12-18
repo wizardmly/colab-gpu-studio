@@ -131,6 +131,8 @@ export interface WarmupRequest {
   expected_version?: number;
 }
 export interface SharedCreateRequest extends SharingRequest, Omit<KeepaliveRequest, 'extend_minutes'> {
+  boot_retries?: number;
+  retry_of?: string;
   provider: V020Provider;
   account_id: string | null;
   gpu_selection: 'auto' | 'specific';
@@ -144,6 +146,18 @@ export interface StopOptions {
   force_interrupt_active_job?: boolean;
 }
 export interface SharedInstanceFields {
+  boot?: {
+    max_retries?: number;
+    retries_used?: number;
+    attempts?: number;
+    next_retry_at?: number;
+    last_error?: string;
+    retried_by?: string;
+  };
+  provision_spec?: { requested_spec?: GpuSpecKey; requested_account_id?: string | null };
+  release_reason?: string;
+  error_code?: string;
+  deletion_confirmed_at?: number;
   is_shared?: boolean;
   shared_mode?: 'keepalive';
   can_manage?: boolean;
@@ -163,6 +177,7 @@ export interface SharedInstanceFields {
     remaining_seconds?: number | null;
   };
   warmup?: {
+    requested_workflows?: string[];
     mode?: WarmupMode;
     state?: string;
     progress?: number;

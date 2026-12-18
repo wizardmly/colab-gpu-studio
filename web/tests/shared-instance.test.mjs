@@ -235,6 +235,56 @@ test('admin create validates bounds, selected workflows and members, and support
   });
 });
 
+test('admin polling preserves failed boot, separates history and confirms a prefilled manual retry', async t => {
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    writes.push({ path, body: JSON.parse(init.body), key: init.headers.get('Idempotency-Key') });
+    return Response.json({ data: { ...managed, id: 'boot-' + writes.length } }, { status: 202 });
+  });
+  const props = { ...base, instances: [], isAdmin: true, provider: 'colab',
+    accounts: [{ account_id: 'pool', alias: '主账号', colab_status: 'connected', allow_allocation: true }] };
+  const root = await mount(t, InstanceCenter, props);
+  await click('申请共享保活机器');
+  const retries = () => [...document.querySelectorAll('label')].find(l => l.textContent.includes('额外重试次数')).querySelector('select');
+  assert.equal(retries().value, '0');
+  await change(retries(), '2');
+  await change(query('option[value=pool]').parentElement, 'pool');
+  await change(query('option[value="G4:SHAPE_STANDARD"]').parentElement, 'G4:SHAPE_STANDARD');
+  await click(query('form input[type=checkbox]'));
+  await click('确认申请');
+  assert.equal(writes[0].body.boot_retries, 2);
+  const waiting = { ...managed, id: 'boot-1', state: 'requested', runtime_spec_reported: undefined,
+    runtime_spec_requested: spec('G4'), provision_spec: { requested_account_id: 'pool', requested_spec: spec('G4') },
+    keepalive_policy: { mode: 'unlimited' }, warmup: { mode: 'all_published' },
+    boot: { attempts: 1, max_retries: 2, retries_used: 0, last_error: 'NO_RUNTIMES', next_retry_at: 1000 } };
+  const poll = row => act(async () => root.render(createElement(InstanceCenter, { ...props, instances: [row] })));
+  await poll(waiting);
+  assert.match(query('article').textContent, /等待重试.*额外重试 0\/2.*第 1 次重试/);
+  await poll({ ...waiting, state: 'releasing', error_code: 'allocation_unknown' });
+  assert.match(query('article').textContent, /待确认释放.*禁止自动重试/);
+  assert.doesNotMatch(document.body.textContent, /重新申请/);
+  const failed = { ...waiting, state: 'deleted', runtime_deleted: true, release_reason: 'NO_RUNTIMES',
+    boot: { attempts: 3, max_retries: 2, retries_used: 2 } };
+  await poll(failed);
+  assert.match(query('[role=status]').textContent, /开机失败.*已释放/);
+  assert.match(query('[aria-label="共享机器历史"]').textContent, /暂无可分配.*已尝试 3 次.*2\/2/);
+  assert.ok(query('[aria-label="历史 0"]'));
+  const bar = markup(ColabRuntimeBar, { ...props, instances: [failed] });
+  assert.match(bar.textContent, /上次共享 G4.*开机失败/);
+  for (const component of [ColabRuntimeBar, InstanceCenter]) {
+    assert.doesNotMatch(markup(component, { ...props, instances: [failed], isAdmin: false }).textContent,
+      /开机失败|暂无可分配|重新申请|共享机器历史/);
+  }
+  await click('重新申请');
+  assert.equal(writes.length, 1);
+  assert.equal(retries().value, '2');
+  await click('确认申请');
+  assert.deepEqual(writes[1].body, { ...writes[0].body, retry_of: 'boot-1' });
+  assert.notEqual(writes[0].key, writes[1].key);
+  await poll({ ...failed, boot: { retried_by: 'boot-2' } });
+  assert.ok(!buttons(document).some(b => b.textContent === '重新申请'));
+});
+
 test('admin edits carry versions and unique keys, idle stop does not consent to interruption', async t => {
   const writes = await admin(t);
   await click('调整保活');

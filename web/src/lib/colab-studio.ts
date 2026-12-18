@@ -162,7 +162,9 @@ export function describeColabRuntime({
     return {
       tone: instanceReusable(inst) ? 'warm' : 'busy',
       pillLabel: `共享热机 · ${sharedGpu(inst)} · ${sharedState(inst)}${queue}`,
-      pillSub: `已预热 ${inst.warmup?.warmed_workflows?.length || 0} 项 · ${keepaliveLabel(inst)}`,
+      pillSub: inst.can_manage && inst.boot && ['requested', 'allocating'].includes(inst.state || '')
+        ? `已尝试 ${inst.boot.attempts || 0} 次 · 额外重试 ${inst.boot.retries_used || 0}/${inst.boot.max_retries || 0}`
+        : `已预热 ${inst.warmup?.warmed_workflows?.length || 0} 项 · ${keepaliveLabel(inst)}`,
       liveInstances, reusableInstances, primaryInstance, activeAccount, usableAccounts, needsDriveAccount, needsAllocationAccount,
     };
   }

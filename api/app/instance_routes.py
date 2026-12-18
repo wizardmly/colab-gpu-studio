@@ -9,7 +9,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .common import APIError, current_user, ok, super_admin
-from .gpu.instances import AllocationError, BudgetError, InstanceConflict, InstanceServiceError
+from .gpu.instances import (
+    MAX_BOOT_RETRIES,
+    AllocationError,
+    BudgetError,
+    InstanceConflict,
+    InstanceServiceError,
+)
 from .gpu.sharing import evaluate_shared_access, queue_depth
 from .gpu.workbench import WorkbenchError
 from .presenters import public_job
@@ -74,6 +80,8 @@ class GpuSpec(BaseModel):
 
 
 class SharedCreateInput(SharingInput):
+    boot_retries: int = Field(0, strict=True, ge=0, le=MAX_BOOT_RETRIES)
+    retry_of: str | None = Field(None, min_length=1, max_length=64)
     sharing_scope: Literal["all_enabled", "account_assigned", "selected_users"] = "all_enabled"
     provider: Literal["colab", "mock"] = "colab"
     account_id: str | None = Field(None, min_length=1, max_length=64)

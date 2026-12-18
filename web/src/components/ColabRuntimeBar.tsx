@@ -15,7 +15,7 @@ import {
 } from '../lib/colab-studio';
 import { RuntimePolicyFields } from './RuntimePolicyFields';
 import { formatInstanceTime } from '../lib/instance-time';
-import { keepaliveLabel, sharedGpu, sharedState } from '../lib/shared-instance';
+import { bootFailed, keepaliveLabel, sharedGpu, sharedHistory, sharedReason, sharedState } from '../lib/shared-instance';
 import { canManageInstance, instanceIdentity, instanceQueueable, instanceReusable } from '../lib/instance-submission';
 import { cuNumber, keyId, readableState } from '../lib/ui-helpers';
 import type { RuntimeChoice } from '../pages/CreatePage';
@@ -97,6 +97,14 @@ export function ColabRuntimeBar({
   const enableKeys = useRef<Record<string, string>>({});
 
   const summary = describeColabRuntime({ runtime, settings, accounts, instances, runtimeChoice });
+  const last = isAdmin && runtime === 'colab' && !summary.primaryInstance
+    ? sharedHistory(instances).find(i => i.provider === 'colab') : undefined;
+  const failed = last && bootFailed(last) && !last.boot?.retried_by;
+  if (failed) {
+    summary.tone = 'attention';
+    summary.pillLabel = `上次共享 ${sharedGpu(last)} 开机失败`;
+    summary.pillSub = sharedReason(last);
+  }
   const hasShared = instances.some(item => item.is_shared && item.state !== 'deleted');
   const sharedPrimary = summary.primaryInstance?.is_shared ? summary.primaryInstance : null;
   const realAvailable = Boolean(settings?.real_enabled) && settings?.offline_mode !== true;
@@ -183,6 +191,8 @@ export function ColabRuntimeBar({
             </div>
           </div>
           <Meter label="今日预估 CU" used={used} limit={dailyCap} />
+          {failed && onManageShared && <button type="button" className="button small secondary"
+            onClick={() => { setOpen(false); onManageShared(); }}>查看共享机器历史</button>}
 
           <div className="runtimeSwitch" role="group" aria-label="执行模式">
             <button

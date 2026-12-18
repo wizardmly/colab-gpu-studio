@@ -38,7 +38,7 @@ export function canManageInstance(instance: SharedInstanceFields, isAdmin: boole
 }
 
 export function instancePollInterval(instances: InstanceSnapshot[]) {
-  return instances.some(item => item.is_shared && ['requested', 'allocating', 'warming', 'draining'].includes(item.state || ''))
+  return instances.some(item => item.is_shared && ['requested', 'allocating', 'warming', 'draining', 'releasing'].includes(item.state || ''))
     ? 3000 : 5000;
 }
 

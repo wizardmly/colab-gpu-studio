@@ -73,7 +73,42 @@ export function sharedIncompatibility(instance: GpuInstance, workflow?: SharedWo
   return '';
 }
 
+const reasons: Record<string, string> = {
+  NO_RUNTIMES: '暂无可分配的运行时', CAPACITY_UNAVAILABLE: '当前机型容量不足',
+  ACCELERATOR_UNAVAILABLE: '所选加速卡不可用，请更换规格',
+  QUOTA_DENIED: '账号配额不足', QUOTA_DENIED_REQUESTED_VARIANTS: '该机型配额不足',
+  QUOTA_EXCEEDED_USAGE_TIME: '账号使用时长已达上限', GCE_QUOTA_EXCEEDED: '算力配额已用尽',
+  DENYLISTED: '账号受到限制，请检查账号状态', credentials_invalid: '账号授权异常，请重新连接',
+  account_revoked: '账号不可用，请检查授权和分配权限', ccu_depleted: '账号余额不足',
+  real_disabled: '真实算力未启用或费率缺失', budget_exhausted: '账号或全局预算不足',
+  allocation_unknown: '分配结果未确认，已禁止自动重试', allocation_failed: '提供方分配失败',
+  probe_failed: '运行时检查失败', warmup_failed: '预热执行失败', boot_failed: '开机未完成',
+  boot_timeout: '已达开机时间上限', remote_reclaimed: '远端已回收', heartbeat_failed: '心跳检查失败',
+  lost_job: '任务关联丢失', purge_failed: '环境清理失败', manual_stop: '管理员停止',
+  keepalive_expired: '保活到期',
+};
+
+export function sharedReason(inst: GpuInstance) {
+  const code = inst.release_reason === 'manual_stop' ? 'manual_stop'
+    : inst.error_code || inst.release_reason || inst.boot?.last_error;
+  return code && Object.prototype.hasOwnProperty.call(reasons, code) ? reasons[code] : '原因未记录';
+}
+
+export function bootFailed(inst: GpuInstance) {
+  return inst.state === 'deleted' && !inst.keepalive_policy?.started_at
+    && !!(inst.error_code || inst.release_reason)
+    && !['manual_stop', 'keepalive_expired'].includes(inst.release_reason || '');
+}
+
+export function sharedHistory(instances: GpuInstance[]) {
+  return instances.filter(item => item.is_shared && item.can_manage && item.state === 'deleted')
+    .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+}
+
 export function sharedState(inst: GpuInstance) {
+  if (bootFailed(inst)) return '开机失败 · 已释放';
+  if (inst.state === 'requested' && inst.boot?.next_retry_at) return '等待重试';
+  if (inst.state === 'releasing' && inst.error_code) return '开机失败 · 待确认释放';
   const states: Record<string, string> = {
     requested: '请求开机', allocating: '开机中', warming: '预热中', draining: '排空释放中',
     busy: '忙碌中', ready: '空闲就绪', retained_idle: '空闲就绪', releasing: '释放中',

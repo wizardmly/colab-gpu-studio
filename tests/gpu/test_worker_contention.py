@@ -10,6 +10,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from app.admission import _validate_allocation
+from app.common import APIError
 from app.db import Store
 from app.gpu.artifacts import LocalArtifactStore
 from app.gpu.compute import MockGPUExecutor
@@ -26,7 +28,7 @@ from test_shared_review import rig as rig
 from test_transfer_isolation import run_code
 
 
-def personal(mode):
+def personal(mode, until="uploading"):
     repo = Repository(Store("sqlite://"))
     _setup_account(repo)
     provider = MultiSpecProvider()
@@ -36,9 +38,9 @@ def personal(mode):
     for _ in range(12):
         first.tick()
         job = repo.get("jobs", job["id"])
-        if job["state"] == "uploading":
+        if job["state"] == until:
             break
-    assert job["state"] == "uploading"
+    assert job["state"] == until
     return first, other, provider, job
 
 
@@ -251,11 +253,119 @@ def test_admission_timeout_after_start_retries_only_commit(rig, monkeypatch):
     assert len(launches) == 1 and rig.provider.create_calls == 1 and not rig.provider.delete_calls
 
 
+def test_personal_lease_deadline_still_bounds_mcp_transfer(monkeypatch):
+    scheduler, _, provider, job = personal("save", until="running")
+    assert job["deadline_epoch"] > scheduler.clock()
+    scheduler.store.update(
+        "leases", job["lease_id"], dict(deadline_epoch=scheduler.clock() - 1), job["owner_id"]
+    )
+    executor = MCPGPUExecutor(scheduler.store, job["owner_id"], google=object())
+    poll = Mock()
+    monkeypatch.setattr(executor, "poll", poll)
+    monkeypatch.setattr(scheduler, "executor_factory", lambda _: executor)
+    scheduler.tick_jobs()
+    result = scheduler.store.get("jobs", job["id"])
+    assert result["state"] == "cleaning_up" and result["error_code"] == "gpu_timeout"
+    assert not poll.called and not provider.delete_calls
+
+
+@pytest.mark.parametrize("drain", ["before_poll", "second_chunk"])
+def test_shared_keepalive_expiry_allows_bound_mcp_delivery(rig, monkeypatch, tmp_path, drain):
+    rig.create("colab", keepalive_minutes=30)
+    rig.now += 29 * 60
+    jid = rig.job("a", lock=True)
+    job = rig.run(jid, "loading")
+    mock_name = rig.lease()["handle"]["runtime_name"]
+    handle = dict(rig.lease()["handle"], runtime_name="runtimes/" + rig.lease()["runtime_id"])
+    # MockColabProvider only accepts its own name on delete. Restore the
+    # prefix during recovery and let it check the runtime and request IDs.
+    recover = rig.provider.recover_handle
+    monkeypatch.setattr(rig.provider, "recover_handle", lambda h: recover(dict(h, runtime_name=mock_name)))
+    rig.repo.update("leases", job["lease_id"], dict(handle=handle), "owner")
+    job = rig.run(jid, "running")
+    eid = job["execution_id"]
+    root = tmp_path / eid
+    root.mkdir()
+    data = b"RIFF0000WAVE" + b"a" * 1500
+    item = dict(
+        filename="track.wav",
+        path="track.wav",
+        size_bytes=len(data),
+        mime="audio/wav",
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
+    (root / "track.wav").write_bytes(data)
+    (root / "status.json").write_text(json.dumps({"state": "completed"}))
+    (root / "meta.json").write_text(json.dumps(dict(execution_id=eid, artifacts=[item])))
+    monkeypatch.setattr("app.gpu.mcp._CHUNK", 1024)
+    executor = MCPGPUExecutor(rig.repo, "owner", account_id=rig.account, google=object())
+    offsets = []
+
+    def expire_keepalive():
+        rig.now += 120
+        rig.s.watchdog()
+        assert rig.inst()["state"] == "draining" and not rig.provider.delete_calls
+        assert rig.lease()["deadline_epoch"] < rig.now
+        assert job["deadline_epoch"] - rig.now == pytest.approx(1680)
+        assert not rig.s._expired(job)
+        with pytest.raises(APIError) as err:
+            _validate_allocation(rig.repo, {"id": "b"}, dict(instance_id=rig.id, provider="colab"))
+        assert err.value.code == "SHARED_INSTANCE_DRAINING"
+
+    def rpc(method, params):
+        if params["name"] == "create_session":
+            return dict(name=handle["runtime_name"] + "/sessions/mock")
+        result = run_code(params["arguments"]["code"], tmp_path)
+        if "offset" in result:
+            offsets.append(result["offset"])
+            if drain == "second_chunk" and len(offsets) == 2:
+                expire_keepalive()
+        return {"stdout": json.dumps(result)}
+
+    if drain == "before_poll":
+        expire_keepalive()
+    with monkeypatch.context() as poll:
+        poll.setattr(executor, "_rpc", Mock(side_effect=rpc))
+        poll.setattr(rig.s, "executor_factory", lambda _: executor)
+        rig.s.tick_jobs()
+        current = rig.repo.get("jobs", jid)
+        assert (current["state"], current.get("error_code"), executor._rpc.call_count) == (
+            "uploading",
+            None,
+            4,
+        )
+    assert offsets == [0, 1024] and not rig.provider.delete_calls
+    (aid,) = rig.run(jid, "completed")["output_asset_ids"]
+    assert rig.store.get("assets", aid, "a")["sha256"] == item["sha256"]
+    assert rig.inst()["state"] == "releasing"
+    rig.s.watchdog()
+    assert rig.inst()["state"] == "deleted" and rig.provider.delete_calls == 1
+
+
 @pytest.mark.parametrize(
-    "stop", ["none", "deadline", "cancel", "lease", "retry", "partial", "metadata", "claim", "io_timeout"]
+    ("stop", "draining"),
+    [
+        (s, False)
+        for s in (
+            "none",
+            "deadline",
+            "cancel",
+            "lease",
+            "retry",
+            "partial",
+            "metadata",
+            "claim",
+            "io_timeout",
+        )
+    ]
+    + [(s, True) for s in ("deadline", "cancel", "lease")],
 )
-def test_transfer_observes_live_binding_and_returns_claim(rig, monkeypatch, tmp_path, stop):
-    rig.create("colab")
+def test_transfer_observes_live_binding_and_returns_claim(rig, monkeypatch, tmp_path, stop, draining):
+    if draining:
+        rig.create("colab", keepalive_minutes=30)
+        rig.now += 29 * 60
+    else:
+        rig.create("colab")
     jid = rig.job("a", lock=True)
     job = rig.run(jid, "loading")
     # Keep the same Colab-shaped identity for mock start, MCP reads and mock purge.
@@ -290,6 +400,9 @@ def test_transfer_observes_live_binding_and_returns_claim(rig, monkeypatch, tmp_
     orig_factory = rig.s.executor_factory
     rig.s.executor_factory = lambda _: executor
     rig.now = job["deadline_epoch"] - (1 if stop in ("deadline", "retry", "io_timeout") else 120)
+    if draining:
+        rig.s.watchdog()
+        assert rig.inst()["state"] == "draining" and not rig.s._expired(job)
     during_io = []
     if stop == "deadline":
         rig.s.config = replace(rig.s.config, claim_ttl_seconds=1)
@@ -372,7 +485,7 @@ def test_transfer_observes_live_binding_and_returns_claim(rig, monkeypatch, tmp_
         assert final["state"] == "cancelled"
     else:
         assert final["state"] == "failed" and final["error_code"] == "gpu_timeout"
-    assert rig.inst()["state"] == "retained_idle"
+    assert rig.inst()["state"] == ("releasing" if draining else "retained_idle")
     (row,) = rig.repo.list("usage", "a")
     assert row["ended_at"] == rig.now
     if stop == "deadline":

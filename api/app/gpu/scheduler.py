@@ -1687,7 +1687,12 @@ class Scheduler(SharedScheduler):
             raise MCPPollStopped("unbound")
         if rows[0].get("cancel_requested"):
             raise MCPPollStopped("cancelled")
-        deadlines = (job.get("deadline_epoch"), rows[0].get("deadline_epoch"), current.get("deadline_epoch"))
+        deadlines = [job.get("deadline_epoch"), rows[0].get("deadline_epoch")]
+        # Shared keepalive expiry drains the VM. An already bound job keeps
+        # its own deadline, with the lease as a fallback for legacy rows.
+        shared = job.get("shared_instance") and current.get("shared_keepalive")
+        if not shared or rows[0].get("deadline_epoch") is None:
+            deadlines.append(current.get("deadline_epoch"))
         deadline = min((float(d) for d in deadlines if d is not None), default=None)
         if deadline is not None:
             remaining = deadline - self.clock()

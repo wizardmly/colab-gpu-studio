@@ -432,7 +432,14 @@ class InstanceService:
                 task = float(data.get("budget_reserved") or 0)
                 if owner_id and data.get("active_job_owner_id") != owner_id:
                     task = 0
-                reserved = max(task, float(data.get("retention_reserved") or 0))
+                retention = float(data.get("retention_reserved") or 0)
+                if (not retention and row.state in {"draining", "quarantined", "releasing"}
+                        and data.get("lease_id") and data.get("provider") == "colab"):
+                    # Pre-upgrade job completion could zero a live machine's
+                    # reservation. Account for that lease until cleanup wins.
+                    minutes = min(60, (data.get("keepalive_policy") or {}).get("max_minutes") or 60)
+                    retention = round(minutes * self._shared_rate("colab", actual_spec(data)), 4)
+                reserved = max(task, retention)
             daily += reserved
             monthly += reserved
         return daily, monthly
@@ -689,9 +696,15 @@ class InstanceService:
         # Older schedulers wrote runtime_deleted even when a failed REST
         # operation had never been checked. Require affirmative new evidence.
         boot = data.get("boot") or {}
+        evidence = boot.get("release_evidence")
+        # Older provider_delete could also mean initial REST 404 before
+        # visibility, or a legacy tunnel done flag with no endpoint.
+        verified = evidence in {"no_outstanding_lease", "provider_delete_confirmed", "keepalive_reclaimed"}
+        if evidence == "provider_delete" and (data.get("keepalive_policy") or {}).get("started_at") is not None:
+            verified = True
         return bool(
             state == "deleted" and data.get("runtime_deleted") and data.get("deletion_confirmed_at") is not None
-            and boot.get("release_evidence") in {"no_outstanding_lease", "provider_delete", "keepalive_reclaimed"}
+            and verified
         )
 
     @classmethod
@@ -848,6 +861,10 @@ class InstanceService:
 
     def _reserve_slice(self, data):
         minutes = min(60, remaining(data, self.clock())/60, data["keepalive_policy"]["max_minutes"] or 60)
+        if minutes <= 0:
+            # Expiration requests release. The last slice still protects
+            # capacity while shutdown or an in-flight ping completes.
+            return
         data["retention_reserved"] = round(minutes*self._shared_rate(data["provider"], actual_spec(data)), 4)
 
     def public_for_viewer(self, instance, viewer, *, queue_depth=0):
@@ -1044,8 +1061,11 @@ class InstanceService:
             state = "releasing"
             data["release_reason"] = data.get("drain_reason") or "keepalive_expired"
         self._shared_usage(session, instance, data, now)
-        self._reserve_slice(data)
-        if state != "retained_idle":
+        # While draining or quarantined the VM may still be billable. Keep
+        # its last reservation even when the timed policy has just expired.
+        if state == "retained_idle":
+            self._reserve_slice(data)
+        elif state == "deleted":
             data["retention_reserved"] = 0
         handle = dict(lease.data["handle"], owner_job_id=instance.id, job_id=instance.id)
         patch = dict(lease.data, owner_job_id=instance.id, current_job_id=None, active_job_owner_id=None,
@@ -1643,8 +1663,11 @@ class InstanceService:
                         raise KeyError(instance_id)
                 elif owner != "owner":
                     raise KeyError(instance_id)
+                if instance.state == "deleted":
+                    return data["billing_cursor"]
                 self._shared_usage(session, instance, data, self.clock(), self._dict(job) if job else None)
-                self._reserve_slice(data)
+                if instance.state not in {"draining", "quarantined", "releasing"}:
+                    self._reserve_slice(data)
                 self._set(instance, data, session=session)
                 return data["billing_cursor"]
             if instance is None:

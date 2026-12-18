@@ -244,6 +244,22 @@ def test_incremental_failure_keeps_old_cache_only_after_purge(rig, monkeypatch):
     assert rig.provider.delete_calls == 0
 
 
+def test_initial_warmup_finishing_after_boot_deadline_never_becomes_idle(rig, monkeypatch):
+    warm(rig)
+
+    def finish(*args):
+        rig.now = rig.inst()["keepalive_policy"]["boot_hard_deadline_at"]
+        return {"state": "completed"}
+
+    monkeypatch.setattr(rig.executor, "poll_warmup", finish)
+    rig.now += 10
+    rig.s.tick()
+    assert rig.inst()["state"] == "releasing" and rig.inst()["release_reason"] == "boot_timeout"
+    assert rig.inst()["keepalive_policy"]["started_at"] is None
+    rig.s.tick()
+    assert rig.inst()["state"] == "deleted" and rig.provider.delete_calls == 1
+
+
 def test_shared_concurrency_waits_then_runs(rig):
     first = rig.create("colab")
     rig.store.update("users", "b", {"compute_policy": {"max_concurrent_instances": 1}})
